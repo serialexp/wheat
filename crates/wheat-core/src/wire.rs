@@ -1613,9 +1613,12 @@ pub(crate) fn view_bytes(view: &RepositoryView) -> Vec<u8> {
 pub(crate) fn validate_edit_record(edit: &EditRecord) -> Result<(), CanonicalObjectError> {
     validate_path(&edit.path)?;
     match &edit.operation {
-        EditOperation::GuardedText { kind, .. } if *kind == FileKind::Symlink => Err(
-            CanonicalObjectError::Decode("guarded text requires regular or executable file".into()),
-        ),
+        EditOperation::GuardedText {
+            kind: FileKind::Symlink | FileKind::GitSubmodule,
+            ..
+        } => Err(CanonicalObjectError::Decode(
+            "guarded text requires regular or executable file".into(),
+        )),
         EditOperation::ExactFile {
             expected,
             replacement,
@@ -1643,7 +1646,7 @@ pub(crate) fn edit_record_bytes(edit: &EditRecord) -> Vec<u8> {
                     value: match kind {
                         FileKind::Regular => 0,
                         FileKind::Executable => 1,
-                        FileKind::Symlink => unreachable!(),
+                        FileKind::Symlink | FileKind::GitSubmodule => unreachable!(),
                     },
                 },
                 before: content_id(*before),
@@ -2265,7 +2268,8 @@ fn validate_sorted_unique_by<T, K: Ord + ?Sized>(
 }
 
 fn validate_file_value(value: &wire::FileValueV1) -> Result<(), CanonicalObjectError> {
-    if value.kind.value > 2 {
+    // 0 regular, 1 executable, 2 symlink, 3 Git submodule.
+    if value.kind.value > 3 {
         return Err(CanonicalObjectError::Decode("invalid file kind".into()));
     }
     Ok(())
@@ -2364,6 +2368,7 @@ fn file_value_domain(value: &wire::FileValueV1) -> Result<FileValue, CanonicalOb
         0 => FileKind::Regular,
         1 => FileKind::Executable,
         2 => FileKind::Symlink,
+        3 => FileKind::GitSubmodule,
         _ => return Err(CanonicalObjectError::Decode("invalid file kind".into())),
     };
     Ok(FileValue {
@@ -2380,6 +2385,7 @@ fn file_value(value: FileValue) -> wire::FileValueV1 {
                 FileKind::Regular => 0,
                 FileKind::Executable => 1,
                 FileKind::Symlink => 2,
+                FileKind::GitSubmodule => 3,
             },
         },
     }

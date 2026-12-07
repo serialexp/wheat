@@ -16,6 +16,35 @@ pub enum FileKind {
     Regular,
     Executable,
     Symlink,
+    /// A Git submodule (gitlink, Git mode `160000`). The entry's content holds the
+    /// pinned Git commit's object id as raw bytes: 20 bytes for SHA-1, 32 for SHA-256.
+    /// The working copy at this path is a nested Git checkout Wheat never descends into.
+    GitSubmodule,
+}
+
+impl FileKind {
+    /// Whether this kind's content is kept byte exact, never canonicalized as text and
+    /// never edited through guarded text: a symlink target or a submodule's commit id.
+    pub fn is_byte_exact(self) -> bool {
+        matches!(self, Self::Symlink | Self::GitSubmodule)
+    }
+
+    /// Whether this kind's content is the bytes of a file in the working copy (regular,
+    /// executable or a symlink target), as opposed to an opaque pinned reference.
+    pub fn is_materialized_file(self) -> bool {
+        !matches!(self, Self::GitSubmodule)
+    }
+}
+
+/// Validates the content of a [`FileKind::GitSubmodule`] entry: a raw Git object id of
+/// 20 (SHA-1) or 32 (SHA-256) bytes.
+pub fn validate_git_submodule_oid(bytes: &[u8]) -> Result<(), String> {
+    match bytes.len() {
+        20 | 32 => Ok(()),
+        length => Err(format!(
+            "git submodule entry holds {length} bytes; expected a 20-byte SHA-1 or 32-byte SHA-256 commit id"
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

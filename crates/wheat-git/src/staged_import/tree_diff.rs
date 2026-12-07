@@ -39,8 +39,9 @@ const STREAM_SCRATCH_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum EntryKind {
     Tree,
+    /// A blob, or a gitlink as [`FileKind::GitSubmodule`] whose `oid` is the pinned
+    /// commit: its content is that id, not an object of this repository.
     File(FileKind),
-    Submodule,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -157,22 +158,6 @@ impl TreeDiff<'_> {
         path: &str,
         directory_depth: usize,
     ) -> Result<(), StagedImportError> {
-        if matches!(
-            old,
-            Some(Entry {
-                kind: EntryKind::Submodule,
-                ..
-            })
-        ) || matches!(
-            new,
-            Some(Entry {
-                kind: EntryKind::Submodule,
-                ..
-            })
-        ) {
-            return Err(StagedImportError::UnsupportedSubmodule(path.to_owned()));
-        }
-
         match (old, new) {
             (Some(old), Some(new)) if old == new => Ok(()),
             (
@@ -241,8 +226,12 @@ impl TreeDiff<'_> {
         if old == new {
             return Ok(());
         }
-        let old_length = old.map(|(oid, _)| blob_length(self.git, oid)).transpose()?;
-        let new_length = new.map(|(oid, _)| blob_length(self.git, oid)).transpose()?;
+        let old_length = old
+            .map(|(oid, kind)| entry_length(self.git, oid, kind))
+            .transpose()?;
+        let new_length = new
+            .map(|(oid, kind)| entry_length(self.git, oid, kind))
+            .transpose()?;
         if old_length
             .max(new_length)
             .is_some_and(|length| length > STREAMED_BLOB_BYTES)
@@ -251,10 +240,10 @@ impl TreeDiff<'_> {
         }
 
         let before = old
-            .map(|(oid, kind)| load_blob(self.git, oid).map(|bytes| (kind, bytes)))
+            .map(|(oid, kind)| load_entry(self.git, oid, kind).map(|bytes| (kind, bytes)))
             .transpose()?;
         let after = new
-            .map(|(oid, kind)| load_blob(self.git, oid).map(|bytes| (kind, bytes)))
+            .map(|(oid, kind)| load_entry(self.git, oid, kind).map(|bytes| (kind, bytes)))
             .transpose()?;
 
         let captured = capture_edit_with_limits(
@@ -320,6 +309,11 @@ impl TreeDiff<'_> {
         length: u64,
         before: bool,
     ) -> Result<FileValue, StagedImportError> {
+        if kind == FileKind::GitSubmodule {
+            // The pinned commit id is the whole content; there is no blob to stream.
+            let content = self.store.put(oid.as_bytes())?;
+            return Ok(FileValue { content, kind });
+        }
         let symlink = kind == FileKind::Symlink;
         if before
             && let Some(journal) = self.journal
@@ -415,7 +409,7 @@ fn directory_entries(
         let kind = if mode.is_tree() {
             EntryKind::Tree
         } else if mode.is_commit() {
-            EntryKind::Submodule
+            EntryKind::File(FileKind::GitSubmodule)
         } else if mode.is_link() {
             EntryKind::File(FileKind::Symlink)
         } else if mode.is_executable() {
@@ -436,6 +430,31 @@ fn directory_entries(
 
 fn blob_length(git: &gix::Repository, oid: gix::ObjectId) -> Result<u64, StagedImportError> {
     Ok(git.find_header(oid).map_err(git_error_local)?.size())
+}
+
+/// The length of an entry's Wheat content: a blob's, or the pinned commit id's for a
+/// gitlink, whose commit is not an object of this repository.
+fn entry_length(
+    git: &gix::Repository,
+    oid: gix::ObjectId,
+    kind: FileKind,
+) -> Result<u64, StagedImportError> {
+    if kind == FileKind::GitSubmodule {
+        return Ok(oid.as_bytes().len() as u64);
+    }
+    blob_length(git, oid)
+}
+
+/// An entry's Wheat content: a blob's bytes, or the pinned commit id for a gitlink.
+fn load_entry(
+    git: &gix::Repository,
+    oid: gix::ObjectId,
+    kind: FileKind,
+) -> Result<Vec<u8>, StagedImportError> {
+    if kind == FileKind::GitSubmodule {
+        return Ok(oid.as_bytes().to_vec());
+    }
+    load_blob(git, oid)
 }
 
 fn load_blob(git: &gix::Repository, oid: gix::ObjectId) -> Result<Vec<u8>, StagedImportError> {

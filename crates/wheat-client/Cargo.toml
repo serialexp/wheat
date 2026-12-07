@@ -10,6 +10,7 @@ async-trait = "0.1"
 blake3 = { workspace = true }
 chrono = { workspace = true }
 crc32fast = "1"
+gix = { workspace = true }
 globset = "0.4"
 libc = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }

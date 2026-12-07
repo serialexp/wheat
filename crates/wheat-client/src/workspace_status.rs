@@ -41,6 +41,7 @@ pub fn read(
     let walk = workspace_walk::walk_workspace(
         &context.root,
         &scan.tracked_paths,
+        &scan.submodule_paths,
         &mut ignore_stack,
         workspace_walk::WalkLimits::default(),
     )?;
@@ -93,16 +94,24 @@ impl WorkspaceStatus {
     pub fn from_scan(scan: WorkspaceScan, walk: Option<WorkspaceWalkResult>) -> Self {
         let (untracked, diagnostics) = match walk {
             Some(walk_result) => {
-                let untracked_files: Vec<UntrackedFile> = walk_result
-                    .untracked
-                    .into_iter()
-                    .map(|entry| UntrackedFile {
-                        path: entry.path,
-                        ignored: entry.classification == UntrackedClassification::Ignored,
-                        is_directory: entry.is_directory,
-                    })
-                    .collect();
                 let mut diagnostics = Vec::new();
+                let mut untracked_files = Vec::new();
+                for entry in walk_result.untracked {
+                    let ignored = match entry.classification {
+                        UntrackedClassification::Untracked => false,
+                        UntrackedClassification::Ignored => true,
+                        UntrackedClassification::NestedRepository => {
+                            diagnostics
+                                .push(format!("nested git repository ignored: {}", entry.path));
+                            continue;
+                        }
+                    };
+                    untracked_files.push(UntrackedFile {
+                        path: entry.path,
+                        ignored,
+                        is_directory: entry.is_directory,
+                    });
+                }
                 if walk_result.gitignore_fallback_used {
                     diagnostics.push(
                         "using .gitignore (no .wheatignore found); \

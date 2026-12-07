@@ -38,6 +38,7 @@ mod stat_cache;
 pub mod store_analyze;
 pub mod store_lookup;
 pub mod store_stats;
+pub mod submodules;
 pub mod sys;
 pub mod workspace;
 pub mod workspace_clone;

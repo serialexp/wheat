@@ -110,7 +110,8 @@ pub fn capture_whole_file(
 /// Convert borrowed, authenticated snapshots into canonical edit definitions.
 ///
 /// Regular and executable UTF-8 files without NUL bytes are canonicalized to LF
-/// before identity derivation. Symlinks and binary files remain byte exact.
+/// before identity derivation. Symlinks, submodule commit ids and binary files remain
+/// byte exact.
 /// Explicit guard ranges use byte offsets into the canonical LF `after` workspace,
 /// not the caller's original line-ending representation. Nonempty ranges are only
 /// supported for changed text-to-text transitions of the same file kind.
@@ -154,7 +155,7 @@ pub fn capture_edit_with_limits(
     let guarded_text = changed
         && matches!((&before, &after), (Some(a), Some(b))
             if a.kind == b.kind
-                && a.kind != FileKind::Symlink
+                && !a.kind.is_byte_exact()
                 && guarded_text_eligible(a, limits.guarded, limits.max_guarded_lines)
                 && guarded_text_eligible(b, limits.guarded, limits.max_guarded_lines));
     if explicit_guard_ranges.is_some_and(|ranges| !ranges.is_empty()) && !guarded_text {
@@ -260,7 +261,7 @@ impl CanonicalSnapshot<'_> {
 }
 
 fn canonicalize(snapshot: FileSnapshot<'_>) -> CanonicalSnapshot<'_> {
-    let (bytes, is_text) = if snapshot.kind == FileKind::Symlink {
+    let (bytes, is_text) = if snapshot.kind.is_byte_exact() {
         (Cow::Borrowed(snapshot.bytes), false)
     } else {
         match text_capture::capture(snapshot.bytes) {
@@ -280,7 +281,7 @@ fn canonicalize(snapshot: FileSnapshot<'_>) -> CanonicalSnapshot<'_> {
 /// within the guarded size and line bounds. A transition is captured as guarded edits
 /// only when both its sides are; otherwise it is a whole-file replacement.
 pub fn is_guarded_text(snapshot: FileSnapshot<'_>, limits: CaptureLimits) -> bool {
-    snapshot.kind != FileKind::Symlink
+    !snapshot.kind.is_byte_exact()
         && guarded_text_eligible(
             &canonicalize(snapshot),
             limits.guarded,

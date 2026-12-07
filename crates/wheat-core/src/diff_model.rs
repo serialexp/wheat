@@ -87,6 +87,12 @@ pub enum DiffPresentation {
     },
     Binary,
     Symlink,
+    /// A Git submodule's pinned commit changed, was added or was deleted; each side is
+    /// the commit id in hex, absent on the side the submodule does not exist.
+    GitSubmodule {
+        old: Option<String>,
+        new: Option<String>,
+    },
     /// Kind metadata changed; content hunks are included when both sides are textual files.
     Kind {
         diff: Option<DiffText>,

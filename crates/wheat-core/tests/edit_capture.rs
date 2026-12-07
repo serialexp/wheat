@@ -41,6 +41,12 @@ fn binary_and_symlink_snapshots_are_byte_exact() {
             &b"dir\r\ntarget"[..],
             &b"dir\rtarget"[..],
         ),
+        // A submodule's commit id is never text, even when its bytes look like it.
+        (
+            FileKind::GitSubmodule,
+            &b"commit-id\r\nlooks-ok"[..],
+            &b"commit-id\rlooks-ok!"[..],
+        ),
     ] {
         let captured = capture_edit(
             "link-or-data",
@@ -255,6 +261,78 @@ fn authoring_budget_failure_never_falls_back_to_exact() {
     ));
 }
 
+/// A submodule moves by whole-value edits: one applies where the tree still pins the
+/// commit it started from, and is refused, leaving the tree as it was, where another
+/// change already moved the submodule elsewhere.
+#[test]
+fn a_submodule_edit_applies_only_over_the_commit_it_started_from() {
+    use std::collections::BTreeMap;
+    use wheat_core::{
+        FileValue, Tree, VerifiedContent,
+        edit_application::{ApplicationLimits, ApplicationOutcome, apply_edits},
+    };
+
+    let (first, second, other) = ([0x11; 20], [0x22; 20], [0x33; 20]);
+    let captured = capture_edit(
+        "vendor/lib",
+        Some(file(FileKind::GitSubmodule, &first)),
+        Some(file(FileKind::GitSubmodule, &second)),
+        None,
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(
+        captured
+            .edits
+            .values()
+            .all(|edit| matches!(edit.operation, EditOperation::ExactFile { .. }))
+    );
+    let pinned = |commit: &[u8]| -> Tree {
+        [(
+            "vendor/lib".into(),
+            FileValue {
+                content: ContentId::of(commit),
+                kind: FileKind::GitSubmodule,
+            },
+        )]
+        .into()
+    };
+    let blobs = [first, second, other]
+        .into_iter()
+        .map(|commit| {
+            (
+                ContentId::of(&commit),
+                VerifiedContent::new(commit.to_vec()),
+            )
+        })
+        .chain(captured.content.clone())
+        .collect::<BTreeMap<_, _>>();
+    let apply = |tree: &Tree| {
+        apply_edits(
+            tree,
+            captured.edits.clone(),
+            |id| blobs.get(&id).cloned().ok_or("missing"),
+            ApplicationLimits::default(),
+        )
+        .unwrap()
+    };
+
+    let applied = apply(&pinned(&first));
+    assert_eq!(applied.tree, pinned(&second));
+
+    let moved_elsewhere = pinned(&other);
+    let refused = apply(&moved_elsewhere);
+    assert_eq!(refused.tree, moved_elsewhere);
+    assert!(
+        refused
+            .outcomes
+            .values()
+            .all(|outcome| matches!(outcome, ApplicationOutcome::ExpectedFileMismatch { .. })),
+        "{:?}",
+        refused.outcomes
+    );
+}
+
 #[test]
 fn captured_content_is_hashed_once() {
     // Each snapshot and fragment is hashed where capture produces it; the stored copy
@@ -374,6 +452,10 @@ fn rejects_nonempty_explicit_guards_for_unsupported_transitions() {
         (
             Some(file(FileKind::Symlink, &b"old"[..])),
             Some(file(FileKind::Symlink, &b"new"[..])),
+        ),
+        (
+            Some(file(FileKind::GitSubmodule, &[1; 20][..])),
+            Some(file(FileKind::GitSubmodule, &[2; 20][..])),
         ),
         (None, Some(file(FileKind::Regular, &b"new\n"[..]))),
         (Some(file(FileKind::Regular, &b"old\n"[..])), None),

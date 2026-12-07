@@ -627,6 +627,12 @@ fn opaque(file: &FileDiff) -> Option<Diff> {
         DiffPresentation::Text { .. } | DiffPresentation::Kind { diff: Some(_) } => return None,
         DiffPresentation::Binary => "binary".to_owned(),
         DiffPresentation::Symlink => "symlink".to_owned(),
+        DiffPresentation::GitSubmodule { old, new } => match (old, new) {
+            (Some(old), Some(new)) => format!("submodule {old} -> {new}"),
+            (None, Some(new)) => format!("submodule added at {new}"),
+            (Some(old), None) => format!("submodule deleted at {old}"),
+            (None, None) => "submodule".to_owned(),
+        },
         DiffPresentation::Kind { diff: None } => "type change".to_owned(),
         DiffPresentation::Omitted { reason } => format!("too large to show ({reason:?})"),
     };

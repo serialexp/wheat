@@ -238,6 +238,7 @@ fn kind_code(kind: FileKind) -> i64 {
         FileKind::Regular => 0,
         FileKind::Executable => 1,
         FileKind::Symlink => 2,
+        FileKind::GitSubmodule => 3,
     }
 }
 
@@ -246,6 +247,7 @@ fn kind_of(code: i64) -> Option<FileKind> {
         0 => Some(FileKind::Regular),
         1 => Some(FileKind::Executable),
         2 => Some(FileKind::Symlink),
+        3 => Some(FileKind::GitSubmodule),
         _ => None,
     }
 }

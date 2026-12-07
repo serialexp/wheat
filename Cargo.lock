@@ -6158,6 +6158,7 @@ dependencies = [
  "blake3",
  "chrono",
  "crc32fast",
+ "gix",
  "globset",
  "libc",
  "rusqlite",

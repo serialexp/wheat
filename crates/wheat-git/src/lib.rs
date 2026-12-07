@@ -10,6 +10,7 @@ pub mod journal;
 pub mod pull;
 pub mod push;
 mod staged_import;
+pub mod submodule;
 pub use staged_import::{
     AtomicImportError, AtomicImportEvent, AtomicImportPhase, DEFAULT_STAGE_COMMITS,
     FinalizeImportError, FinalizePhase, StagedBranch, StagedImportError, StagedImportResult,
@@ -206,8 +207,6 @@ pub enum ImportError {
     Wheat(#[from] wheat_core::RepositoryError),
     #[error("Git metadata is not valid UTF-8: {0}")]
     InvalidUtf8(&'static str),
-    #[error("Git submodule at {0} is not supported by the flat Wheat tree prototype")]
-    UnsupportedSubmodule(String),
     #[error("Git commit graph contains a cycle")]
     CommitCycle,
     #[error("Git import exceeded {limit}: {actual} > {maximum}")]
@@ -610,7 +609,25 @@ fn flatten_tree(
                 output.insert(path, id);
             }
         } else if entry.mode().is_commit() {
-            return Err(ImportError::UnsupportedSubmodule(name.to_owned()));
+            // A gitlink: record the pinned commit id itself as the entry's content. The
+            // submodule's own objects are never read, so an orphan gitlink (no
+            // `.gitmodules` entry) imports the same way.
+            let oid = entry.id();
+            let captured = VerifiedContent::new(Cow::Borrowed(oid.as_bytes()));
+            let id = captured.id();
+            if let std::collections::btree_map::Entry::Vacant(entry) = pending_content.entry(id) {
+                accounting.content(captured.len(), limits)?;
+                entry.insert(captured.into_owned());
+            }
+            unique_content.insert(id);
+            accounting.tree_entry(name.len(), limits)?;
+            output.insert(
+                name.to_owned(),
+                FileValue {
+                    content: id,
+                    kind: FileKind::GitSubmodule,
+                },
+            );
         } else {
             let mode = entry.mode();
             let kind = if mode.is_link() {

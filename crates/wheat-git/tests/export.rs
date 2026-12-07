@@ -920,6 +920,85 @@ async fn emits_regular_executable_symlink_and_binary_blobs() {
 }
 
 #[tokio::test]
+async fn emits_a_submodule_entry_as_a_gitlink_to_its_pinned_commit() {
+    let fixture = Fixture::new();
+    let writer = PersistedCommitWriter::new(&fixture.objects, &fixture.content);
+    let base = writer.empty_view().await.unwrap();
+    let pinned = [0x5a_u8; 20];
+    let submodule = value(&fixture.content, &pinned, FileKind::GitSubmodule);
+    let first = writer
+        .write(
+            base,
+            proposal(
+                1,
+                None,
+                "vendor/lib",
+                None,
+                Some(submodule),
+                metadata("submodule", 1),
+            ),
+        )
+        .await
+        .unwrap();
+    let (git_dir, git_repo) = bare();
+    let exported = export_revision_history(
+        &fixture.objects,
+        &fixture.content,
+        first.resulting_view,
+        base,
+        default_changes(&fixture, &[1]).await,
+        &git_repo,
+        &ExportOptions::default(),
+    )
+    .await
+    .unwrap();
+    let tree = git(
+        git_dir.path(),
+        &["ls-tree", "-r", exported.tip.unwrap().to_string().as_str()],
+    );
+    assert_eq!(
+        tree,
+        "160000 commit 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\tvendor/lib"
+    );
+    // The pinned commit belongs to the submodule, so the projection never writes it.
+    git(git_dir.path(), &["fsck", "--full", "--no-dangling"]);
+}
+
+#[tokio::test]
+async fn a_submodule_entry_that_is_not_one_object_id_is_refused() {
+    for pinned in [&[0x5a_u8; 21][..], &[0x5a_u8; 32][..], b""] {
+        let fixture = Fixture::new();
+        let writer = PersistedCommitWriter::new(&fixture.objects, &fixture.content);
+        let base = writer.empty_view().await.unwrap();
+        let submodule = value(&fixture.content, pinned, FileKind::GitSubmodule);
+        let first = writer
+            .write(
+                base,
+                proposal(1, None, "lib", None, Some(submodule), metadata("lib", 1)),
+            )
+            .await
+            .unwrap();
+        // A SHA-1 repository cannot hold a SHA-256 gitlink either.
+        let (_git_dir, git_repo) = bare();
+        let result = export_revision_history(
+            &fixture.objects,
+            &fixture.content,
+            first.resulting_view,
+            base,
+            default_changes(&fixture, &[1]).await,
+            &git_repo,
+            &ExportOptions::default(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ExportError::InvalidSubmodule { name, .. }) if name == "lib"),
+            "{} pinned bytes: {result:?}",
+            pinned.len()
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_a_selected_view_with_unresolved_conflicts() {
     let fixture = Fixture::new();
     let (base, _first, second) = two_revisions(&fixture).await;

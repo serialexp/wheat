@@ -187,6 +187,8 @@ pub enum ExportError {
     ProjectedCommits(#[source] wheat_store::CollectionError),
     #[error("Git export failed: {0}")]
     Git(String),
+    #[error("submodule entry {name:?} cannot be exported: {reason}")]
+    InvalidSubmodule { name: String, reason: String },
 }
 
 struct ChainEntry {
@@ -656,11 +658,16 @@ fn write_tree<'a, O: ImmutableObjectStore>(
                             .await?,
                     )
                 }
+                DirectoryEntry::File(file) if file.kind == FileKind::GitSubmodule => (
+                    gix::objs::tree::EntryKind::Commit.into(),
+                    submodule_commit(content, git, file.content, &name)?,
+                ),
                 DirectoryEntry::File(file) => {
                     let mode: gix::objs::tree::EntryMode = match file.kind {
                         FileKind::Regular => gix::objs::tree::EntryKind::Blob,
                         FileKind::Executable => gix::objs::tree::EntryKind::BlobExecutable,
                         FileKind::Symlink => gix::objs::tree::EntryKind::Link,
+                        FileKind::GitSubmodule => unreachable!("matched above"),
                     }
                     .into();
                     let oid = if let Some((DirectoryEntry::File(seeded), seeded_mode, oid)) = seeded
@@ -919,6 +926,39 @@ fn write_blob(
     let mut reader = content.reader(id)?;
     gix::objs::Write::write_stream(&git.objects, gix::objs::Kind::Blob, length, &mut reader)
         .map_err(git_error)
+}
+
+/// The pinned commit a [`FileKind::GitSubmodule`] entry named `name` holds, as a gitlink
+/// of `git`: its content must be one object id of the repository's hash kind. The
+/// commit itself belongs to the submodule and is never looked up here.
+fn submodule_commit(
+    content: &ContentStore,
+    git: &gix::Repository,
+    id: ContentId,
+    name: &str,
+) -> Result<gix::ObjectId, ExportError> {
+    let invalid = |reason: String| ExportError::InvalidSubmodule {
+        name: name.to_owned(),
+        reason,
+    };
+    let bytes = match content.get_bounded(id, 32) {
+        Ok(bytes) => bytes,
+        Err(ContentStoreError::TooLarge { .. }) => {
+            return Err(invalid("holds more than an object id".to_owned()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    wheat_core::validate_git_submodule_oid(&bytes).map_err(invalid)?;
+    let oid =
+        gix::ObjectId::try_from(bytes.as_slice()).map_err(|error| invalid(error.to_string()))?;
+    if oid.kind() != git.object_hash() {
+        return Err(invalid(format!(
+            "pins a {} commit in a {} repository",
+            oid.kind(),
+            git.object_hash()
+        )));
+    }
+    Ok(oid)
 }
 
 fn git_error(error: impl std::fmt::Display) -> ExportError {

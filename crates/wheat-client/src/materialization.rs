@@ -24,8 +24,9 @@ use thiserror::Error;
 use uuid::Uuid;
 use wheat_core::{
     ContentId, FileKind, FileValue, MATERIALIZATION_PROGRESS_RECORD_ENCODED_SIZE,
-    MaterializationProgressFields, TreeId, ViewId, decode_materialization_progress_record,
-    encode_materialization_progress_fields, encode_materialization_progress_record,
+    MaterializationProgressFields, TreeId, VerifiedContent, ViewId,
+    decode_materialization_progress_record, encode_materialization_progress_fields,
+    encode_materialization_progress_record,
 };
 use wheat_ignore::WORKSPACE_CONTROL_NAMES as RESERVED;
 use wheat_store::{
@@ -127,6 +128,9 @@ pub fn workspace_holds(
     let Some(value) = value else {
         return path_is_absent(root, path);
     };
+    if value.kind == FileKind::GitSubmodule {
+        return workspace_holds_submodule(root, path, value);
+    }
     let expected = value_preimage(content, value)?;
     match authenticate_workspace_preimage(root, Path::new(path), &expected, MAX_FILE_BYTES) {
         Ok(matches) => Ok(matches),
@@ -138,6 +142,171 @@ pub fn workspace_holds(
         ) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether the workspace holds the submodule `value` at `path`: a directory checked out
+/// at its commit, or one with no commit checked out, which status reads as unchanged.
+fn workspace_holds_submodule(root: &Path, path: &str, value: FileValue) -> Result<bool> {
+    if !path_is_directory(root, path)? {
+        return Ok(false);
+    }
+    Ok(match crate::submodules::checkout_commit(root, path)? {
+        None => true,
+        Some(commit) => VerifiedContent::new(commit.as_slice()).id() == value.content,
+    })
+}
+
+/// What a plan does to Git submodule directories beside its leaf installs. A submodule
+/// is a directory Wheat makes and never writes into: what is checked out there belongs
+/// to Git. Recovery derives these from the trees again, as it does the installs, and
+/// each step is idempotent, so they are not journaled.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct SubmoduleDirectories {
+    /// The target's submodules whose directories must exist; one that already does,
+    /// checked out or not, is left as it is.
+    ensure: Vec<String>,
+    /// Submodules the target drops: each directory is removed when empty, with its
+    /// emptied parents. A populated checkout is left alone, and status then reports
+    /// it as a nested repository.
+    release: Vec<String>,
+}
+
+fn is_submodule(value: Option<FileValue>) -> bool {
+    value.is_some_and(|value| value.kind == FileKind::GitSubmodule)
+}
+
+/// Checks that a submodule entry holds one Git object id, as the importer stores it.
+fn validate_submodule(content: &ContentStore, path: &str, value: FileValue) -> Result<()> {
+    let commit = content
+        .get_bounded(value.content, 32)
+        .with_context(|| format!("submodule entry {path:?} is not a Git commit id"))?;
+    wheat_core::validate_git_submodule_oid(&commit)
+        .map_err(|reason| anyhow::anyhow!("submodule entry {path:?}: {reason}"))
+}
+
+/// The target files a first materialization installs, and its submodule directories.
+fn split_submodules(
+    content: &ContentStore,
+    files: Vec<TreeFile>,
+) -> Result<(Vec<TreeFile>, SubmoduleDirectories)> {
+    let mut directories = SubmoduleDirectories::default();
+    let mut leaves = Vec::with_capacity(files.len());
+    for file in files {
+        if file.value.kind == FileKind::GitSubmodule {
+            validate_submodule(content, &file.path, file.value)?;
+            directories.ensure.push(file.path);
+        } else {
+            leaves.push(file);
+        }
+    }
+    Ok((leaves, directories))
+}
+
+fn initial_installs(files: Vec<TreeFile>) -> Vec<Install> {
+    files
+        .into_iter()
+        .enumerate()
+        .map(|(index, file)| Install {
+            path: file.path,
+            old: None,
+            new: Some(file.value),
+            observed: None,
+            restore_consent: false,
+            empty_directory: false,
+            staged: format!("leaf-{index:08x}"),
+            tombstone: None,
+        })
+        .collect()
+}
+
+/// Refuses, before anything is written, a plan whose submodule directories cannot be
+/// made or whose files would land in a populated checkout.
+fn preflight_submodule_directories(
+    root: &Path,
+    installs: &[Install],
+    directories: &SubmoduleDirectories,
+) -> Result<()> {
+    let removed = installs
+        .iter()
+        .filter(|install| install.old.is_some() && install.new.is_none())
+        .map(|install| install.path.as_str())
+        .collect::<HashSet<_>>();
+    for path in &directories.ensure {
+        let cleared = removed.contains(path.as_str())
+            || path_ancestors(path).any(|ancestor| removed.contains(ancestor));
+        match read_workspace_file(root, Path::new(path), 0) {
+            Ok(None) | Err(WorkspaceFileError::LeafIsDirectory) => {}
+            Ok(Some(_))
+            | Err(WorkspaceFileError::AncestorNotDirectory | WorkspaceFileError::TooLarge { .. })
+                if cleared => {}
+            Ok(Some(_)) | Err(WorkspaceFileError::TooLarge { .. }) => bail!(
+                "refusing to overwrite untracked workspace path {path:?} with a submodule directory"
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect submodule path {path:?}"));
+            }
+        }
+    }
+    let populated = |path: &str| -> Result<bool> {
+        Ok(path_is_directory(root, path)? && !directory_is_empty(root, path)?)
+    };
+    // In a materialization, an empty-directory install is a submodule becoming a file.
+    for install in installs.iter().filter(|install| install.empty_directory) {
+        ensure!(
+            !populated(&install.path)?,
+            "refusing to replace populated submodule checkout {:?}",
+            install.path
+        );
+    }
+    if !directories.release.is_empty() {
+        let mut target_directories = HashSet::new();
+        for install in installs.iter().filter(|install| install.new.is_some()) {
+            insert_parent_paths(&install.path, &mut target_directories);
+        }
+        for path in &directories.release {
+            ensure!(
+                !(target_directories.contains(path.as_str()) && populated(path)?),
+                "refusing to write tracked files into populated submodule checkout {path:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Releases and makes the plan's submodule directories, after its leaf installs.
+fn apply_submodule_directories(root: &Path, directories: &SubmoduleDirectories) -> Result<()> {
+    for path in &directories.release {
+        release_submodule_directory(root, path)
+            .with_context(|| format!("remove submodule directory {path:?}"))?;
+    }
+    for path in &directories.ensure {
+        ensure_parent_directories(root, path)
+            .and_then(|()| {
+                let (parent, name) = open_parent(root, path)?;
+                mkdirat_if_missing(&parent, name, 0o755)
+            })
+            .with_context(|| format!("make submodule directory {path:?}"))?;
+    }
+    checkpoint("submodule-directories")
+}
+
+/// Removes the directory of a dropped submodule when it is empty, then each parent it
+/// leaves empty. Anything else there, a checkout above all, stays.
+fn release_submodule_directory(root: &Path, path: &str) -> Result<()> {
+    let mut current = Some(path);
+    while let Some(relative) = current {
+        if !path_is_directory(root, relative)? {
+            return Ok(());
+        }
+        let (parent, name) = open_parent(root, relative)?;
+        match remove_directory_if_exists(&parent, name) {
+            Ok(()) => parent.sync_all()?,
+            Err(error) if is_directory_not_empty(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        current = relative.rsplit_once('/').map(|(parent, _)| parent);
+    }
+    Ok(())
 }
 
 /// The leaf that materializing `value` leaves, from the store's length metadata.
@@ -495,30 +664,19 @@ pub async fn materialize_locked(
 
     let transaction_id = Uuid::now_v7();
     let source = metadata.materialized.clone();
-    let installs = if let Some(current) = &source {
+    let (installs, submodules) = if let Some(current) = &source {
         plan_delta(repository, current.tree, tree, transaction_id).await?
     } else {
         let files = target_files(repository, tree).await?;
+        let (files, submodules) = split_submodules(&repository.content, files)?;
         validate_materializable(repository, &files)?;
         validate_initial_workspace(root, &files)?;
-        files
-            .into_iter()
-            .enumerate()
-            .map(|(index, file)| Install {
-                path: file.path,
-                old: None,
-                new: Some(file.value),
-                observed: None,
-                restore_consent: false,
-                empty_directory: false,
-                staged: format!("leaf-{index:08x}"),
-                tombstone: None,
-            })
-            .collect()
+        (initial_installs(files), submodules)
     };
+    preflight_submodule_directories(root, &installs, &submodules)?;
     let installs = preflight_materialization(root, repository, installs)?;
     // Before the journal exists, so a refusal leaves the workspace untouched.
-    dot_git.check(writes(&installs))?;
+    dot_git.check(writes(&installs).chain(submodules.ensure.iter().map(String::as_str)))?;
     let journal = Journal {
         version: VERSION,
         operation: Operation::Materialize,
@@ -566,6 +724,7 @@ pub async fn materialize_locked(
     checkpoint("journal-created")?;
     let complete = roll_forward(root, repository, &tx, &mut progress, &journal, &planner)?;
     checkpoint("all-installed")?;
+    apply_submodule_directories(root, &submodules)?;
     publish_target(root, metadata, &journal)?;
     checkpoint("target-published")?;
     if !complete {
@@ -612,6 +771,7 @@ pub async fn restore(
     normalized_selectors.dedup();
     validate_selectors(&normalized_selectors)?;
     let selected = expand_restore_selectors(repository, pinned.tree, &normalized_selectors).await?;
+    let (selected, submodules) = split_selected_submodules(&repository.content, selected)?;
 
     let transaction_id = Uuid::now_v7();
     let mut installs = Vec::with_capacity(selected.len() + normalized_selectors.len());
@@ -692,9 +852,6 @@ pub async fn restore(
             tombstone: None,
         });
     }
-    if installs.is_empty() {
-        return Ok(0);
-    }
     installs.sort_by(|left, right| left.path.cmp(&right.path));
     for (index, install) in installs.iter_mut().enumerate() {
         install.staged = format!("leaf-{index:08x}");
@@ -704,7 +861,13 @@ pub async fn restore(
         }
     }
     // Before the journal exists, so a refusal leaves the workspace untouched.
-    dot_git.check(writes(&installs))?;
+    preflight_submodule_directories(root, &installs, &submodules)?;
+    dot_git.check(writes(&installs).chain(submodules.ensure.iter().map(String::as_str)))?;
+    if installs.is_empty() {
+        // Making a directory needs no journal: doing it again is harmless.
+        apply_submodule_directories(root, &submodules)?;
+        return Ok(0);
+    }
     let journal = Journal {
         version: VERSION,
         operation: Operation::Restore,
@@ -743,6 +906,7 @@ pub async fn restore(
         Err(error) => return Err(error),
     };
     checkpoint("all-installed")?;
+    apply_submodule_directories(root, &submodules)?;
     if !complete {
         append_completion(
             &mut progress,
@@ -793,6 +957,27 @@ fn validate_selectors(selectors: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The selected files a restore writes, and the directories of the selected submodules.
+fn split_selected_submodules(
+    content: &ContentStore,
+    selected: std::collections::BTreeMap<String, FileValue>,
+) -> Result<(
+    std::collections::BTreeMap<String, FileValue>,
+    SubmoduleDirectories,
+)> {
+    let mut directories = SubmoduleDirectories::default();
+    let mut files = std::collections::BTreeMap::new();
+    for (path, value) in selected {
+        if value.kind == FileKind::GitSubmodule {
+            validate_submodule(content, &path, value)?;
+            directories.ensure.push(path);
+        } else {
+            files.insert(path, value);
+        }
+    }
+    Ok((files, directories))
+}
+
 async fn expand_restore_selectors(
     repository: &LocalRepository,
     tree: TreeId,
@@ -839,7 +1024,7 @@ pub async fn recover_locked(
         crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
         return Ok(());
     };
-    authenticate_journal(repository, metadata, &journal).await?;
+    let submodules = authenticate_journal(repository, metadata, &journal).await?;
     let (tx, mut progress) = open_transaction(root, journal.transaction_id)?;
     let progress_state = read_progress(
         &mut progress,
@@ -885,6 +1070,7 @@ pub async fn recover_locked(
         }
         Err(error) => return Err(error),
     };
+    apply_submodule_directories(root, &submodules)?;
     if journal.operation == Operation::Materialize {
         publish_target(root, metadata, &journal)?;
         checkpoint("target-published")?;
@@ -942,19 +1128,40 @@ async fn target_files(repository: &LocalRepository, tree: TreeId) -> Result<Vec<
     Ok(files)
 }
 
+/// The leaf installs that take the workspace from tree `old` to `new`, and what
+/// happens to submodule directories. A submodule is never an install: one the target
+/// keeps or adds needs its directory, and one it drops releases it. A submodule that
+/// becomes a file is an empty-directory install, which refuses a populated checkout;
+/// a file that becomes a submodule is deleted before its directory is made.
 async fn plan_delta(
     repository: &LocalRepository,
     old: TreeId,
     new: TreeId,
     transaction_id: Uuid,
-) -> Result<Vec<Install>> {
+) -> Result<(Vec<Install>, SubmoduleDirectories)> {
     let store = MerkleTreeStore::new(&repository.objects);
     let mut cursor = store.diff_cursor(old, new, TreeDiffLimits::default());
     let mut installs = Vec::new();
+    let mut directories = SubmoduleDirectories::default();
     let mut total = 0_u64;
     while let Some(change) = cursor.next().await? {
         validate_path(&change.path)?;
-        if let Some(value) = change.new {
+        let was_submodule = is_submodule(change.old);
+        if let Some(value) = change
+            .new
+            .filter(|value| value.kind == FileKind::GitSubmodule)
+        {
+            validate_submodule(&repository.content, &change.path, value)?;
+            directories.ensure.push(change.path.clone());
+        } else if was_submodule && change.new.is_none() {
+            directories.release.push(change.path.clone());
+        }
+        let old = change.old.filter(|value| value.kind.is_materialized_file());
+        let new = change.new.filter(|value| value.kind.is_materialized_file());
+        if old.is_none() && new.is_none() {
+            continue;
+        }
+        if let Some(value) = new {
             total = total
                 .checked_add(materializable_length(&repository.content, value)?)
                 .context("materialization byte count overflow")?;
@@ -963,19 +1170,16 @@ async fn plan_delta(
                 "materialization exceeds total byte limit"
             );
         }
-        let index = installs.len();
         installs.push(Install {
             path: change.path,
-            old: change.old,
-            new: change.new,
+            old,
+            new,
             observed: None,
             restore_consent: false,
-            empty_directory: false,
-            staged: format!("leaf-{index:08x}"),
-            tombstone: change
-                .new
-                .is_none()
-                .then(|| format!("wheat-delete-v1:{transaction_id}:{index:08x}").into_bytes()),
+            empty_directory: was_submodule,
+            // Both are named once the installs are in order, below.
+            staged: String::new(),
+            tombstone: None,
         });
     }
     // Apply removals before additions so a tracked leaf may become a directory,
@@ -1007,14 +1211,16 @@ async fn plan_delta(
             .is_none()
             .then(|| format!("wheat-delete-v1:{transaction_id}:{index:08x}").into_bytes());
     }
-    Ok(installs)
+    Ok((installs, directories))
 }
 
+/// Authenticates the journal against the trees it names, and returns the submodule
+/// directories its plan makes and releases, derived from them again.
 async fn authenticate_journal(
     repository: &LocalRepository,
     metadata: &WorkspaceMetadata,
     journal: &Journal,
-) -> Result<()> {
+) -> Result<SubmoduleDirectories> {
     ensure!(
         journal.version == VERSION
             && journal.workspace_id == metadata.workspace_id
@@ -1024,7 +1230,7 @@ async fn authenticate_journal(
                 || metadata.materialized.as_ref() == Some(&journal.target)),
         "materialization journal does not belong to this workspace/store state"
     );
-    let expected = match journal.operation {
+    let (expected, submodules) = match journal.operation {
         Operation::Materialize => {
             ensure!(
                 journal.selectors.is_empty(),
@@ -1041,21 +1247,11 @@ async fn authenticate_journal(
                     )
                     .await?
                 }
-                None => target_files(repository, journal.target.tree)
-                    .await?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, file)| Install {
-                        path: file.path,
-                        old: None,
-                        new: Some(file.value),
-                        observed: None,
-                        restore_consent: false,
-                        empty_directory: false,
-                        staged: format!("leaf-{index:08x}"),
-                        tombstone: None,
-                    })
-                    .collect(),
+                None => {
+                    let files = target_files(repository, journal.target.tree).await?;
+                    let (files, submodules) = split_submodules(&repository.content, files)?;
+                    (initial_installs(files), submodules)
+                }
             }
         }
         Operation::Restore => {
@@ -1071,6 +1267,7 @@ async fn authenticate_journal(
             let selected =
                 expand_restore_selectors(repository, journal.target.tree, &journal.selectors)
                     .await?;
+            let (selected, submodules) = split_selected_submodules(&repository.content, selected)?;
             ensure!(
                 journal.installs.iter().all(|install| match install.new {
                     Some(value) => selected.get(&install.path).copied() == Some(value),
@@ -1091,7 +1288,7 @@ async fn authenticate_journal(
                     .all(|pair| pair[0].path < pair[1].path),
                 "restore journal installs are not canonical"
             );
-            journal
+            let installs = journal
                 .installs
                 .iter()
                 .enumerate()
@@ -1115,14 +1312,15 @@ async fn authenticate_journal(
                     );
                     Ok(install.clone())
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            (installs, submodules)
         }
     };
     ensure!(
         journal.installs == expected,
         "journal does not match authenticated tree delta"
     );
-    Ok(())
+    Ok(submodules)
 }
 
 async fn authenticate_target(repository: &LocalRepository, journal: &Journal) -> Result<()> {
@@ -1751,11 +1949,22 @@ fn prepare_install<'a>(
         remove_replaced_directory(root, tx, install, planner)?;
     }
     if install.empty_directory {
-        if !(path_is_directory(root, &install.path)? && directory_is_empty(root, &install.path)?) {
-            return Err(restore_invalidated(format!(
-                "workspace directory {:?} changed after consent",
-                install.path
-            )));
+        // Absent is fine: the directory is only removed once the install's intent is
+        // recorded, and a recovered run may find it already gone.
+        let is_directory = path_is_directory(root, &install.path)?;
+        let cleared = if is_directory {
+            directory_is_empty(root, &install.path)?
+        } else {
+            path_is_absent(root, &install.path)?
+        };
+        if !cleared {
+            return Err(invalidated_install(
+                install,
+                format!(
+                    "workspace directory {:?} changed after preflight",
+                    install.path
+                ),
+            ));
         }
     } else if !authenticate_install_preimage(root, install, loaded.old.as_ref())? {
         if install.restore_consent {
@@ -2357,11 +2566,14 @@ fn validate_journal_bounds(journal: &Journal) -> Result<()> {
                 journal.selectors.is_empty(),
                 "materialization journal contains restore selectors"
             );
+            // A materialization clears an empty directory only for a submodule that
+            // becomes a file; authentication re-derives exactly which.
             ensure!(
                 journal
                     .installs
                     .iter()
-                    .all(|install| !install.empty_directory),
+                    .all(|install| !install.empty_directory
+                        || (install.old.is_none() && install.new.is_some())),
                 "materialization journal contains restore structure"
             );
         }
@@ -2937,6 +3149,7 @@ fn create_leaf_at(
             sys::symlink_at(&target, directory, name).context("stage symlink")?;
         }
         (FileKind::Symlink, LeafSource::Marker(_)) => bail!("a tombstone is a regular file"),
+        (FileKind::GitSubmodule, _) => bail!("a submodule is a directory, never a staged leaf"),
         (kind, source) => {
             let mode = if kind == FileKind::Executable {
                 0o755

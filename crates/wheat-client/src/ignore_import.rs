@@ -64,21 +64,30 @@ pub fn import(
         .materialized
         .as_ref()
         .context("Wheat workspace has not been materialized")?;
-    let tracked = runtime
-        .block_on(
-            MerkleTreeStore::new(&repository.objects)
-                .walk_files(materialized.tree, TreeWalkLimits::default()),
-        )?
-        .into_iter()
-        .map(|file| file.path)
-        .collect();
+    let mut tracked = std::collections::BTreeSet::new();
+    let mut submodules = std::collections::BTreeSet::new();
+    for file in runtime.block_on(
+        MerkleTreeStore::new(&repository.objects)
+            .walk_files(materialized.tree, TreeWalkLimits::default()),
+    )? {
+        if file.value.kind == wheat_core::FileKind::GitSubmodule {
+            submodules.insert(file.path.clone());
+        }
+        tracked.insert(file.path);
+    }
 
     let global = wheat_ignore::loader::read_global_ignore();
     let global = global
         .as_ref()
         .map(|(content, path)| (content.as_str(), path.clone()));
     let mut ignores = wheat_ignore::stack::IgnoreStack::new(global, &[]);
-    let walk = walk_workspace(root, &tracked, &mut ignores, WalkLimits::default())?;
+    let walk = walk_workspace(
+        root,
+        &tracked,
+        &submodules,
+        &mut ignores,
+        WalkLimits::default(),
+    )?;
 
     let mut imported = ImportedIgnores {
         truncated: walk.truncated,

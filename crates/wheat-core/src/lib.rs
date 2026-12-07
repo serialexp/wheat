@@ -69,7 +69,7 @@ pub use model::{
     EditSubsumption, EditTransition, FailedEditEvidence, FileKind, FileValue, MAX_COMBINES,
     OrderIndexMismatch, RangeMax, RejectedEdit, RepositoryClosure, RepositoryState, RepositoryView,
     RevisionEdits, RevisionMapChild, RevisionMapNode, RevisionMetadata, SourceProvenance,
-    Timestamp, Tree, ViewOrder, next_generation,
+    Timestamp, Tree, ViewOrder, next_generation, validate_git_submodule_oid,
 };
 pub use persisted::{RepositoryStateRecord, ViewRecord};
 pub use repository::{

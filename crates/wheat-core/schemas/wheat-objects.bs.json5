@@ -124,7 +124,8 @@
     },
     FileKindV1: {
       sequence: [
-        // 0 = regular, 1 = executable, 2 = symbolic link.
+        // 0 = regular, 1 = executable, 2 = symbolic link, 3 = Git submodule
+        // (content is the pinned 20- or 32-byte Git commit id).
         { name: "value", type: "uint8" },
       ],
     },

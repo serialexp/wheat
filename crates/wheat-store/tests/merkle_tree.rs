@@ -269,6 +269,13 @@ async fn file_kind_changes_tree_identity_and_all_kinds_survive_reopen() {
                         kind: FileKind::Symlink,
                     }),
                 },
+                TreeEdit {
+                    path: vec!["submodule".into()],
+                    value: Some(FileValue {
+                        content: id,
+                        kind: FileKind::GitSubmodule,
+                    }),
+                },
             ],
         )
         .await
@@ -280,6 +287,7 @@ async fn file_kind_changes_tree_identity_and_all_kinds_survive_reopen() {
         ("regular", FileKind::Regular),
         ("executable", FileKind::Executable),
         ("symlink", FileKind::Symlink),
+        ("submodule", FileKind::GitSubmodule),
     ] {
         assert_eq!(
             trees.lookup(all, &[path.into()]).await.unwrap(),

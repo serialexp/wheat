@@ -17,3 +17,5 @@ mod journal;
 mod push;
 #[path = "../staged_import.rs"]
 mod staged_import;
+#[path = "../submodule.rs"]
+mod submodule;

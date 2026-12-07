@@ -16,8 +16,8 @@ use crate::{
     local::LocalRepository,
     stat_cache::{Observed, StatCache},
     workspace_files::{
-        FileStamp, SAMPLED_FILE_BYTES, WorkspaceStats, absent_where_shape_changed,
-        analyze_workspace_file, sample_workspace_file,
+        FileStamp, SAMPLED_FILE_BYTES, WorkspaceFileError, WorkspaceStats,
+        absent_where_shape_changed, analyze_workspace_file, sample_workspace_file,
     },
     workspace_metadata::WorkspaceMetadata,
 };
@@ -54,6 +54,9 @@ pub struct WorkspaceScan {
     pub changes: Vec<ScannedChange>,
     /// Complete set of tracked paths from the materialized tree.
     pub tracked_paths: std::collections::BTreeSet<String>,
+    /// The tracked paths that are Git submodules: directories holding another
+    /// repository's checkout, which the untracked walk never enters.
+    pub submodule_paths: std::collections::BTreeSet<String>,
     pub reads: ScanReads,
 }
 
@@ -83,6 +86,9 @@ pub struct ScannedChange {
     /// Canonical text is retained only when the caller's inline bound permits it.
     pub baseline_text: Option<Vec<u8>>,
     pub workspace_text: Option<Vec<u8>>,
+    /// The pinned commit id of each side that is a Git submodule.
+    pub baseline_commit: Option<Vec<u8>>,
+    pub workspace_commit: Option<Vec<u8>>,
 }
 
 pub fn scan(
@@ -174,16 +180,33 @@ pub fn scan_locked(
     let mut reads = ScanReads::default();
     let mut changes = Vec::new();
     let mut tracked_paths = std::collections::BTreeSet::new();
+    let mut submodule_paths = std::collections::BTreeSet::new();
     let check = tracing::debug_span!("check_tracked_files").entered();
     let mut stats = WorkspaceStats::new(workspace_root)
         .with_context(|| format!("open workspace {}", workspace_root.display()))?;
     for file in files {
         tracked_paths.insert(file.path.clone());
+        if file.value.kind == FileKind::GitSubmodule {
+            submodule_paths.insert(file.path.clone());
+        }
         if !filter.matches(&file.path) {
             continue;
         }
         let path = Path::new(&file.path);
-        let stamp = absent_where_shape_changed(stats.stat(path))
+        let stat = stats.stat(path);
+        if file.value.kind == FileKind::GitSubmodule
+            && matches!(stat, Err(WorkspaceFileError::LeafIsDirectory))
+        {
+            changes.extend(scan_submodule(
+                workspace_root,
+                repository,
+                &file.path,
+                file.value,
+                &mut reads,
+            )?);
+            continue;
+        }
+        let stamp = absent_where_shape_changed(stat)
             .with_context(|| format!("inspect tracked workspace path {}", file.path))?;
         let cached = match stamp {
             Some(_) => cache.get(&file.path).copied(),
@@ -204,6 +227,7 @@ pub fn scan_locked(
                         content_changed: cached.content != file.value.content,
                         kind_changed: cached.kind != file.value.kind,
                         deleted: false,
+                        baseline_commit: submodule_commit(&baseline, &baseline_bytes),
                         baseline_text: inline_text(baseline.text, baseline_bytes, 0),
                         baseline,
                         workspace: Some(DiffDescriptor {
@@ -213,6 +237,7 @@ pub fn scan_locked(
                             text: Some(cached.text),
                         }),
                         workspace_text: None,
+                        workspace_commit: None,
                     });
                     continue;
                 }
@@ -233,10 +258,12 @@ pub fn scan_locked(
                     content_changed: true,
                     kind_changed: false,
                     deleted: false,
+                    baseline_commit: submodule_commit(&baseline, &baseline_bytes),
                     baseline_text: inline_text(baseline.text, baseline_bytes, 0),
                     baseline,
                     workspace: None,
                     workspace_text: None,
+                    workspace_commit: None,
                 });
                 continue;
             }
@@ -250,6 +277,7 @@ pub fn scan_locked(
         ))
         .with_context(|| format!("inspect tracked workspace path {}", file.path))?;
         let Some(observed) = observed else {
+            let baseline_commit = submodule_commit(&baseline, &baseline_bytes);
             let baseline_text = inline_text(baseline.text, baseline_bytes, max_inline_text_bytes);
             changes.push(ScannedChange {
                 path: file.path,
@@ -260,6 +288,8 @@ pub fn scan_locked(
                 workspace: None,
                 baseline_text,
                 workspace_text: None,
+                baseline_commit,
+                workspace_commit: None,
             });
             continue;
         };
@@ -287,6 +317,7 @@ pub fn scan_locked(
                 bytes: observed.bytes,
                 text: Some(observed.text),
             };
+            let baseline_commit = submodule_commit(&baseline, &baseline_bytes);
             let baseline_text = inline_text(baseline.text, baseline_bytes, max_inline_text_bytes);
             let workspace_text = observed.retained_text;
             changes.push(ScannedChange {
@@ -298,6 +329,8 @@ pub fn scan_locked(
                 workspace: Some(workspace_descriptor),
                 baseline_text,
                 workspace_text,
+                baseline_commit,
+                workspace_commit: None,
             });
         }
     }
@@ -319,8 +352,46 @@ pub fn scan_locked(
         effective_view: workspace.effective_view(),
         changes,
         tracked_paths,
+        submodule_paths,
         reads,
     })
+}
+
+/// Compares the tracked submodule at `path`, whose workspace path is a directory, with
+/// the commit its checkout holds. A directory that is not a checkout yet, or one whose
+/// `HEAD` names no commit, is the submodule left uninitialized: unchanged, as in Git.
+fn scan_submodule(
+    workspace_root: &Path,
+    repository: &LocalRepository,
+    path: &str,
+    baseline: FileValue,
+    reads: &mut ScanReads,
+) -> Result<Option<ScannedChange>> {
+    let Some(commit) = crate::submodules::checkout_commit(workspace_root, path)? else {
+        return Ok(None);
+    };
+    let content = wheat_core::VerifiedContent::new(commit.as_slice()).id();
+    if content == baseline.content {
+        return Ok(None);
+    }
+    let (baseline, baseline_bytes) = read_baseline(repository, baseline, reads)?;
+    Ok(Some(ScannedChange {
+        path: path.to_owned(),
+        content_changed: true,
+        kind_changed: false,
+        deleted: false,
+        baseline_commit: submodule_commit(&baseline, &baseline_bytes),
+        baseline,
+        workspace: Some(DiffDescriptor {
+            kind: FileKind::GitSubmodule,
+            content,
+            bytes: commit.len(),
+            text: Some(false),
+        }),
+        baseline_text: None,
+        workspace_text: None,
+        workspace_commit: Some(commit),
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -427,10 +498,18 @@ fn descriptor(kind: FileKind, content: ContentId, bytes: &[u8]) -> DiffDescripto
         content,
         bytes: bytes.len(),
         text: Some(
-            kind != FileKind::Symlink
+            !kind.is_byte_exact()
                 && text_capture::classify(bytes) == text_capture::CaptureKind::Text,
         ),
     }
+}
+
+/// The commit a submodule baseline pins: its whole content, which the bounded baseline
+/// read always holds.
+fn submodule_commit(baseline: &DiffDescriptor, bytes: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    (baseline.kind == FileKind::GitSubmodule)
+        .then(|| bytes.clone())
+        .flatten()
 }
 
 fn inline_text(text: Option<bool>, bytes: Option<Vec<u8>>, limit: usize) -> Option<Vec<u8>> {

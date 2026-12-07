@@ -266,6 +266,7 @@ impl std::fmt::Display for Found {
                     FileKind::Regular => "a file",
                     FileKind::Executable => "an executable file",
                     FileKind::Symlink => "a symlink",
+                    FileKind::GitSubmodule => "a Git submodule",
                 };
                 write!(formatter, "it found {kind} with content {content}")
             }

@@ -3,6 +3,21 @@
 Open work. When an item is done, move it to `TODO_DONE.md` under the same heading, in
 the same commit.
 
+## Found while adding Git submodules (2026-12-07)
+
+- [ ] **Recovering a materialization whose plan dropped satisfied installs.**
+  `preflight_materialization` (`crates/wheat-client/src/materialization.rs`) drops the
+  installs the workspace already satisfies, and the journal records what is left. But
+  `authenticate_journal` rebuilds the full `plan_delta` and requires
+  `journal.installs == expected`, so recovering such a journal after a crash would
+  refuse it ("journal does not match authenticated tree delta") and leave the workspace
+  stuck. Found by reading, in place since e30bef6; confirm with a crash-recovery test,
+  then authenticate the journal as the full plan minus installs the workspace satisfies.
+- [ ] **A scan opens every submodule checkout.** `workspace_scan` reads each tracked
+  submodule's HEAD with `gix::open` on every scan, with no stat-cache entry for it. A
+  repository with hundreds of submodules pays hundreds of opens per `wheat status`. Key
+  a cache entry on the checkout's `.git`/`HEAD` metadata, and add a bench case.
+
 ## Found while profiling Gothab's branch resolution (2026-11-27)
 
 - [ ] **`stored_bytes_follow_writes_reopen_and_repack` fails under load.** In a loaded

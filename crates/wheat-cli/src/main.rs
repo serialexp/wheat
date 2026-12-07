@@ -187,6 +187,28 @@ enum Command {
     /// Settings of this store's native remote.
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Check out Git submodules the tree pins.
+    #[command(subcommand)]
+    Submodule(SubmoduleCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum SubmoduleCommand {
+    /// Clone each submodule `.gitmodules` describes and check out the commit the
+    /// materialized tree pins, as `git submodule update --init` does. Only `https://`,
+    /// `http://` and `ssh://` URLs are cloned, and a submodule with no `.gitmodules`
+    /// entry never is. A checkout already there is left alone.
+    Update(SubmoduleUpdateArgs),
+}
+
+#[derive(Debug, Args)]
+struct SubmoduleUpdateArgs {
+    /// The superproject's URL, which relative submodule URLs (`./`, `../`) resolve
+    /// against.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Submodule paths to update; every one `.gitmodules` describes when none are given.
+    paths: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -886,7 +908,8 @@ struct ResolveArgs {
     /// Conflicted revision (inferred from the paths, or the only conflict, when omitted).
     #[arg(long)]
     revision: Option<String>,
-    /// Resolved UTF-8 content for the one named path, in place of its workspace file.
+    /// Resolved UTF-8 content for the one named path, in place of its workspace file; for
+    /// a Git submodule, the commit it pins in hex.
     #[arg(long, conflicts_with = "delete")]
     value: Option<String>,
     /// Resolved file kind with --value (defaults to the target tree's existing kind, or
@@ -1040,6 +1063,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Pull(_) => "pull",
         Command::Publish(_) => "publish",
         Command::Remote(RemoteCommand::Labels { .. }) => "remote.labels",
+        Command::Submodule(SubmoduleCommand::Update(_)) => "submodule.update",
     }
 }
 
@@ -1239,6 +1263,39 @@ fn execute(cli: Cli) -> Result<Success> {
                 },
                 format,
             )
+        }
+        Command::Submodule(SubmoduleCommand::Update(arguments)) => {
+            let report = wheat_client::submodules::update(
+                &requested_workspace,
+                cli.store.as_deref(),
+                &wheat_client::submodules::UpdateRequest {
+                    paths: arguments.paths,
+                    base_url: arguments.base_url,
+                },
+            )?;
+            let mut human = String::new();
+            for submodule in &report.submodules {
+                use wheat_client::submodules::SubmoduleOutcome;
+                let (path, commit) = (&submodule.path, &submodule.commit);
+                match &submodule.outcome {
+                    SubmoduleOutcome::CheckedOut { url } => {
+                        writeln!(human, "checked out {path} at {commit} from {url}")?
+                    }
+                    SubmoduleOutcome::Current => writeln!(human, "{path} is already at {commit}")?,
+                    SubmoduleOutcome::LeftAtOtherCommit { checked_out } => writeln!(
+                        human,
+                        "left {path} at {checked_out}; the tree pins {commit}"
+                    )?,
+                    SubmoduleOutcome::NotInGitmodules => writeln!(
+                        human,
+                        "skipped {path}: .gitmodules does not say where it comes from"
+                    )?,
+                }
+            }
+            if report.submodules.is_empty() {
+                writeln!(human, "no submodules to update")?;
+            }
+            Success::new("submodule.update", &report, human)
         }
         Command::Ignore(IgnoreCommand::Import) => {
             let context = resolve_context(&requested_workspace, cli.store.as_deref())?;
@@ -2987,8 +3044,14 @@ fn put_captured_value(
     value: &str,
     kind: FileKind,
 ) -> Result<ContentId> {
-    if kind == FileKind::Symlink {
-        return Ok(store.put(value.as_bytes())?);
+    match kind {
+        FileKind::Symlink => return Ok(store.put(value.as_bytes())?),
+        FileKind::GitSubmodule => {
+            let commit = wheat_client::submodules::parse_commit_hex(value)
+                .map_err(|error| CliFailure::invalid(format!("--value: {error}")))?;
+            return Ok(store.put(&commit)?);
+        }
+        FileKind::Regular | FileKind::Executable => {}
     }
     let captured = wheat_core::text_capture::capture(value.as_bytes());
     let bytes = match &captured {

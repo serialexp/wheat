@@ -453,6 +453,7 @@ fn file_value_domain(value: &binschema::FileValueV1) -> Result<FileValue, Canoni
         0 => FileKind::Regular,
         1 => FileKind::Executable,
         2 => FileKind::Symlink,
+        3 => FileKind::GitSubmodule,
         _ => return Err(CanonicalObjectError::Decode("invalid file kind".into())),
     };
     Ok(FileValue {
@@ -598,6 +599,7 @@ fn file_value_wire(value: FileValue) -> binschema::FileValueV1 {
                 FileKind::Regular => 0,
                 FileKind::Executable => 1,
                 FileKind::Symlink => 2,
+                FileKind::GitSubmodule => 3,
             },
         },
     }

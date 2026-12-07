@@ -183,9 +183,13 @@ fn descriptor(
     let bytes = side.bytes;
     let size = bytes.as_ref().map_or(side.min_bytes, Vec::len);
     let text = bytes.as_deref().map(|bytes| {
-        side.value.kind != FileKind::Symlink && text_capture::classify(bytes) == CaptureKind::Text
+        !side.value.kind.is_byte_exact() && text_capture::classify(bytes) == CaptureKind::Text
     });
-    let inline = bytes.filter(|_| text == Some(true) && size <= limits.max_inline_bytes_per_side);
+    // A submodule's few bytes are its commit id, which the diff shows.
+    let inline = bytes.filter(|_| {
+        side.value.kind == FileKind::GitSubmodule
+            || (text == Some(true) && size <= limits.max_inline_bytes_per_side)
+    });
     (
         DiffDescriptor {
             kind: side.value.kind,
@@ -209,7 +213,13 @@ pub fn build(scan: WorkspaceScan, limits: DiffLimits, deadline: Instant) -> Resu
     for change in scan.changes {
         budget.charge_path(&change.path)?;
         let kind = classify_change(true, change.workspace.is_some(), change.kind_changed);
-        let presentation = if change.workspace.is_none() {
+        let presentation = if !change.kind_changed && change.baseline.kind == FileKind::GitSubmodule
+        {
+            submodule_presentation(
+                change.baseline_commit.as_deref(),
+                change.workspace_commit.as_deref(),
+            )
+        } else if change.workspace.is_none() {
             if let Some(old) = change.baseline_text.as_deref() {
                 text_presentation(old, &[], limits, &mut budget)?
             } else {
@@ -221,11 +231,11 @@ pub fn build(scan: WorkspaceScan, limits: DiffLimits, deadline: Instant) -> Resu
                 change.workspace_text.as_deref(),
             ) {
                 (Some(old), Some(new))
-                    if change.baseline.kind != FileKind::Symlink
+                    if !change.baseline.kind.is_byte_exact()
                         && change
                             .workspace
                             .as_ref()
-                            .is_some_and(|side| side.kind != FileKind::Symlink) =>
+                            .is_some_and(|side| !side.kind.is_byte_exact()) =>
                 {
                     text_diff(old, new, limits, &mut budget)?
                 }
@@ -279,6 +289,14 @@ fn classify_change(old: bool, new: bool, kind_changed: bool) -> FileChangeKind {
     }
 }
 
+/// A submodule's commit on each side it exists, as hex.
+fn submodule_presentation(old: Option<&[u8]>, new: Option<&[u8]>) -> DiffPresentation {
+    DiffPresentation::GitSubmodule {
+        old: old.map(crate::submodules::commit_hex),
+        new: new.map(crate::submodules::commit_hex),
+    }
+}
+
 fn opaque(descriptor: &DiffDescriptor) -> DiffPresentation {
     if descriptor.kind == FileKind::Symlink {
         DiffPresentation::Symlink
@@ -301,7 +319,7 @@ fn presentation(
     if kind_changed {
         let diff = match (old, new) {
             (Some((a, Some(old))), Some((b, Some(new))))
-                if a.kind != FileKind::Symlink && b.kind != FileKind::Symlink =>
+                if !a.kind.is_byte_exact() && !b.kind.is_byte_exact() =>
             {
                 text_diff(old, new, limits, budget)?
             }
@@ -309,15 +327,31 @@ fn presentation(
         };
         return Ok(DiffPresentation::Kind { diff });
     }
+    // Without a kind change, a side present on both is the same kind.
+    if [old, new]
+        .into_iter()
+        .flatten()
+        .any(|(d, _)| d.kind == FileKind::GitSubmodule)
+    {
+        let commit = |side: &'_ Option<(DiffDescriptor, Option<Vec<u8>>)>| {
+            side.as_ref()
+                .and_then(|(_, bytes)| bytes.as_deref())
+                .map(crate::submodules::commit_hex)
+        };
+        return Ok(DiffPresentation::GitSubmodule {
+            old: commit(old),
+            new: commit(new),
+        });
+    }
     match (old, new) {
-        (None, Some((d, Some(text)))) if d.kind != FileKind::Symlink => {
+        (None, Some((d, Some(text)))) if !d.kind.is_byte_exact() => {
             text_presentation(&[], text, limits, budget)
         }
-        (Some((d, Some(text))), None) if d.kind != FileKind::Symlink => {
+        (Some((d, Some(text))), None) if !d.kind.is_byte_exact() => {
             text_presentation(text, &[], limits, budget)
         }
         (Some((a, Some(old))), Some((b, Some(new))))
-            if a.kind != FileKind::Symlink && b.kind != FileKind::Symlink =>
+            if !a.kind.is_byte_exact() && !b.kind.is_byte_exact() =>
         {
             text_presentation(old, new, limits, budget)
         }

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use wheat_core::{
     ApplicationResultRecord, ChangeId, EditId, EditOperation, EditRecord, EditSubsumption,
-    EditTransition, RevisionEdits, RevisionId, RevisionMetadata, RevisionRequest, TreeId,
+    EditTransition, FileKind, RevisionEdits, RevisionId, RevisionMetadata, RevisionRequest, TreeId,
     VerifiedContent, ViewId,
     edit_capture::{FileSnapshot, capture_edit},
     edit_placement::LaterEdit,
@@ -173,12 +173,16 @@ pub async fn author_from_workspace<O: ImmutableObjectStore, P: PublicationStore>
         let _span = tracing::debug_span!("capture_path", path = path.as_str()).entered();
         // The change's new version of the path: the workspace file, or its placement at the
         // change's spot when later changes also edit it.
-        let file = match placements.get(path) {
-            Some(placement) => placement.below.clone(),
-            None => read_captured(root, path, store, limits, max_file_bytes)?,
-        };
         let a = authored_values[path.as_str()];
         let b = baseline_values[path.as_str()];
+        let submodule = [a, b]
+            .into_iter()
+            .flatten()
+            .any(|value| value.kind == FileKind::GitSubmodule);
+        let file = match placements.get(path) {
+            Some(placement) => placement.below.clone(),
+            None => read_captured(root, path, store, limits, max_file_bytes, submodule)?,
+        };
         let ranges = guards.get(path).map(Vec::as_slice);
         let old_on_path = old_by_path
             .get(path.as_str())
@@ -194,7 +198,7 @@ pub async fn author_from_workspace<O: ImmutableObjectStore, P: PublicationStore>
 
         let can_normalize = !whole
             && matches!((a, b, file.as_ref()), (Some(a), Some(b), Some(Captured::Bytes(w)))
-            if a.kind == b.kind && b.kind == w.kind && b.kind != wheat_core::FileKind::Symlink)
+            if a.kind == b.kind && b.kind == w.kind && !b.kind.is_byte_exact())
             && old_on_path
                 .iter()
                 .all(|(_, e)| matches!(e.operation, EditOperation::GuardedText { .. }))
@@ -496,10 +500,11 @@ async fn place_later_edits<O: ImmutableObjectStore, P: PublicationStore>(
     let sorted = histories.keys().map(String::as_str).collect::<Vec<_>>();
     // A file past the guarded bound is streamed into the store and placed whole.
     let mut files = BTreeMap::new();
-    for path in &sorted {
+    for (path, shown) in sorted.iter().zip(&current) {
+        let submodule = shown.is_some_and(|value| value.kind == FileKind::GitSubmodule);
         files.insert(
             *path,
-            read_captured(root, path, store, limits, max_file_bytes)?,
+            read_captured(root, path, store, limits, max_file_bytes, submodule)?,
         );
     }
     let mut reauthored = BTreeSet::new();
@@ -576,7 +581,7 @@ fn resolve_guard(record: &EditRecord, store: &ContentStore) -> Result<GuardedEdi
 
 fn guarded_record(
     path: &str,
-    kind: wheat_core::FileKind,
+    kind: FileKind,
     d: GuardedEdit,
     content: &mut ContentWriteBatch<'_>,
 ) -> Result<EditRecord> {
@@ -601,18 +606,30 @@ fn guarded_record(
 /// A path's new version as capture reads it.
 /// Reads the workspace version of `path`. A file past the guarded bound is streamed
 /// into the store rather than read whole; one longer than `max_file_bytes` is refused.
+///
+/// With `submodule` set (the path is a tracked submodule), a directory holding a Git
+/// checkout is read as the submodule pinned at the commit checked out there, as status
+/// reads it; an uninitialized one is the submodule unchanged, which the caller never
+/// asks for because status lists no change. Otherwise a directory is the path deleted.
 fn read_captured(
     root: &Path,
     path: &str,
     store: &ContentStore,
     limits: Limits,
     max_file_bytes: usize,
+    submodule: bool,
 ) -> Result<Option<Captured>> {
-    let read = absent_where_shape_changed(read_workspace_file(
-        root,
-        Path::new(path),
-        limits.max_input_bytes,
-    ));
+    let read = read_workspace_file(root, Path::new(path), limits.max_input_bytes);
+    if submodule
+        && matches!(read, Err(WorkspaceFileError::LeafIsDirectory))
+        && let Some(commit) = crate::submodules::checkout_commit(root, path)?
+    {
+        return Ok(Some(Captured::Bytes(FileBytes {
+            kind: FileKind::GitSubmodule,
+            bytes: commit,
+        })));
+    }
+    let read = absent_where_shape_changed(read);
     let file = match read {
         Err(WorkspaceFileError::TooLarge { .. }) => {
             return Ok(store_long_file(root, path, store, max_file_bytes)?.map(Captured::Stored));
@@ -628,7 +645,9 @@ fn read_captured(
 }
 
 /// Stores the workspace version of `path` as `add` captures it, and returns its value;
-/// `None` when nothing is there.
+/// `None` when nothing is there. A directory holding a Git checkout is a submodule
+/// pinned at the commit checked out there: the caller names the path explicitly, and a
+/// directory can be no other value.
 pub fn store_workspace_value(
     root: &Path,
     path: &str,
@@ -636,7 +655,7 @@ pub fn store_workspace_value(
 ) -> Result<Option<wheat_core::FileValue>> {
     let max_file_bytes = repository_config::read(root)?.max_file_bytes;
     Ok(
-        match read_captured(root, path, store, Limits::default(), max_file_bytes)? {
+        match read_captured(root, path, store, Limits::default(), max_file_bytes, true)? {
             None => None,
             Some(Captured::Stored(value)) => Some(value),
             Some(Captured::Bytes(file)) => Some(wheat_core::FileValue {

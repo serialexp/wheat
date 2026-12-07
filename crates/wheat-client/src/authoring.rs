@@ -315,6 +315,7 @@ fn expand_listed(
             continue;
         }
         materialization::validate_path(path).map_err(|_| invalid())?;
+        refuse_inside_nested_repository(root, path)?;
         match std::fs::symlink_metadata(root.join(path)) {
             Ok(metadata) if metadata.is_dir() => directories.push(path.to_owned()),
             Ok(_) => {
@@ -350,6 +351,15 @@ fn expand_listed(
         &filter,
         workspace_scan::ContentIds::Optional,
     )?;
+    // A tracked submodule is added as the commit checked out there, which the scan
+    // reports; any other nested repository is Git's, not Wheat's.
+    for directory in directories.iter().filter(|directory| !directory.is_empty()) {
+        if !scan.submodule_paths.contains(directory) && is_nested_repository(root, directory)? {
+            return Err(CliFailure::invalid(format!(
+                "{directory} is a nested Git repository; Wheat does not track its files"
+            )));
+        }
+    }
     paths.extend(scan.changes.into_iter().map(|change| change.path));
     for path in &missing {
         let below = format!("{path}/");
@@ -374,6 +384,7 @@ fn expand_listed(
         let Some(walk) = workspace_walk::walk_below(
             root,
             &scan.tracked_paths,
+            &scan.submodule_paths,
             &mut ignore,
             workspace_walk::WalkLimits::default(),
             directory,
@@ -409,6 +420,28 @@ fn expand_listed(
         )));
     }
     Ok(paths.into_iter().collect())
+}
+
+/// Refuses a path inside a nested Git repository, a submodule's checkout among them:
+/// its files are Git's, and Wheat never stages them.
+fn refuse_inside_nested_repository(root: &Path, path: &str) -> Result<()> {
+    let ancestors =
+        std::iter::successors(path.rsplit_once('/').map(|(parent, _)| parent), |path| {
+            path.rsplit_once('/').map(|(parent, _)| parent)
+        });
+    for ancestor in ancestors {
+        if is_nested_repository(root, ancestor)? {
+            return Err(CliFailure::invalid(format!(
+                "{path} is inside the nested Git repository {ancestor}; Wheat does not track its files"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_nested_repository(root: &Path, path: &str) -> Result<bool> {
+    wheat_git::submodule::has_git_control(&root.join(path))
+        .with_context(|| format!("inspect workspace directory {path:?}"))
 }
 
 /// `paths` for a message: the first few, then how many more.

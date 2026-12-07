@@ -87,6 +87,16 @@ fn render_human_into(document: &DiffDocument, output: &mut LimitedBuffer) -> Res
                     return Err(CliFailure::corrupt("diff file has neither side"));
                 }
             },
+            DiffPresentation::GitSubmodule { old, new } => match (old, new) {
+                (Some(old), Some(new)) => {
+                    writeln!(output, "Submodule commit changed ({old} -> {new})")?
+                }
+                (None, Some(new)) => writeln!(output, "Submodule added ({new})")?,
+                (Some(old), None) => writeln!(output, "Submodule deleted ({old})")?,
+                (None, None) => {
+                    return Err(CliFailure::corrupt("diff file has neither side"));
+                }
+            },
             DiffPresentation::Kind { diff } => {
                 let (Some(old), Some(new)) = (&file.old, &file.new) else {
                     return Err(CliFailure::corrupt(

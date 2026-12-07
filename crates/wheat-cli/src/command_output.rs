@@ -548,9 +548,7 @@ fn classify(error: &Error) -> Classification {
         if let Some(import) = cause.downcast_ref::<ImportError>() {
             return match import {
                 ImportError::LimitExceeded { .. } => class("limit", "limit_exceeded", false, 5),
-                ImportError::InvalidUtf8(_) | ImportError::UnsupportedSubmodule(_) => {
-                    class("input", "invalid_git_import", false, 2)
-                }
+                ImportError::InvalidUtf8(_) => class("input", "invalid_git_import", false, 2),
                 ImportError::CommitCycle => class("integrity", "corrupt_git_history", false, 6),
                 ImportError::Git(_) => class("input", "invalid_git_repository", false, 2),
                 ImportError::Content(_) | ImportError::EditCapture(_) | ImportError::Wheat(_) => {
@@ -581,9 +579,7 @@ fn classify(error: &Error) -> Classification {
                 StagedImportError::InvalidMapping(_, _) => {
                     class("integrity", "corrupt_import_mapping", false, 6)
                 }
-                StagedImportError::InvalidUtf8(_) | StagedImportError::UnsupportedSubmodule(_) => {
-                    class("input", "invalid_git_import", false, 2)
-                }
+                StagedImportError::InvalidUtf8(_) => class("input", "invalid_git_import", false, 2),
                 StagedImportError::Git(_) => class("input", "invalid_git_repository", false, 2),
                 StagedImportError::Journal(_)
                 | StagedImportError::Content(_)
@@ -609,6 +605,9 @@ fn classify(error: &Error) -> Classification {
                     class("integrity", "corrupt_repository", false, 6)
                 }
                 ExportError::Git(_) => class("io", "git_projection_io", true, 8),
+                ExportError::InvalidSubmodule { .. } => {
+                    class("input", "invalid_submodule_entry", false, 2)
+                }
                 ExportError::Repository(_)
                 | ExportError::ApplicationMap(_)
                 | ExportError::ChangeMap(_)

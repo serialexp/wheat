@@ -142,8 +142,6 @@ pub enum StagedImportError {
     InvalidMapping(String, String),
     #[error("Git metadata is not valid UTF-8: {0}")]
     InvalidUtf8(&'static str),
-    #[error("Git submodule at {0} is unsupported")]
-    UnsupportedSubmodule(String),
 }
 
 /// Discover and stage at most `max_commits` additional commits, capped at
