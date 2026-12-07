@@ -70,3 +70,21 @@ CREATE TABLE IF NOT EXISTS lfs_object (
     content BLOB CHECK (content IS NULL OR length(content) = 32),
     PRIMARY KEY (oid, size)
 ) STRICT, WITHOUT ROWID;
+
+-- Completed mappings inherited from another import of the same history (see
+-- `ImportJournal::begin_seeding`) rather than staged here. A journal holding any
+-- takes the before-side value of a pointer-shaped file from the parent view, which
+-- the inherited history decided.
+CREATE TABLE IF NOT EXISTS seeded_work (
+    oid BLOB PRIMARY KEY,
+    FOREIGN KEY (oid) REFERENCES work(oid) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+-- Seeded mappings whose first parent has not been seeded yet, with the view each
+-- claims to build on. A mapping leaves when its parent arrives with that view; staging
+-- is refused while any remain.
+CREATE TABLE IF NOT EXISTS seed_open (
+    oid BLOB PRIMARY KEY,
+    target_view BLOB NOT NULL CHECK (length(target_view) = 32),
+    FOREIGN KEY (oid) REFERENCES work(oid) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;

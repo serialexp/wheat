@@ -29,13 +29,18 @@ use crate::{
 mod atomic;
 mod cache;
 mod finalize;
+mod rollover;
+mod seed;
 pub use atomic::{
     AtomicImportError, AtomicImportEvent, AtomicImportPhase, atomic_import,
     atomic_import_with_observer,
 };
 pub use finalize::{
     FinalizeImportError, FinalizePhase, finalize_import, finalize_import_with_observer,
+    finalize_into_network, finalize_into_network_with_observer,
 };
+pub use rollover::{StageRolloverResult, stage_import_rollover};
+pub use seed::{SeedSummary, open_journal};
 pub(crate) mod tree_diff;
 
 // These limits keep cache memory per invocation bounded while accommodating the
@@ -79,14 +84,18 @@ pub(crate) fn commit_proposal(
     content: &ContentStore,
 ) -> Result<ChangeProposal, StagedImportError> {
     let object = git.find_commit(commit).map_err(git_error_local)?;
-    let edits = tree_diff::tree_edits(
+    let tree_diff::TreeEdits::Edits(edits) = tree_diff::tree_edits(
         git,
         &object,
         commit.as_bytes(),
         content,
         None,
         &tree_diff::ImportSettings::default(),
-    )?;
+        None,
+    )?
+    else {
+        unreachable!("only a seeded journal's settings ask for parent values")
+    };
     let parents = object
         .parent_ids()
         .map(|parent| parent.detach())
@@ -223,6 +232,8 @@ pub enum StagedImportError {
     },
     #[error(transparent)]
     Writer(#[from] CommitWriterError),
+    #[error(transparent)]
+    Object(#[from] wheat_store::ObjectStoreError),
     #[error("stored native mapping for Git commit {0} is invalid: {1}")]
     InvalidMapping(String, String),
     #[error("Git metadata is not valid UTF-8: {0}")]
@@ -265,6 +276,9 @@ pub enum StagedImportError {
         #[source]
         source: Box<ContentStoreError>,
     },
+    /// Seeded mappings whose first parent was not seeded: seed it before staging.
+    #[error("{unfinished} seeded commit(s) wait for their first parent to be seeded")]
+    UnfinishedSeed { unfinished: usize },
 }
 
 fn list_missing(missing: &[MissingLfsObject]) -> String {
@@ -341,7 +355,11 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
         ImportJournal::open_deferred(journal_path, &snapshot)?
     };
     journal.bind_lfs_policy(options.lfs_policy())?;
-    let settings = tree_diff::ImportSettings::staging(options);
+    let unfinished = journal.unfinished_seeds()?;
+    if unfinished != 0 {
+        return Err(StagedImportError::UnfinishedSeed { unfinished });
+    }
+    let settings = tree_diff::ImportSettings::staging(options, journal.is_seeded()?);
 
     for oid in branches.values() {
         add_commit(&git, &mut journal, *oid)?;
@@ -462,14 +480,18 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             .transpose()?
             .flatten();
         let parent_view = parent_native.map_or(empty, |p| p.view_id);
-        let edits = match tree_diff::tree_edits(
+        let edits = match commit_edits(
             &git,
             &commit,
             &work.oid,
+            &cached,
             content,
-            Some(&journal),
+            &journal,
             &settings,
-        ) {
+            parent_view,
+        )
+        .await
+        {
             Ok(edits) => edits,
             Err(error) => {
                 failure = Some(error);
@@ -542,6 +564,52 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
         discovery_pending,
         branches: output,
     })
+}
+
+/// The edits `commit` records against its first parent, whose view is `parent_view`.
+/// A seeded journal may ask for before-side values from that view first; they are
+/// looked up in one shared walk of its tree and the comparison runs again.
+#[allow(clippy::too_many_arguments)]
+async fn commit_edits<O: ImmutableObjectStore>(
+    git: &gix::Repository,
+    commit: &gix::Commit<'_>,
+    oid: &[u8],
+    objects: &O,
+    content: &ContentStore,
+    journal: &ImportJournal,
+    settings: &tree_diff::ImportSettings<'_>,
+    parent_view: wheat_core::ViewId,
+) -> Result<wheat_core::RevisionEdits, StagedImportError> {
+    let paths =
+        match tree_diff::tree_edits(git, commit, oid, content, Some(journal), settings, None)? {
+            tree_diff::TreeEdits::Edits(edits) => return Ok(edits),
+            tree_diff::TreeEdits::NeedsParentValues(paths) => paths,
+        };
+    let bad = |why: String| StagedImportError::InvalidMapping(hex(oid), why);
+    let view = RepositoryReader::new(objects, content)
+        .view(parent_view)
+        .await
+        .map_err(|error| bad(error.to_string()))?;
+    let lookups = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    let values = MerkleTreeStore::new(objects)
+        .lookup_many(view.tree, &lookups)
+        .await
+        .map_err(|error| bad(error.to_string()))?;
+    let values = paths.into_iter().zip(values).collect();
+    match tree_diff::tree_edits(
+        git,
+        commit,
+        oid,
+        content,
+        Some(journal),
+        settings,
+        Some(&values),
+    )? {
+        tree_diff::TreeEdits::Edits(edits) => Ok(edits),
+        tree_diff::TreeEdits::NeedsParentValues(_) => {
+            unreachable!("every value asked for was given")
+        }
+    }
 }
 
 /// A step of [`authenticate_tree_once`]: open a directory, or record its receipt and
@@ -908,6 +976,56 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     work: &mut ProofWork,
 ) -> Result<(), StagedImportError> {
     let bad = |why: &str| StagedImportError::InvalidMapping(hex(oid), why.to_owned());
+    let parents = journal.parents(oid)?;
+    let parent_native = parents
+        .first()
+        .map(|p| {
+            if allow_prepared_parent {
+                journal.mapping(p)
+            } else {
+                journal.result(p)
+            }
+        })
+        .transpose()?
+        .flatten();
+    if !parents.is_empty() && parent_native.is_none() {
+        return Err(bad("missing completed first parent"));
+    }
+    let expected_target = parent_native.map_or(empty, |p| p.view_id);
+    verify_mapping_objects(
+        objects,
+        content,
+        oid,
+        n,
+        &parents,
+        Some(expected_target),
+        true,
+        receipts,
+        work,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Authenticates the objects of the mapping `n` of Git commit `oid`, whose ordered Git
+/// parents are `parents`: its identity and provenance, its revision, application and
+/// view, and when `deep`, every tree and content node it names and its edits replayed
+/// against the view its application builds on. That view must be `expected_target`
+/// when given; without one (a seeded mapping whose parent is not known yet) it is
+/// returned for the caller to check once it is.
+#[allow(clippy::too_many_arguments)]
+async fn verify_mapping_objects<O: ImmutableObjectStore>(
+    objects: &O,
+    content: &ContentStore,
+    oid: &[u8],
+    n: NativeResult,
+    parents: &[Vec<u8>],
+    expected_target: Option<wheat_core::ViewId>,
+    deep: bool,
+    receipts: &mut ProofReceipts,
+    work: &mut ProofWork,
+) -> Result<wheat_core::ViewId, StagedImportError> {
+    let bad = |why: &str| StagedImportError::InvalidMapping(hex(oid), why.to_owned());
     if n.change_id != ChangeId::from_import_identity(NAMESPACE, oid) {
         return Err(bad("change identity"));
     }
@@ -935,22 +1053,13 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     {
         return Err(bad("revision/application relationship or provenance"));
     }
-    let parents = journal.parents(oid)?;
-    let parent_native = parents
+    // A commit depends on its first parent's change, which every store names alike.
+    let dependencies = parents
         .first()
-        .map(|p| {
-            if allow_prepared_parent {
-                journal.mapping(p)
-            } else {
-                journal.result(p)
-            }
-        })
-        .transpose()?
-        .flatten();
-    if !parents.is_empty() && parent_native.is_none() {
-        return Err(bad("missing completed first parent"));
-    }
-    if revision.dependencies != parent_native.map(|p| p.change_id).into_iter().collect()
+        .map(|parent| import_change_id(parent))
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    if revision.dependencies != dependencies
         || revision
             .metadata
             .provenance
@@ -959,7 +1068,7 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     {
         return Err(bad("dependencies or parent provenance"));
     }
-    let expected_target = parent_native.map_or(empty, |p| p.view_id);
+    let expected_target = expected_target.unwrap_or(application.target_view);
     if application.target_view != expected_target || revision.authored_against != expected_target {
         return Err(bad("revision/application target view"));
     }
@@ -969,6 +1078,9 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     };
     if tree != revision.resulting_tree || view.tree != tree {
         return Err(bad("resulting tree"));
+    }
+    if !deep {
+        return Ok(expected_target);
     }
     // Authenticate every tree node, but only once per invocation. Persistent
     // path-copying shares unchanged subtrees across views; postorder receipts make
@@ -1091,7 +1203,7 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     {
         return Err(bad("view maps"));
     }
-    Ok(())
+    Ok(expected_target)
 }
 
 async fn authenticate_set_once<S, I>(

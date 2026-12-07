@@ -593,6 +593,11 @@ fn classify(error: &Error) -> Classification {
                 StagedImportError::LfsObjectInvalid { .. } => {
                     class("integrity", "corrupt_lfs_object", false, 6)
                 }
+                StagedImportError::UnfinishedSeed { .. } => {
+                    class("state", "unfinished_import_seed", false, 3)
+                }
+                // Transparent: the store's error is not in the cause chain.
+                StagedImportError::Object(object) => classify_object(object),
                 StagedImportError::Journal(_)
                 | StagedImportError::Content(_)
                 | StagedImportError::EditCapture { .. }
@@ -766,19 +771,7 @@ fn classify(error: &Error) -> Classification {
             };
         }
         if let Some(object) = cause.downcast_ref::<ObjectStoreError>() {
-            return match object {
-                ObjectStoreError::Missing(_) => class("integrity", "missing_object", false, 6),
-                ObjectStoreError::Changed { .. } => class("state", "object_changed", true, 3),
-                ObjectStoreError::WrongKind { .. }
-                | ObjectStoreError::Corrupt { .. }
-                | ObjectStoreError::InvalidFormat(_)
-                | ObjectStoreError::InvalidEnvelope { .. }
-                | ObjectStoreError::Integrity(_) => class("integrity", "corrupt_object", false, 6),
-                ObjectStoreError::Backend(_) => {
-                    class("transport", "storage_backend_failure", true, 8)
-                }
-                ObjectStoreError::Io(_) => class("io", "io_failure", true, 8),
-            };
+            return classify_object(object);
         }
         if let Some(workspace) = cause.downcast_ref::<WorkspaceFileError>() {
             return match workspace {
@@ -817,6 +810,20 @@ fn classify(error: &Error) -> Classification {
         }
     }
     class("internal", "unexpected_failure", false, 1)
+}
+
+const fn classify_object(object: &ObjectStoreError) -> Classification {
+    match object {
+        ObjectStoreError::Missing(_) => class("integrity", "missing_object", false, 6),
+        ObjectStoreError::Changed { .. } => class("state", "object_changed", true, 3),
+        ObjectStoreError::WrongKind { .. }
+        | ObjectStoreError::Corrupt { .. }
+        | ObjectStoreError::InvalidFormat(_)
+        | ObjectStoreError::InvalidEnvelope { .. }
+        | ObjectStoreError::Integrity(_) => class("integrity", "corrupt_object", false, 6),
+        ObjectStoreError::Backend(_) => class("transport", "storage_backend_failure", true, 8),
+        ObjectStoreError::Io(_) => class("io", "io_failure", true, 8),
+    }
 }
 
 const fn class(
@@ -897,6 +904,24 @@ mod tests {
             (classified.code, classified.retryable, classified.exit),
             ("label_moved", true, 3)
         );
+    }
+
+    /// A fork's import that waits for a seeded parent is in an unfinished state, and
+    /// an object the import needs that the store lacks is a missing object.
+    #[test]
+    fn staged_import_failures_classify_by_their_cause() {
+        let unfinished: Error =
+            wheat_git::StagedImportError::UnfinishedSeed { unfinished: 1 }.into();
+        let classified = classify(&unfinished);
+        assert_eq!(
+            (classified.code, classified.retryable, classified.exit),
+            ("unfinished_import_seed", false, 3)
+        );
+        let missing: Error = wheat_git::StagedImportError::Object(ObjectStoreError::Missing(
+            wheat_core::ObjectId::of_canonical_bytes(b"x"),
+        ))
+        .into();
+        assert_eq!(classify(&missing).code, "missing_object");
     }
 
     /// A content store failure inside a stream's read keeps its class.

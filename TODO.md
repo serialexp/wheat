@@ -3,6 +3,21 @@
 Open work. When an item is done, move it to `TODO_DONE.md` under the same heading, in
 the same commit.
 
+## Found while building fork-aware Git imports (2026-12-07)
+
+- [ ] **Complete-state validation holds the history in memory.**
+  `validate_complete_with_observer` (`crates/wheat-store/src/repository_verify.rs`)
+  keeps every retained view, a children-by-parent map and the completed set in
+  `BTree` collections. In the `import_finalize` bench at 5,000 commits its phases peak
+  at 250-280 MiB, against about 75 MiB for finalization's own (disk-spilled) phases, so
+  finalizing or validating a very long import is bounded by this validation, not by
+  the import. Profile which structure dominates first (resident pack pages may count),
+  then spill or stream it; the bench records `validate.<phase>.peak_rss` for the check.
+- [ ] **Staging throughput at long histories.** `import_finalize` stages 5,000
+  commits at about 10 ms each, but a 50,000-commit run did not finish staging and
+  finalizing within 25 minutes, so staging may grow superlinearly with the journal.
+  Run the case at 20k/50k with `WHEAT_TRACE_SUMMARY=1` before changing anything.
+
 ## Found while adding Git submodules (2026-12-07)
 
 - [ ] **Recovering a materialization whose plan dropped satisfied installs.**

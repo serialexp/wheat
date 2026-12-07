@@ -66,6 +66,10 @@ struct Entry {
 pub(crate) struct ImportSettings<'a> {
     max_file_bytes: u64,
     lfs: Option<LfsSettings<'a>>,
+    /// The journal holds seeded mappings, whose history may have decided Git LFS
+    /// pointers otherwise than this import would: a pointer-shaped file a commit
+    /// changes takes its before-side value from the parent view instead.
+    inherit_pointer_values: bool,
 }
 
 struct LfsSettings<'a> {
@@ -80,12 +84,13 @@ impl Default for ImportSettings<'_> {
         Self {
             max_file_bytes: wheat_core::MAX_CHUNKED_CONTENT_BYTES,
             lfs: None,
+            inherit_pointer_values: false,
         }
     }
 }
 
 impl<'a> ImportSettings<'a> {
-    pub(crate) fn staging(options: &StageImportOptions<'a>) -> Self {
+    pub(crate) fn staging(options: &StageImportOptions<'a>, seeded: bool) -> Self {
         Self {
             max_file_bytes: options.limits.max_file_bytes,
             lfs: options.blob_resolver.map(|resolver| LfsSettings {
@@ -93,8 +98,21 @@ impl<'a> ImportSettings<'a> {
                 allow_missing: options.allow_missing_lfs_pointers,
                 max_missing_reports: options.limits.max_missing_lfs_reports,
             }),
+            inherit_pointer_values: seeded,
         }
     }
+}
+
+/// The values a commit's first-parent view holds at paths the comparison asked for,
+/// `None` where it holds no file.
+pub(crate) type ParentValues = BTreeMap<String, Option<FileValue>>;
+
+/// What comparing a commit with its first parent came to.
+pub(crate) enum TreeEdits {
+    Edits(RevisionEdits),
+    /// The before-side values of these paths come from the parent view; compare again
+    /// with them.
+    NeedsParentValues(Vec<String>),
 }
 
 /// One side of a file transition: the Git entry, and its bytes when the comparison
@@ -135,7 +153,8 @@ pub(crate) fn tree_edits(
     content: &ContentStore,
     journal: Option<&ImportJournal>,
     settings: &ImportSettings<'_>,
-) -> Result<RevisionEdits, StagedImportError> {
+    parent_values: Option<&ParentValues>,
+) -> Result<TreeEdits, StagedImportError> {
     let new_tree = commit.tree_id().map_err(git_error_local)?.detach();
     let old_tree = commit
         .parent_ids()
@@ -159,6 +178,8 @@ pub(crate) fn tree_edits(
         edits: BTreeMap::new(),
         missing: Vec::new(),
         missing_total: 0,
+        parent_values,
+        needed: Vec::new(),
     };
     debug_assert_eq!(diff.commit.as_bytes(), commit_oid);
     diff.compare_directories(old_tree, Some(new_tree), "", 0)?;
@@ -167,8 +188,13 @@ pub(crate) fn tree_edits(
         edits,
         missing,
         missing_total,
+        needed,
         ..
     } = diff;
+    if !needed.is_empty() {
+        // Nothing pending is committed; the comparison runs again with the values.
+        return Ok(TreeEdits::NeedsParentValues(needed));
+    }
     if missing_total != 0 {
         // Fail closed: nothing of this commit is written, its content included.
         return Err(StagedImportError::MissingLfsObjects {
@@ -179,13 +205,13 @@ pub(crate) fn tree_edits(
     // Never return edits while their snapshots and guard fragments are only pending.
     batch.commit()?;
     let added = edits.keys().copied().collect();
-    Ok(RevisionEdits {
+    Ok(TreeEdits::Edits(RevisionEdits {
         edits,
         transition: EditTransition {
             added,
             ..EditTransition::default()
         },
-    })
+    }))
 }
 
 /// One commit's comparison against its first parent, and what it has captured so far.
@@ -200,6 +226,10 @@ struct TreeDiff<'a> {
     /// Pointers whose objects could not be expanded, at most the configured number.
     missing: Vec<MissingLfsObject>,
     missing_total: usize,
+    /// Before-side values from the parent view, when the comparison asked for them.
+    parent_values: Option<&'a ParentValues>,
+    /// Paths whose before-side value must come from the parent view.
+    needed: Vec<String>,
 }
 
 impl TreeDiff<'_> {
@@ -327,6 +357,22 @@ impl TreeDiff<'_> {
         if let Some(length) = new_length {
             self.check_file_length(path, length)?;
         }
+        if let Some(((oid, kind), length)) = old.zip(old_length)
+            && self.settings.inherit_pointer_values
+            && let Some(inherited) = self.inherited_before(oid, kind, length, path)?
+        {
+            let Some(before) = inherited else {
+                // Asked for; the comparison runs again once the value is known.
+                return Ok(());
+            };
+            let after = new
+                .zip(new_length)
+                .map(|((oid, kind), length)| {
+                    self.side(oid, kind, length, length > STREAMED_BLOB_BYTES)
+                })
+                .transpose()?;
+            return self.record_whole_value(Some(before), after, path);
+        }
         let streamed = old_length
             .max(new_length)
             .is_some_and(|length| length > STREAMED_BLOB_BYTES);
@@ -366,6 +412,63 @@ impl TreeDiff<'_> {
         }
         self.edits.extend(captured.edits);
         Ok(())
+    }
+
+    /// The before-side value a seeded journal's parent view decides for a pointer-shaped
+    /// file: `None` when the file is no pointer, or when the history agrees with how
+    /// this import keeps pointers literally, so it is compared as any file is;
+    /// `Some(None)` when the value was asked for. The parent view's value is the one a
+    /// seeded history decided, whatever this import's policy would make of the
+    /// pointer; an expansion it holds is recorded for later pointers to the object.
+    fn inherited_before(
+        &mut self,
+        oid: gix::ObjectId,
+        kind: FileKind,
+        length: u64,
+        path: &str,
+    ) -> Result<Option<Option<FileValue>>, StagedImportError> {
+        if !matches!(kind, FileKind::Regular | FileKind::Executable)
+            || length > LFS_POINTER_MAX_BYTES as u64
+        {
+            return Ok(None);
+        }
+        let bytes = load_entry(self.git, oid, kind)?;
+        let Some(pointer) = parse_lfs_pointer(&bytes) else {
+            return Ok(None);
+        };
+        let Some(values) = self.parent_values else {
+            self.needed.push(path.to_owned());
+            return Ok(Some(None));
+        };
+        let inherited = values.get(path).copied().flatten().ok_or_else(|| {
+            StagedImportError::Git(format!(
+                "the parent view of Git commit {} has no file at {path}",
+                self.commit
+            ))
+        })?;
+        let literal = canonical_content(FileSnapshot {
+            kind,
+            bytes: &bytes,
+        })
+        .id();
+        let kept_literally = inherited.kind == kind && inherited.content == literal;
+        if self.settings.lfs.is_none() && kept_literally {
+            return Ok(None);
+        }
+        if !kept_literally
+            && pointer.extensions.is_empty()
+            && self.settings.lfs.is_some()
+            && self.store.contains(inherited.content)
+            && let Some(journal) = self.journal
+            && journal.lfs_object(&pointer.oid, pointer.size)?.is_none()
+        {
+            journal.record_lfs_object(
+                &pointer.oid,
+                pointer.size,
+                LfsDecision::Expanded(inherited.content),
+            )?;
+        }
+        Ok(Some(Some(inherited)))
     }
 
     /// A side of a transition, read whole when the comparison needs its bytes: to
@@ -415,6 +518,16 @@ impl TreeDiff<'_> {
                 None => return Ok(()),
             },
         };
+        self.record_whole_value(before, after, path)
+    }
+
+    /// [`Self::record_whole_file`] once the before side's value is known.
+    fn record_whole_value(
+        &mut self,
+        before: Option<FileValue>,
+        after: Option<Side>,
+        path: &str,
+    ) -> Result<(), StagedImportError> {
         let after = match after {
             None => None,
             Some(side) => match self.side_value(side, false, path)? {

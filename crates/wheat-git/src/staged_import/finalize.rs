@@ -9,13 +9,14 @@ use content_accumulator::{ContentAccumulator, ContentAccumulatorError, RetainedT
 use thiserror::Error;
 use wheat_core::{
     ApplicationRecord, Change, ChangeObjectId, ContentId, EditOperation, EditRecord, ObjectId,
-    RepositoryStateRecord, ViewLabel, ViewLabelManifestRecord,
+    RepositoryEnvelopeId, RepositoryEnvelopeRecord, RepositoryStateRecord, ViewLabel,
+    ViewLabelManifestRecord,
 };
 use wheat_store::{
     CollectionError, CommitWriterError, ContentMapStore, ContentSetStore, ContentStore,
     ImmutableObjectStore, ObjectKind, ObjectStoreError, ProjectedCommitSetStore, PublicationStore,
     RepositoryHead, RepositoryPublicationError, RepositoryPublisher, RepositoryReader,
-    RetainedSetStore, ViewLineageMapStore,
+    RetainedSetStore,
 };
 
 use crate::{
@@ -38,8 +39,6 @@ pub enum FinalizeImportError {
     Object(#[from] ObjectStoreError),
     #[error(transparent)]
     Collection(#[from] CollectionError),
-    #[error(transparent)]
-    ViewLineage(#[from] wheat_store::ViewLineageError),
     #[error(transparent)]
     Writer(#[from] CommitWriterError),
     #[error(transparent)]
@@ -154,6 +153,67 @@ where
     .await
 }
 
+/// Finalize a complete staged import into a store that other repositories share, such
+/// as a fork network's, without initializing any head.
+///
+/// Everything [`finalize_import`] writes is written and validated the same way, and
+/// objects the store already holds (the history a fork shares with its upstream) are
+/// left as they are. No [`PublicationStore`] is touched, so sibling repositories' heads
+/// stay as they were: the returned initial head names the validated envelope, for the
+/// caller to publish wherever this repository's head lives.
+pub async fn finalize_into_network<O>(
+    git_path: impl AsRef<Path>,
+    journal_path: impl AsRef<Path>,
+    objects: &O,
+    content: &ContentStore,
+    working_branch: &str,
+    options: &StageImportOptions<'_>,
+) -> Result<RepositoryHead, FinalizeImportError>
+where
+    O: ImmutableObjectStore,
+{
+    finalize_into_network_with_observer(
+        git_path,
+        journal_path,
+        objects,
+        content,
+        working_branch,
+        options,
+        |_| {},
+    )
+    .await
+}
+
+/// [`finalize_into_network`] while synchronously observing phase boundaries. No
+/// [`FinalizePhase::HeadInitialize`] is entered.
+pub async fn finalize_into_network_with_observer<O, F>(
+    git_path: impl AsRef<Path>,
+    journal_path: impl AsRef<Path>,
+    objects: &O,
+    content: &ContentStore,
+    working_branch: &str,
+    options: &StageImportOptions<'_>,
+    observer: F,
+) -> Result<RepositoryHead, FinalizeImportError>
+where
+    O: ImmutableObjectStore,
+    F: FnMut(FinalizePhase),
+{
+    let envelope = finalize_envelope(
+        git_path.as_ref(),
+        journal_path.as_ref(),
+        objects,
+        content,
+        working_branch,
+        options,
+        observer,
+        |_| {},
+        true,
+    )
+    .await?;
+    Ok(RepositoryHead::initial(envelope))
+}
+
 pub(crate) async fn finalize_import_deferred_with_observer<O, P, F, V>(
     git_path: &Path,
     journal_path: &Path,
@@ -185,6 +245,7 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_import_inner<O, P, F, V>(
     git_path: &Path,
     journal_path: &Path,
@@ -200,6 +261,43 @@ async fn finalize_import_inner<O, P, F, V>(
 where
     O: ImmutableObjectStore,
     P: PublicationStore,
+    F: FnMut(FinalizePhase),
+    V: FnMut(wheat_store::RepositoryValidationPhase),
+{
+    let envelope = finalize_envelope(
+        git_path,
+        journal_path,
+        objects,
+        content,
+        working_branch,
+        options,
+        &mut observer,
+        validation_observer,
+        durable_journal,
+    )
+    .await?;
+    observer(FinalizePhase::HeadInitialize);
+    Ok(RepositoryPublisher::new(objects, content, publications)
+        .initialize_prepared_envelope(envelope)
+        .await?)
+}
+
+/// Writes the repository state of a complete staged import and its envelope, and
+/// validates them, without initializing a head.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_envelope<O, F, V>(
+    git_path: &Path,
+    journal_path: &Path,
+    objects: &O,
+    content: &ContentStore,
+    working_branch: &str,
+    options: &StageImportOptions<'_>,
+    mut observer: F,
+    validation_observer: V,
+    durable_journal: bool,
+) -> Result<RepositoryEnvelopeId, FinalizeImportError>
+where
+    O: ImmutableObjectStore,
     F: FnMut(FinalizePhase),
     V: FnMut(wheat_store::RepositoryValidationPhase),
 {
@@ -254,8 +352,6 @@ where
             .map_err(ContentAccumulatorError::from)?;
     }
 
-    let mut change_objects = Vec::new();
-    let mut view_edges = Vec::new();
     let mut after = None::<Vec<u8>>;
     loop {
         let page = journal.completed(after.as_deref(), PAGE)?;
@@ -282,7 +378,7 @@ where
                 metadata: change_metadata,
             };
             let change_id = ChangeObjectId::of_canonical_bytes(&change.canonical_bytes());
-            change_objects.push((native.change_id, change_id));
+            ContentAccumulator::insert_change_object(&transaction, native.change_id, change_id)?;
             authenticate_exact(
                 objects,
                 change_id.into(),
@@ -307,7 +403,11 @@ where
                 return Err(bad("application does not select the mapped revision".into()));
             }
             if application.target_view != native.view_id {
-                view_edges.push((application.target_view, native.view_id));
+                ContentAccumulator::insert_view_edge(
+                    &transaction,
+                    application.target_view,
+                    native.view_id,
+                )?;
             }
             let view = reader
                 .view(native.view_id)
@@ -373,21 +473,8 @@ where
         .build_retained(&retained, RetainedTable::Applications)
         .await?;
 
-    let mut change_map_objects = Vec::new();
-    let changes =
-        wheat_core::build_change_map(change_objects, |object| change_map_objects.push(object));
-    objects
-        .put_batch(
-            &change_map_objects
-                .into_iter()
-                .map(|object| (object.id, object.bytes))
-                .collect::<Vec<_>>(),
-            8,
-        )
-        .await?;
-    let lineage = ViewLineageMapStore::new(objects);
-    let view_lineage = lineage.empty_root().await?;
-    let view_lineage = lineage.insert_edges(view_lineage, view_edges).await?;
+    let changes = accumulator.build_change_map(objects).await?;
+    let view_lineage = accumulator.build_view_lineage(objects).await?;
     // Imported commits are known by their provenance; nothing has been pushed yet.
     let projected_commits = ProjectedCommitSetStore::new(objects).empty_root().await?;
     let state = RepositoryStateRecord {
@@ -426,13 +513,21 @@ where
     // read-your-writes buffer used while constructing retained inventories.
     observer(FinalizePhase::BatchFlush);
     batch.flush().await?;
-    let publisher = RepositoryPublisher::new(backing, content, publications);
     observer(FinalizePhase::PrepareEnvelopeValidation);
-    let envelope = publisher
-        .prepare_envelope_with_validation_observer(state.id(), &labels, validation_observer)
+    backing
+        .put_if_absent(labels.id().into(), &labels.canonical_bytes())
         .await?;
-    observer(FinalizePhase::HeadInitialize);
-    Ok(publisher.initialize_prepared_envelope(envelope).await?)
+    let envelope = RepositoryEnvelopeRecord {
+        state: state.id(),
+        labels: labels.id(),
+    };
+    backing
+        .put_if_absent(envelope.id().into(), &envelope.canonical_bytes())
+        .await?;
+    RepositoryReader::new(backing, content)
+        .validate_envelope_with_observer(envelope.id(), validation_observer)
+        .await?;
+    Ok(envelope.id())
 }
 
 /// Adds blobs referenced by historical revision records to the repository aggregate only.

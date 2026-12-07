@@ -28,7 +28,7 @@ fn restart_preserves_pending_and_completed_work() {
 
 #[test]
 fn journals_of_another_format_version_are_rejected() {
-    for version in [1, 2, 4] {
+    for version in [1, 2, 3, 5] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("import.sqlite");
         let connection = rusqlite::Connection::open(&path).unwrap();

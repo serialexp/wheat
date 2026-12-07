@@ -5,6 +5,8 @@
 
 #[path = "../export.rs"]
 mod export;
+#[path = "../fork_import.rs"]
+mod fork_import;
 #[path = "../git_config_guard.rs"]
 mod git_config_guard;
 #[path = "../import.rs"]

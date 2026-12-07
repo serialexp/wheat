@@ -14,10 +14,11 @@ mod staged_import;
 pub mod submodule;
 pub use staged_import::{
     AtomicImportError, AtomicImportEvent, AtomicImportPhase, DEFAULT_MAX_MISSING_LFS_REPORTS,
-    DEFAULT_MAX_STAGE_REFS, DEFAULT_STAGE_COMMITS, FinalizeImportError, FinalizePhase,
-    StageImportLimits, StageImportOptions, StagedBranch, StagedImportError, StagedImportResult,
-    atomic_import, atomic_import_with_observer, finalize_import, finalize_import_with_observer,
-    stage_import,
+    DEFAULT_MAX_STAGE_REFS, DEFAULT_STAGE_COMMITS, FinalizeImportError, FinalizePhase, SeedSummary,
+    StageImportLimits, StageImportOptions, StageRolloverResult, StagedBranch, StagedImportError,
+    StagedImportResult, atomic_import, atomic_import_with_observer, finalize_import,
+    finalize_import_with_observer, finalize_into_network, finalize_into_network_with_observer,
+    open_journal, stage_import, stage_import_rollover,
 };
 
 /// Derive a wheat label name from a full git ref.

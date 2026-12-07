@@ -1334,3 +1334,108 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
         .collect()
 }
+
+fn dated_git(root: &Path, args: &[&str], tick: &mut u32) -> String {
+    *tick += 1;
+    let date = format!("2024-01-01T00:{:02}:{:02}+00:00", *tick / 60, *tick % 60);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+/// A history with fixed dates, so its commit IDs, and every Wheat ID derived from
+/// them, are the same on every run: three branches, two merges and a tag.
+pub(crate) fn branchy_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut tick = 0;
+    let commit = |name: &str, body: &str, tick: &mut u32| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        dated_git(root, &["add", "."], tick);
+        dated_git(root, &["commit", "-m", body], tick);
+    };
+    dated_git(root, &["init", "-b", "main"], &mut tick);
+    for number in 0..4 {
+        commit("main.txt", &format!("main {number}"), &mut tick);
+    }
+    dated_git(root, &["checkout", "-b", "feature"], &mut tick);
+    for number in 0..3 {
+        commit(
+            &format!("feature/{number}.txt"),
+            &format!("feature {number}"),
+            &mut tick,
+        );
+    }
+    dated_git(root, &["checkout", "main"], &mut tick);
+    commit("main.txt", "main 4", &mut tick);
+    dated_git(
+        root,
+        &["merge", "--no-ff", "feature", "-m", "merge feature"],
+        &mut tick,
+    );
+    dated_git(root, &["checkout", "-b", "release", "HEAD~2"], &mut tick);
+    commit("release.txt", "release 0", &mut tick);
+    dated_git(root, &["tag", "v1"], &mut tick);
+    commit("main.txt", "release fix", &mut tick);
+    dated_git(root, &["checkout", "feature"], &mut tick);
+    commit("feature/3.txt", "feature 3", &mut tick);
+    dated_git(
+        root,
+        &["merge", "--no-ff", "release", "-m", "merge release"],
+        &mut tick,
+    );
+    dated_git(root, &["checkout", "main"], &mut tick);
+    dir
+}
+
+/// The envelope a complete import of [`branchy_fixture`] publishes. Finalization is
+/// deterministic, so a change in how it builds the state must keep this exact ID.
+const BRANCHY_ENVELOPE: &str = "73c5a1ff256814a71e1dffcf894a3ab2b7faa093fc24c077760397c5306b3143";
+
+#[tokio::test]
+async fn finalization_publishes_the_same_envelope_bit_for_bit() {
+    use wheat_git::finalize_import;
+    use wheat_store::LocalPublicationStore;
+    let git = branchy_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let objects = LooseObjectStore::new(dir.path().join("objects"));
+    let content = ContentStore::new(dir.path().join("content"));
+    let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
+    let journal = dir.path().join("import.sqlite");
+    let options = StageImportOptions::default();
+    stage_import(git.path(), &journal, &objects, &content, None, &options)
+        .await
+        .unwrap();
+    let head = finalize_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        &heads,
+        "refs/heads/main",
+        &options,
+    )
+    .await
+    .unwrap();
+    let reader = RepositoryReader::new(&objects, &content);
+    let envelope = reader.envelope(head.envelope).await.unwrap();
+    reader.validate_complete(envelope.state).await.unwrap();
+    assert_eq!(head.envelope.to_string(), BRANCHY_ENVELOPE);
+}

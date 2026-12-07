@@ -30,6 +30,7 @@ mod git_export_notes;
 mod git_pull_incremental;
 mod head_receipts;
 mod history;
+mod import_finalize;
 mod import_lfs;
 mod import_resume_wide;
 mod increment_validate;
@@ -108,6 +109,7 @@ pub const CASES: &[&str] = &[
     network_import::NAME,
     network_publish::NAME,
     import_resume_wide::NAME,
+    import_finalize::NAME,
     import_lfs::NAME,
     materialize_wide::NAME,
     publish_contention::NAME,
@@ -288,6 +290,7 @@ pub fn run_case(
         network_import::NAME => network_import::run(&context),
         network_publish::NAME => network_publish::run(&context),
         import_resume_wide::NAME => import_resume_wide::run(&context),
+        import_finalize::NAME => import_finalize::run(&context),
         import_lfs::NAME => import_lfs::run(&context),
         materialize_wide::NAME => materialize_wide::run(&context),
         publish_contention::NAME => publish_contention::run(&context),
