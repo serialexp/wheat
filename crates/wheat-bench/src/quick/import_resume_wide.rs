@@ -11,7 +11,7 @@
 use std::{fs, path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
-use wheat_git::stage_import;
+use wheat_git::{StageImportOptions, stage_import};
 
 use super::{CaseContext, CaseOutput, Recorder, git::git, history::Scratch};
 
@@ -44,8 +44,15 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         let started = Instant::now();
         let mut calls = 0;
         loop {
-            let progress =
-                stage_import(&git, &journal, &scratch.objects, &scratch.content, Some(1)).await?;
+            let progress = stage_import(
+                &git,
+                &journal,
+                &scratch.objects,
+                &scratch.content,
+                Some(1),
+                &StageImportOptions::default(),
+            )
+            .await?;
             if progress.completed_commits >= 1 {
                 break;
             }
@@ -55,8 +62,15 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         recorder.wall("stage_wide", started.elapsed().as_secs_f64());
 
         let started = Instant::now();
-        let progress =
-            stage_import(&git, &journal, &scratch.objects, &scratch.content, Some(1)).await?;
+        let progress = stage_import(
+            &git,
+            &journal,
+            &scratch.objects,
+            &scratch.content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await?;
         recorder.wall("resume", started.elapsed().as_secs_f64());
         ensure!(
             progress.completed_commits == 2 && progress.complete,

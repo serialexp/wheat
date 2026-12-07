@@ -21,7 +21,8 @@ use wheat_store::{
 };
 
 use crate::{
-    journal::{ImportJournal, JournalError, NativeResult},
+    journal::{ImportJournal, JournalError, LfsPolicy, NativeResult},
+    lfs::{BlobResolver, BlobResolverError, MissingLfsObject},
     metadata,
 };
 
@@ -45,11 +46,18 @@ const PROOF_RECEIPTS: usize = 65_536;
 
 const NAMESPACE: Uuid = Uuid::from_u128(0xc245_a89b_519f_5a4b_9b36_d62b_78f5_2901);
 const DISCOVERY_BATCH: usize = 256;
-const MAX_STAGE_REFS: usize = 1024;
-/// The current import path materializes a complete blob and exact replacement
-/// sides in memory, so keep its whole-file ceiling explicit and conservative.
-/// Native streaming/chunked content storage will allow a larger repository policy
-/// without turning that policy into a per-process allocation allowance.
+/// The most refs an import pins unless its [`StageImportLimits`] say otherwise.
+pub const DEFAULT_MAX_STAGE_REFS: usize = 1024;
+/// The most missing Git LFS objects one [`StagedImportError::MissingLfsObjects`] lists
+/// unless its [`StageImportLimits`] say otherwise.
+pub const DEFAULT_MAX_MISSING_LFS_REPORTS: usize = 256;
+/// The bound on a file side the import holds in memory: one captured as guarded text
+/// or compared whole. Sides past `tree_diff::STREAMED_BLOB_BYTES` (and every Git LFS
+/// object) stream into the store instead, chunked past the chunking threshold, and are
+/// bounded only by
+/// [`StageImportLimits::max_file_bytes`]; replaying their exact-file edits confirms
+/// their content by its manifest without reading it, so this is no ceiling on the
+/// files an import takes.
 const MAX_IMPORT_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Above this line count, imports retain text as an exact file replacement
 /// rather than spending guarded-authoring work proportional to a generated or
@@ -71,7 +79,14 @@ pub(crate) fn commit_proposal(
     content: &ContentStore,
 ) -> Result<ChangeProposal, StagedImportError> {
     let object = git.find_commit(commit).map_err(git_error_local)?;
-    let edits = tree_diff::tree_edits(git, &object, commit.as_bytes(), content, None)?;
+    let edits = tree_diff::tree_edits(
+        git,
+        &object,
+        commit.as_bytes(),
+        content,
+        None,
+        &tree_diff::ImportSettings::default(),
+    )?;
     let parents = object
         .parent_ids()
         .map(|parent| parent.detach())
@@ -100,6 +115,76 @@ pub(crate) fn import_application_limits() -> ApplicationLimits {
 /// `max_commits` is `None`. Callers resume with another invocation; discovery
 /// is durably journaled and is likewise bounded to one batch per invocation.
 pub const DEFAULT_STAGE_COMMITS: usize = 256;
+
+/// A staged import's policy limits. `Default` is Wheat's own: what the importer did
+/// before callers could set them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageImportLimits {
+    /// The most refs (local branches, tags and remote-tracking branches) an import
+    /// pins; more fail it with [`StagedImportError::TooManyRefs`].
+    pub max_refs: usize,
+    /// The longest file an import stores: a Git blob, or the Git LFS object a pointer
+    /// names. A longer one fails it with [`StagedImportError::FileTooLarge`]. Files
+    /// past the chunking threshold stream, so this is a policy bound, not memory's.
+    pub max_file_bytes: u64,
+    /// The most missing Git LFS objects one [`StagedImportError::MissingLfsObjects`]
+    /// lists; its `total` counts them all.
+    pub max_missing_lfs_reports: usize,
+}
+
+impl Default for StageImportLimits {
+    fn default() -> Self {
+        Self {
+            max_refs: DEFAULT_MAX_STAGE_REFS,
+            max_file_bytes: wheat_core::MAX_CHUNKED_CONTENT_BYTES,
+            max_missing_lfs_reports: DEFAULT_MAX_MISSING_LFS_REPORTS,
+        }
+    }
+}
+
+/// How a staged import runs. `Default` keeps every Git LFS pointer as the file it is
+/// in Git, within [`StageImportLimits::default`].
+///
+/// A journal is bound to the LFS policy these options give on first use (see
+/// [`LfsPolicy`]): resuming or finalizing it with another is refused.
+#[derive(Clone, Copy, Default)]
+pub struct StageImportOptions<'a> {
+    pub limits: StageImportLimits,
+    /// Expands Git LFS pointers in regular and executable files into the objects they
+    /// name; `None` keeps them as they are.
+    pub blob_resolver: Option<&'a dyn BlobResolver>,
+    /// With a resolver, keep a pointer whose object is missing (or cannot be expanded)
+    /// as it is, rather than failing the import with
+    /// [`StagedImportError::MissingLfsObjects`].
+    pub allow_missing_lfs_pointers: bool,
+}
+
+impl StageImportOptions<'_> {
+    /// The LFS policy these options stage with.
+    #[must_use]
+    pub fn lfs_policy(&self) -> LfsPolicy {
+        match self.blob_resolver {
+            None => LfsPolicy::Literal,
+            Some(_) => LfsPolicy::Expand {
+                allow_missing: self.allow_missing_lfs_pointers,
+            },
+        }
+    }
+}
+
+impl std::fmt::Debug for StageImportOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StageImportOptions")
+            .field("limits", &self.limits)
+            .field("blob_resolver", &self.blob_resolver.map(|_| ".."))
+            .field(
+                "allow_missing_lfs_pointers",
+                &self.allow_missing_lfs_pointers,
+            )
+            .finish()
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedBranch {
@@ -142,6 +227,52 @@ pub enum StagedImportError {
     InvalidMapping(String, String),
     #[error("Git metadata is not valid UTF-8: {0}")]
     InvalidUtf8(&'static str),
+    #[error("Git import exceeded ref limit of {limit}")]
+    TooManyRefs { limit: usize },
+    #[error("{path} in Git commit {commit} is {length} bytes, past the import's limit of {limit}")]
+    FileTooLarge {
+        commit: gix::ObjectId,
+        path: String,
+        length: u64,
+        limit: u64,
+    },
+    /// Pointers whose objects could not be expanded, met staging one commit. Nothing
+    /// of that commit was written.
+    #[error(
+        "{total} Git LFS object(s) could not be expanded, among them: {}",
+        list_missing(.missing)
+    )]
+    MissingLfsObjects {
+        /// At most [`StageImportLimits::max_missing_lfs_reports`] of them.
+        missing: Vec<MissingLfsObject>,
+        total: usize,
+    },
+    #[error("Git LFS resolver failed for {oid} at {path} in Git commit {commit}: {source}")]
+    LfsResolver {
+        oid: String,
+        path: String,
+        commit: gix::ObjectId,
+        #[source]
+        source: BlobResolverError,
+    },
+    #[error(
+        "Git LFS object {oid} at {path} in Git commit {commit} is not what its pointer names: {source}"
+    )]
+    LfsObjectInvalid {
+        oid: String,
+        path: String,
+        commit: gix::ObjectId,
+        #[source]
+        source: Box<ContentStoreError>,
+    },
+}
+
+fn list_missing(missing: &[MissingLfsObject]) -> String {
+    missing
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Discover and stage at most `max_commits` additional commits, capped at
@@ -149,12 +280,16 @@ pub enum StagedImportError {
 /// most one durable parent frontier of 256 commits; `complete` remains false until
 /// that frontier is exhausted. Reopening with changed refs, HEAD, repository path, or
 /// format is rejected.
+///
+/// `options` sets the import's limits and how it treats Git LFS pointers; the
+/// journal is bound to its LFS policy on first use.
 pub async fn stage_import<O: ImmutableObjectStore>(
     git_path: impl AsRef<Path>,
     journal_path: impl AsRef<Path>,
     objects: &O,
     content: &ContentStore,
     max_commits: Option<usize>,
+    options: &StageImportOptions<'_>,
 ) -> Result<StagedImportResult, StagedImportError> {
     stage_import_inner(
         git_path.as_ref(),
@@ -162,6 +297,7 @@ pub async fn stage_import<O: ImmutableObjectStore>(
         objects,
         content,
         max_commits,
+        options,
         true,
     )
     .await
@@ -173,8 +309,18 @@ pub(crate) async fn stage_import_deferred<O: ImmutableObjectStore>(
     objects: &O,
     content: &ContentStore,
     max_commits: Option<usize>,
+    options: &StageImportOptions<'_>,
 ) -> Result<StagedImportResult, StagedImportError> {
-    stage_import_inner(git_path, journal_path, objects, content, max_commits, false).await
+    stage_import_inner(
+        git_path,
+        journal_path,
+        objects,
+        content,
+        max_commits,
+        options,
+        false,
+    )
+    .await
 }
 
 async fn stage_import_inner<O: ImmutableObjectStore>(
@@ -183,16 +329,19 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
     objects: &O,
     content: &ContentStore,
     max_commits: Option<usize>,
+    options: &StageImportOptions<'_>,
     durable_journal: bool,
 ) -> Result<StagedImportResult, StagedImportError> {
     let git = gix::open(git_path).map_err(git_error_local)?;
-    let branches = pinned_refs(&git)?;
+    let branches = pinned_refs(&git, options.limits.max_refs)?;
     let snapshot = snapshot_bytes(&git, git_path, &branches)?;
     let mut journal = if durable_journal {
         ImportJournal::open(journal_path, &snapshot)?
     } else {
         ImportJournal::open_deferred(journal_path, &snapshot)?
     };
+    journal.bind_lfs_policy(options.lfs_policy())?;
+    let settings = tree_diff::ImportSettings::staging(options);
 
     for oid in branches.values() {
         add_commit(&git, &mut journal, *oid)?;
@@ -282,6 +431,10 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
         .min(DEFAULT_STAGE_COMMITS);
     let mut written = 0usize;
     let mut prepared = Vec::with_capacity(budget.min(DEFAULT_STAGE_COMMITS));
+    // A commit whose trees cannot be compared (a missing Git LFS object, a file past
+    // the limits) fails the invocation, but only after the commits before it are
+    // kept: retrying should not stream their LFS objects again.
+    let mut failure = None;
     if budget != 0 {
         journal.begin_preparing()?;
     }
@@ -309,7 +462,20 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             .transpose()?
             .flatten();
         let parent_view = parent_native.map_or(empty, |p| p.view_id);
-        let edits = tree_diff::tree_edits(&git, &commit, &work.oid, content, Some(&journal))?;
+        let edits = match tree_diff::tree_edits(
+            &git,
+            &commit,
+            &work.oid,
+            content,
+            Some(&journal),
+            &settings,
+        ) {
+            Ok(edits) => edits,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
         let parents = commit.parent_ids().map(|p| p.detach()).collect::<Vec<_>>();
         let (change_metadata, revision_metadata) =
             metadata(&commit, &work.oid, &parents).map_err(convert_import_error)?;
@@ -351,6 +517,9 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             verify_durable_mapping(&cached, content, oid, *native).await?;
         }
         journal.complete_many(&prepared)?;
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     let (completed_commits, pending_commits) = journal.progress()?;
     let complete = !discovery_pending && pending_commits == 0;
@@ -603,6 +772,7 @@ fn add_commit(
 /// point at non-commit objects (trees, blobs) are silently skipped.
 pub(super) fn pinned_refs(
     git: &gix::Repository,
+    max_refs: usize,
 ) -> Result<BTreeMap<String, gix::ObjectId>, StagedImportError> {
     let mut out = BTreeMap::new();
     let platform = git.references().map_err(git_error_local)?;
@@ -610,10 +780,8 @@ pub(super) fn pinned_refs(
     // Helper: add refs from one iterator, peeling each to a commit.
     let mut add_refs = |iter: gix::reference::iter::Iter<'_, '_>| -> Result<(), StagedImportError> {
         for reference in iter {
-            if out.len() >= MAX_STAGE_REFS {
-                return Err(StagedImportError::Git(format!(
-                    "Git import exceeded ref limit of {MAX_STAGE_REFS}"
-                )));
+            if out.len() >= max_refs {
+                return Err(StagedImportError::TooManyRefs { limit: max_refs });
             }
             let mut reference = reference.map_err(git_error_local)?;
             let name = reference

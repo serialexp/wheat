@@ -7,13 +7,15 @@
 pub mod bridge;
 pub mod export;
 pub mod journal;
+pub mod lfs;
 pub mod pull;
 pub mod push;
 mod staged_import;
 pub mod submodule;
 pub use staged_import::{
-    AtomicImportError, AtomicImportEvent, AtomicImportPhase, DEFAULT_STAGE_COMMITS,
-    FinalizeImportError, FinalizePhase, StagedBranch, StagedImportError, StagedImportResult,
+    AtomicImportError, AtomicImportEvent, AtomicImportPhase, DEFAULT_MAX_MISSING_LFS_REPORTS,
+    DEFAULT_MAX_STAGE_REFS, DEFAULT_STAGE_COMMITS, FinalizeImportError, FinalizePhase,
+    StageImportLimits, StageImportOptions, StagedBranch, StagedImportError, StagedImportResult,
     atomic_import, atomic_import_with_observer, finalize_import, finalize_import_with_observer,
     stage_import,
 };

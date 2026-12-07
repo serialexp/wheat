@@ -52,3 +52,21 @@ CREATE TABLE IF NOT EXISTS blob_content (
     content BLOB NOT NULL,
     PRIMARY KEY (oid, symlink)
 ) STRICT, WITHOUT ROWID;
+
+-- How the import treats Git LFS pointers, bound on first use (see `LfsPolicy`): an
+-- import resumed with another policy is refused.
+CREATE TABLE IF NOT EXISTS lfs_policy (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    policy INTEGER NOT NULL CHECK (policy IN (0, 1, 2))
+) STRICT;
+
+-- What the import made of each Git LFS object, by SHA-256 and size: the content it
+-- was expanded to, or NULL when it was missing and its pointers are kept. Every later
+-- pointer to the object, on either side of a commit, takes this value, so an object
+-- many commits point at streams once.
+CREATE TABLE IF NOT EXISTS lfs_object (
+    oid BLOB NOT NULL CHECK (length(oid) = 32),
+    size INTEGER NOT NULL CHECK (size >= 0),
+    content BLOB CHECK (content IS NULL OR length(content) = 32),
+    PRIMARY KEY (oid, size)
+) STRICT, WITHOUT ROWID;

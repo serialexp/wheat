@@ -126,7 +126,13 @@ land and move them from Outstanding to Done.
   `git cat-file blob` through `StreamingCapture`, and the blob is streamed a second
   time, canonicalized by `LineEndings`, into `ContentStore::writer` when the store
   lacks it. `wheat pull` has no journal and always hashes. The 64 MiB import file
-  limit no longer meets these blobs. Tests: `a_streamed_side_is_one_capture_records_whole`
+  limit no longer meets these blobs. Since 2026-12-07 that second pass goes into
+  `ContentStore::writer_for_length`, which chunks from the first byte rather than
+  buffering 16 MiB, and staged import bounds a file only by
+  `StageImportLimits::max_file_bytes` (1 TiB by default). Git LFS objects expand the
+  same way through `ContentStore::seal_reader`, checked against the pointer's size and
+  SHA-256 as they stream (`wheat-git/src/lfs.rs`; bench `import_lfs`: a 1 GiB object
+  stages at a 59 MiB peak). Tests: `a_streamed_side_is_one_capture_records_whole`
   (the bound is tight), `long_blobs_stream_into_whole_file_edits_and_map_their_content`
   (wheat-git), `long_files_round_trip_through_git` (push, pull and import of 17 MiB
   files, wheat-cli).

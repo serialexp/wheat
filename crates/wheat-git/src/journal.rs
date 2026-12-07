@@ -14,9 +14,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 use wheat_core::{ApplicationId, ChangeId, ContentId, RevisionId, ViewId};
 
-// Version 2 introduces crash-durable prepared mappings. Prototype journals are
-// deliberately not migrated: callers must restart from the pinned source snapshot.
-const FORMAT_VERSION: i64 = 2;
+// Version 2 introduces crash-durable prepared mappings; version 3 pins how Git LFS
+// pointers are treated and records each LFS object's expansion. Prototype journals
+// are deliberately not migrated: callers must restart from the pinned source snapshot.
+const FORMAT_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -36,6 +37,59 @@ pub enum JournalError {
     ConflictingCompletion,
     #[error("journal contains an invalid {0}")]
     Corrupt(&'static str),
+    #[error("journal was staged with Git LFS policy {journal:?}, not {requested:?}")]
+    LfsPolicyMismatch {
+        journal: LfsPolicy,
+        requested: LfsPolicy,
+    },
+}
+
+/// How an import treats Git LFS pointers. A journal is bound to one policy for its
+/// whole life, so an import resumed with another one is refused rather than mixing
+/// expanded and literal pointers in one history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LfsPolicy {
+    /// Every pointer is stored as the file it is in Git.
+    Literal,
+    /// Pointers are expanded into the objects they name. With `allow_missing`, a
+    /// pointer whose object is missing is kept as it is; without, it fails the import.
+    Expand { allow_missing: bool },
+}
+
+impl LfsPolicy {
+    fn code(self) -> i64 {
+        match self {
+            Self::Literal => 0,
+            Self::Expand {
+                allow_missing: false,
+            } => 1,
+            Self::Expand {
+                allow_missing: true,
+            } => 2,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            0 => Self::Literal,
+            1 => Self::Expand {
+                allow_missing: false,
+            },
+            2 => Self::Expand {
+                allow_missing: true,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// What an import made of one Git LFS object, by SHA-256 and size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LfsDecision {
+    /// Expanded, and stored as this content.
+    Expanded(ContentId),
+    /// Missing when it was asked for, so its pointers are kept as they are.
+    Missing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,6 +298,71 @@ impl ImportJournal {
                 "INSERT OR REPLACE INTO blob_content(oid, symlink, content) VALUES (?1, ?2, ?3)",
             )?
             .execute(params![oid, symlink, content.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// Binds the journal to `policy` on first use; afterwards refuses any other.
+    pub fn bind_lfs_policy(&self, policy: LfsPolicy) -> Result<(), JournalError> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO lfs_policy(singleton, policy) VALUES (1, ?1)",
+            [policy.code()],
+        )?;
+        let code: i64 = self.connection.query_row(
+            "SELECT policy FROM lfs_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let journal = LfsPolicy::from_code(code).ok_or(JournalError::Corrupt("LFS policy"))?;
+        if journal != policy {
+            return Err(JournalError::LfsPolicyMismatch {
+                journal,
+                requested: policy,
+            });
+        }
+        Ok(())
+    }
+
+    /// What the import made of the LFS object `oid` of `size` bytes, by
+    /// [`Self::record_lfs_object`].
+    pub fn lfs_object(
+        &self,
+        oid: &[u8; 32],
+        size: u64,
+    ) -> Result<Option<LfsDecision>, JournalError> {
+        let size = i64::try_from(size).map_err(|_| JournalError::Corrupt("LFS object size"))?;
+        self.connection
+            .prepare_cached("SELECT content FROM lfs_object WHERE oid = ?1 AND size = ?2")?
+            .query_row(params![oid.as_slice(), size], |row| {
+                row.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()?
+            .map(|content| match content {
+                Some(content) => array(content, "LFS object content ID")
+                    .map(|digest| LfsDecision::Expanded(ContentId::from_digest(digest))),
+                None => Ok(LfsDecision::Missing),
+            })
+            .transpose()
+            .map_err(JournalError::from)
+    }
+
+    /// Records what the import made of the LFS object `oid` of `size` bytes, so every
+    /// later pointer to it, on either side of a commit, is the same value.
+    pub fn record_lfs_object(
+        &self,
+        oid: &[u8; 32],
+        size: u64,
+        decision: LfsDecision,
+    ) -> Result<(), JournalError> {
+        let size = i64::try_from(size).map_err(|_| JournalError::Corrupt("LFS object size"))?;
+        let content = match decision {
+            LfsDecision::Expanded(content) => Some(content.as_bytes().to_vec()),
+            LfsDecision::Missing => None,
+        };
+        self.connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO lfs_object(oid, size, content) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![oid.as_slice(), size, content])?;
         Ok(())
     }
 

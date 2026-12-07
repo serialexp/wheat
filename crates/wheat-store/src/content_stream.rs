@@ -2,8 +2,12 @@
 //! pieces, and [`ContentReader`] reads one back a chunk at a time. A blob over
 //! [`CHUNKED_CONTENT_THRESHOLD`] is stored as content-defined chunks and a manifest
 //! (see `docs/design/wheat-large-content.md`), so neither ever holds it whole.
+//! [`ContentStore::put_reader`] stores what an [`io::Read`] yields, checking the length
+//! and SHA-256 digest it is expected to have as the bytes pass ([`CheckedReader`]).
 
 use std::io;
+
+use sha2::{Digest as _, Sha256};
 
 use wheat_core::{
     CHUNKED_CONTENT_THRESHOLD, ContentChunkManifestRecord, ContentChunkRecord, ContentId,
@@ -11,23 +15,52 @@ use wheat_core::{
 };
 
 use crate::{
-    ContentChunker, ContentStore, ContentStoreError, codec,
+    ContentStore, ContentStoreError,
+    chunker::ContentChunker,
+    codec,
     content_manifest::{ManifestBuilder, ManifestChunks},
     content_store::{StoredContent, codec_error, is_chunked_length, resolve_delta_chain},
 };
 
 /// Stores a blob fed through [`io::Write`]. Up to the threshold it buffers the
 /// bytes; past it, it cuts chunks as they come and stores each one at once, so it
-/// holds at most one chunk. A chunk already stored is not written again.
+/// holds at most one chunk. A chunk already stored is not written again. A writer
+/// made for a known length past the threshold ([`ContentStore::writer_for_length`])
+/// cuts chunks from the first byte, so it never buffers the threshold's worth.
 ///
-/// Nothing names the blob until [`ContentWriter::finish`]; a writer dropped
-/// unfinished leaves only chunks, which are content-addressed and harmless.
+/// Nothing names the blob until [`ContentWriter::finish`] (or
+/// [`SealedContent::store`]); a writer dropped unfinished leaves only chunks, which
+/// are content-addressed and harmless.
 #[derive(Debug)]
 pub struct ContentWriter {
     store: ContentStore,
     state: WriterState,
+    /// The exact length the blob must have, when the writer was made for one.
+    expected_length: Option<u64>,
+    /// The most blob bytes the writer has held at once.
+    peak_held: usize,
     /// A store error ends the writer: later writes and `finish` report it.
     failed: bool,
+}
+
+/// A blob fed whole to a [`ContentWriter`] and verified, which nothing names yet:
+/// its chunks may be stored, but [`Self::store`] alone makes its ID resolve. A
+/// caller that decides against the blob drops it.
+#[derive(Debug)]
+pub struct SealedContent {
+    store: ContentStore,
+    id: ContentId,
+    length: u64,
+    peak_held: usize,
+    state: SealedState,
+}
+
+#[derive(Debug)]
+enum SealedState {
+    /// A blob within the threshold, held whole.
+    Whole(VerifiedContent),
+    /// A chunked blob whose chunks are stored; the manifest names them.
+    Chunked(ManifestBuilder),
 }
 
 #[derive(Debug)]
@@ -91,12 +124,52 @@ fn store_chunk(
     )
 }
 
+impl Chunking {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            chunker: ContentChunker::new(),
+            hasher: ContentId::hasher(),
+            length: 0,
+            manifest: ManifestBuilder::default(),
+        })
+    }
+}
+
 impl ContentWriter {
     fn new(store: ContentStore) -> Self {
         Self {
             store,
             state: WriterState::Buffering(Vec::new()),
+            expected_length: None,
+            peak_held: 0,
             failed: false,
+        }
+    }
+
+    /// A writer for a blob of exactly `length` bytes: one past the threshold is cut
+    /// into chunks from the first byte instead of being buffered up to the threshold.
+    /// Its chunks and ID are those of any other writer fed the same bytes.
+    fn for_length(store: ContentStore, length: u64) -> Self {
+        let state = if is_chunked_length(length) {
+            WriterState::Chunking(Chunking::new())
+        } else {
+            // Within the threshold, so it fits: one allocation of the blob's size.
+            WriterState::Buffering(Vec::with_capacity(length as usize))
+        };
+        Self {
+            store,
+            state,
+            expected_length: Some(length),
+            peak_held: 0,
+            failed: false,
+        }
+    }
+
+    /// The bytes fed so far.
+    fn fed(&self) -> u64 {
+        match &self.state {
+            WriterState::Buffering(buffer) => buffer.len() as u64,
+            WriterState::Chunking(chunking) => chunking.length,
         }
     }
 
@@ -106,10 +179,16 @@ impl ContentWriter {
         }
         let result = self.feed_unchecked(bytes);
         self.failed = result.is_err();
+        self.peak_held = self.peak_held.max(self.held_bytes());
         result
     }
 
     fn feed_unchecked(&mut self, bytes: &[u8]) -> Result<(), ContentStoreError> {
+        if let Some(expected) = self.expected_length
+            && self.fed() + bytes.len() as u64 > expected
+        {
+            return Err(ContentStoreError::LongerThanExpected { expected });
+        }
         match &mut self.state {
             WriterState::Buffering(buffer) => {
                 let needed = buffer.len() + bytes.len();
@@ -125,12 +204,7 @@ impl ContentWriter {
                     return Ok(());
                 }
                 let buffered = std::mem::take(buffer);
-                let mut chunking = Box::new(Chunking {
-                    chunker: ContentChunker::new(),
-                    hasher: ContentId::hasher(),
-                    length: 0,
-                    manifest: ManifestBuilder::default(),
-                });
+                let mut chunking = Chunking::new();
                 chunking.update(&self.store, &buffered)?;
                 drop(buffered);
                 chunking.update(&self.store, bytes)?;
@@ -155,37 +229,188 @@ impl ContentWriter {
     /// Stores the blob and returns its ID. With `expected`, a blob whose bytes do not
     /// hash to it is refused and nothing names it.
     pub fn finish(self, expected: Option<ContentId>) -> Result<ContentId, ContentStoreError> {
+        let sealed = self.seal()?;
+        check_expected(expected, sealed.id)?;
+        sealed.store()
+    }
+
+    /// Ends the blob without naming it: its last chunks are stored and its ID known,
+    /// so the caller can check it before [`SealedContent::store`] names it. A writer
+    /// made for a length refuses a blob that ended short of it.
+    pub fn seal(self) -> Result<SealedContent, ContentStoreError> {
         if self.failed {
             return Err(failed_writer());
         }
-        match self.state {
+        let length = self.fed();
+        if let Some(expected) = self.expected_length
+            && length != expected
+        {
+            return Err(ContentStoreError::ShorterThanExpected {
+                expected,
+                actual: length,
+            });
+        }
+        let (id, state) = match self.state {
             WriterState::Buffering(buffer) => {
-                let content = VerifiedContent::new(buffer.as_slice());
-                check_expected(expected, content.id())?;
-                self.store.put_whole(content)?;
-                Ok(content.id())
+                let content = VerifiedContent::new(buffer);
+                (content.id(), SealedState::Whole(content))
             }
             WriterState::Chunking(chunking) => {
                 let Chunking {
                     chunker,
                     hasher,
-                    length,
                     mut manifest,
+                    ..
                 } = *chunking;
                 chunker.finish(|chunk| store_chunk(&self.store, &mut manifest, chunk))?;
                 let id = ContentId::from_digest(*hasher.finalize().as_bytes());
-                check_expected(expected, id)?;
+                (id, SealedState::Chunked(manifest))
+            }
+        };
+        Ok(SealedContent {
+            store: self.store,
+            id,
+            length,
+            peak_held: self.peak_held,
+            state,
+        })
+    }
+}
+
+impl SealedContent {
+    /// The ID the blob's bytes hash to.
+    #[must_use]
+    pub fn id(&self) -> ContentId {
+        self.id
+    }
+
+    /// The blob's length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.length
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// The most blob bytes the writer held at once while it was fed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn peak_held_bytes(&self) -> usize {
+        self.peak_held
+    }
+
+    /// Names the blob: stores it whole, or its manifest over the chunks already
+    /// stored, unless it is stored already. Returns its ID.
+    pub fn store(self) -> Result<ContentId, ContentStoreError> {
+        let id = self.id;
+        match self.state {
+            SealedState::Whole(content) => self.store.put_whole(content.borrowed())?,
+            SealedState::Chunked(manifest) => {
                 if !self.store.contains(id) {
                     let manifest =
-                        manifest.finish(length, |part| store_absent(&self.store, part))?;
+                        manifest.finish(self.length, |part| store_absent(&self.store, part))?;
                     let envelope = codec::encode_chunked_envelope(&manifest)
                         .map_err(|error| codec_error(id, usize::MAX, error))?;
                     self.store.put_raw_envelope(id, envelope)?;
                 }
-                Ok(id)
             }
         }
+        Ok(id)
     }
+}
+
+/// What a stream is expected to be: its exact length and its SHA-256 digest, each
+/// when known. A Git LFS pointer names both for the object it stands for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamExpectation {
+    pub length: Option<u64>,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// An [`io::Read`] that checks the bytes passing through it against a
+/// [`StreamExpectation`] in the same single pass: more bytes than the length fail the
+/// read that brings them, and a short stream or a wrong digest fails the read that
+/// reaches the end, so a caller that reads to the end has the check. Its errors carry
+/// the [`ContentStoreError`] saying what was wrong.
+#[derive(Debug)]
+pub struct CheckedReader<R> {
+    inner: R,
+    expected: StreamExpectation,
+    /// Present only when a digest is expected.
+    sha256: Option<Sha256>,
+    read: u64,
+    checked: bool,
+}
+
+impl<R: io::Read> CheckedReader<R> {
+    pub fn new(inner: R, expected: StreamExpectation) -> Self {
+        Self {
+            inner,
+            sha256: expected.sha256.map(|_| Sha256::new()),
+            expected,
+            read: 0,
+            checked: false,
+        }
+    }
+
+    /// The bytes read so far.
+    #[must_use]
+    pub fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    fn check_end(&mut self) -> Result<(), ContentStoreError> {
+        if let Some(expected) = self.expected.length
+            && self.read != expected
+        {
+            return Err(ContentStoreError::ShorterThanExpected {
+                expected,
+                actual: self.read,
+            });
+        }
+        if let (Some(expected), Some(hasher)) = (self.expected.sha256, self.sha256.take()) {
+            let actual: [u8; 32] = hasher.finalize().into();
+            if actual != expected {
+                return Err(ContentStoreError::Sha256Mismatch { expected, actual });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: io::Read> io::Read for CheckedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let count = self.inner.read(out)?;
+        if count == 0 {
+            if !self.checked {
+                self.check_end().map_err(stream_error)?;
+                self.checked = true;
+            }
+            return Ok(0);
+        }
+        self.read += count as u64;
+        if let Some(expected) = self.expected.length
+            && self.read > expected
+        {
+            return Err(stream_error(ContentStoreError::LongerThanExpected {
+                expected,
+            }));
+        }
+        if let Some(hasher) = &mut self.sha256 {
+            hasher.update(&out[..count]);
+        }
+        Ok(count)
+    }
+}
+
+fn stream_error(error: ContentStoreError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn check_expected(expected: Option<ContentId>, actual: ContentId) -> Result<(), ContentStoreError> {
@@ -436,6 +661,56 @@ impl ContentStore {
         ContentWriter::new(self.clone())
     }
 
+    /// A writer for a blob of exactly `length` bytes, which refuses more and, at
+    /// [`ContentWriter::seal`], fewer. One past the threshold holds at most a chunk
+    /// from the first byte on; one within it holds the blob, as it is stored whole.
+    #[must_use]
+    pub fn writer_for_length(&self, length: u64) -> ContentWriter {
+        ContentWriter::for_length(self.clone(), length)
+    }
+
+    /// Stores the bytes `reader` yields and returns their ID: the same ID and record
+    /// as [`Self::put`] of the same bytes, whole within the threshold and as the same
+    /// chunks past it. The bytes are checked against `expected` as they stream, and
+    /// a stream that fails a check names nothing. Past the threshold, a stream of
+    /// expected length holds a chunk and one read buffer at a time.
+    pub fn put_reader(
+        &self,
+        reader: impl io::Read,
+        expected: StreamExpectation,
+    ) -> Result<ContentId, ContentStoreError> {
+        self.seal_reader(reader, expected, |_| {})?.store()
+    }
+
+    /// Like [`Self::put_reader`], but passes each piece to `inspect` as it streams
+    /// and returns the verified blob unnamed, so the caller can decide on it before
+    /// [`SealedContent::store`].
+    pub fn seal_reader(
+        &self,
+        reader: impl io::Read,
+        expected: StreamExpectation,
+        mut inspect: impl FnMut(&[u8]),
+    ) -> Result<SealedContent, ContentStoreError> {
+        let mut writer = match expected.length {
+            Some(length) => self.writer_for_length(length),
+            None => self.writer(),
+        };
+        let mut reader = CheckedReader::new(reader, expected);
+        let mut scratch = vec![0; stream_scratch_bytes(expected.length)];
+        loop {
+            let read = match io::Read::read(&mut reader, &mut scratch) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(store_error(error)),
+            };
+            let bytes = &scratch[..read];
+            inspect(bytes);
+            writer.feed(bytes)?;
+        }
+        writer.seal()
+    }
+
     /// A reader over `id`'s bytes; see [`ContentReader`].
     pub fn reader(&self, id: ContentId) -> Result<ContentReader, ContentStoreError> {
         ContentReader::open(self, id)
@@ -464,8 +739,19 @@ impl ContentStore {
     }
 }
 
-/// Bytes [`ContentStore::copy_to`] moves at a time.
+/// Bytes [`ContentStore::copy_to`] and [`ContentStore::put_reader`] move at a time.
 const COPY_SCRATCH_BYTES: usize = 256 * 1024;
+
+/// The read buffer for a stream of `length` bytes: no larger than it needs, so many
+/// small streams do not each allocate the full buffer. One byte more than the length
+/// lets the read that overruns it show.
+fn stream_scratch_bytes(length: Option<u64>) -> usize {
+    length.map_or(COPY_SCRATCH_BYTES, |length| {
+        usize::try_from(length.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(COPY_SCRATCH_BYTES)
+    })
+}
 
 /// The store error a reader's or writer's I/O error carries.
 fn store_error(error: io::Error) -> ContentStoreError {

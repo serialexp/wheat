@@ -13,15 +13,27 @@ use gix::bstr::ByteSlice;
 use wheat_core::{
     ContentId, EditId, EditRecord, EditTransition, FileKind, FileValue, RevisionEdits,
     edit_capture::{
-        CaptureLimits, EditCaptureError, FileSnapshot, capture_edit_with_limits, capture_whole_file,
+        CaptureLimits, EditCaptureError, FileSnapshot, canonical_content, capture_edit_with_limits,
+        capture_whole_file,
     },
     guarded,
     text_capture::{CaptureKind, LineEndings, StreamingCapture},
 };
-use wheat_store::{ContentStore, ContentStoreError, ContentWriteBatch};
+use wheat_store::{
+    CheckedReader, ContentStore, ContentStoreError, ContentWriteBatch, StreamExpectation,
+};
 
-use super::{MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GUARDED_LINES, StagedImportError, git_error_local};
-use crate::journal::ImportJournal;
+use super::{
+    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_GUARDED_LINES, StageImportOptions, StagedImportError,
+    git_error_local,
+};
+use crate::{
+    journal::{ImportJournal, LfsDecision},
+    lfs::{
+        BlobResolver, BlobResolverError, LFS_POINTER_MAX_BYTES, LfsPointer, LfsRequest,
+        MissingLfsObject, MissingLfsReason, ResolvedBlob, parse_lfs_pointer,
+    },
+};
 
 const MAX_TREE_DEPTH: usize = 1024;
 
@@ -50,6 +62,66 @@ struct Entry {
     kind: EntryKind,
 }
 
+/// What a commit's comparison may store, and how it treats Git LFS pointers.
+pub(crate) struct ImportSettings<'a> {
+    max_file_bytes: u64,
+    lfs: Option<LfsSettings<'a>>,
+}
+
+struct LfsSettings<'a> {
+    resolver: &'a dyn BlobResolver,
+    allow_missing: bool,
+    max_missing_reports: usize,
+}
+
+impl Default for ImportSettings<'_> {
+    /// No bound past the format's, and every pointer kept as it is.
+    fn default() -> Self {
+        Self {
+            max_file_bytes: wheat_core::MAX_CHUNKED_CONTENT_BYTES,
+            lfs: None,
+        }
+    }
+}
+
+impl<'a> ImportSettings<'a> {
+    pub(crate) fn staging(options: &StageImportOptions<'a>) -> Self {
+        Self {
+            max_file_bytes: options.limits.max_file_bytes,
+            lfs: options.blob_resolver.map(|resolver| LfsSettings {
+                resolver,
+                allow_missing: options.allow_missing_lfs_pointers,
+                max_missing_reports: options.limits.max_missing_lfs_reports,
+            }),
+        }
+    }
+}
+
+/// One side of a file transition: the Git entry, and its bytes when the comparison
+/// read them whole, which it does for a side within the guarded bound or one that
+/// may be a Git LFS pointer.
+struct Side {
+    oid: gix::ObjectId,
+    kind: FileKind,
+    length: u64,
+    bytes: Option<Vec<u8>>,
+    /// The pointer the side is, when the import expands pointers.
+    pointer: Option<LfsPointer>,
+}
+
+impl Side {
+    /// The side as capture reads it; only a side read whole has one.
+    fn snapshot(&self) -> FileSnapshot<'_> {
+        FileSnapshot {
+            kind: self.kind,
+            bytes: self
+                .bytes
+                .as_deref()
+                .expect("a side within the guarded bound is read whole"),
+        }
+    }
+}
+
 /// Produce the first-parent guarded edits recorded by `commit`.
 ///
 /// Captured content is put in the content store as soon as it is derived. Equal subtree IDs are
@@ -62,6 +134,7 @@ pub(crate) fn tree_edits(
     commit_oid: &[u8],
     content: &ContentStore,
     journal: Option<&ImportJournal>,
+    settings: &ImportSettings<'_>,
 ) -> Result<RevisionEdits, StagedImportError> {
     let new_tree = commit.tree_id().map_err(git_error_local)?.detach();
     let old_tree = commit
@@ -78,16 +151,31 @@ pub(crate) fn tree_edits(
 
     let mut diff = TreeDiff {
         git,
-        commit_oid,
+        commit: commit.id,
         store: content,
         journal,
+        settings,
         batch: ContentWriteBatch::new(content),
         edits: BTreeMap::new(),
+        missing: Vec::new(),
+        missing_total: 0,
     };
+    debug_assert_eq!(diff.commit.as_bytes(), commit_oid);
     diff.compare_directories(old_tree, Some(new_tree), "", 0)?;
     let TreeDiff {
-        mut batch, edits, ..
+        mut batch,
+        edits,
+        missing,
+        missing_total,
+        ..
     } = diff;
+    if missing_total != 0 {
+        // Fail closed: nothing of this commit is written, its content included.
+        return Err(StagedImportError::MissingLfsObjects {
+            missing,
+            total: missing_total,
+        });
+    }
     // Never return edits while their snapshots and guard fragments are only pending.
     batch.commit()?;
     let added = edits.keys().copied().collect();
@@ -103,11 +191,15 @@ pub(crate) fn tree_edits(
 /// One commit's comparison against its first parent, and what it has captured so far.
 struct TreeDiff<'a> {
     git: &'a gix::Repository,
-    commit_oid: &'a [u8],
+    commit: gix::ObjectId,
     store: &'a ContentStore,
     journal: Option<&'a ImportJournal>,
+    settings: &'a ImportSettings<'a>,
     batch: ContentWriteBatch<'a>,
     edits: BTreeMap<EditId, EditRecord>,
+    /// Pointers whose objects could not be expanded, at most the configured number.
+    missing: Vec<MissingLfsObject>,
+    missing_total: usize,
 }
 
 impl TreeDiff<'_> {
@@ -232,28 +324,29 @@ impl TreeDiff<'_> {
         let new_length = new
             .map(|(oid, kind)| entry_length(self.git, oid, kind))
             .transpose()?;
-        if old_length
-            .max(new_length)
-            .is_some_and(|length| length > STREAMED_BLOB_BYTES)
-        {
-            return self.record_whole_file(old.zip(old_length), new.zip(new_length), path);
+        if let Some(length) = new_length {
+            self.check_file_length(path, length)?;
         }
-
+        let streamed = old_length
+            .max(new_length)
+            .is_some_and(|length| length > STREAMED_BLOB_BYTES);
         let before = old
-            .map(|(oid, kind)| load_entry(self.git, oid, kind).map(|bytes| (kind, bytes)))
+            .zip(old_length)
+            .map(|((oid, kind), length)| self.side(oid, kind, length, streamed))
             .transpose()?;
         let after = new
-            .map(|(oid, kind)| load_entry(self.git, oid, kind).map(|bytes| (kind, bytes)))
+            .zip(new_length)
+            .map(|((oid, kind), length)| self.side(oid, kind, length, streamed))
             .transpose()?;
+        let is_pointer = |side: &Option<Side>| side.as_ref().is_some_and(|s| s.pointer.is_some());
+        if is_pointer(&before) || is_pointer(&after) || streamed {
+            return self.record_whole_file(before, after, path);
+        }
 
         let captured = capture_edit_with_limits(
             path,
-            before
-                .as_ref()
-                .map(|(kind, bytes)| FileSnapshot { kind: *kind, bytes }),
-            after
-                .as_ref()
-                .map(|(kind, bytes)| FileSnapshot { kind: *kind, bytes }),
+            before.as_ref().map(Side::snapshot),
+            after.as_ref().map(Side::snapshot),
             None,
             CaptureLimits {
                 max_file_bytes: MAX_IMPORT_FILE_BYTES,
@@ -275,26 +368,310 @@ impl TreeDiff<'_> {
         Ok(())
     }
 
-    /// Records a transition with a side past [`STREAMED_BLOB_BYTES`] as one whole-file
-    /// replacement, streaming each side rather than holding it.
+    /// A side of a transition, read whole when the comparison needs its bytes: to
+    /// capture it (when no side is `streamed`) or to tell whether it is a Git LFS
+    /// pointer (when the import expands them).
+    fn side(
+        &self,
+        oid: gix::ObjectId,
+        kind: FileKind,
+        length: u64,
+        streamed: bool,
+    ) -> Result<Side, StagedImportError> {
+        let may_be_pointer = self.settings.lfs.is_some()
+            && matches!(kind, FileKind::Regular | FileKind::Executable)
+            && length <= LFS_POINTER_MAX_BYTES as u64;
+        let bytes = (!streamed || may_be_pointer)
+            .then(|| load_entry(self.git, oid, kind))
+            .transpose()?;
+        let pointer = if may_be_pointer {
+            bytes.as_deref().and_then(parse_lfs_pointer)
+        } else {
+            None
+        };
+        Ok(Side {
+            oid,
+            kind,
+            length,
+            bytes,
+            pointer,
+        })
+    }
+
+    /// Records a transition with a side past [`STREAMED_BLOB_BYTES`], or with a Git
+    /// LFS pointer on a side, as one whole-file replacement. A long side streams
+    /// rather than being held; a pointer stands for the object it names.
     fn record_whole_file(
         &mut self,
-        old: Option<((gix::ObjectId, FileKind), u64)>,
-        new: Option<((gix::ObjectId, FileKind), u64)>,
+        before: Option<Side>,
+        after: Option<Side>,
         path: &str,
     ) -> Result<(), StagedImportError> {
-        let before = old
-            .map(|((oid, kind), length)| self.streamed_value(oid, kind, length, true))
-            .transpose()?;
-        let after = new
-            .map(|((oid, kind), length)| self.streamed_value(oid, kind, length, false))
-            .transpose()?;
+        let before = match before {
+            None => None,
+            Some(side) => match self.side_value(side, true, path)? {
+                Some(value) => Some(value),
+                // An object that could not be expanded: reported, and the commit fails.
+                None => return Ok(()),
+            },
+        };
+        let after = match after {
+            None => None,
+            Some(side) => match self.side_value(side, false, path)? {
+                Some(value) => Some(value),
+                None => return Ok(()),
+            },
+        };
         if let Some(record) = capture_whole_file(path, before, after)
             .map_err(|source| self.capture_error(path, source))?
         {
             self.edits.insert(record.id(), record);
         }
         Ok(())
+    }
+
+    /// The stored value of one side of a whole-file replacement: the object a pointer
+    /// names, the canonical content of bytes read whole, or a long blob streamed.
+    /// `None` when the side is a pointer whose object could not be expanded.
+    fn side_value(
+        &mut self,
+        side: Side,
+        before: bool,
+        path: &str,
+    ) -> Result<Option<FileValue>, StagedImportError> {
+        if let Some(pointer) = &side.pointer {
+            let bytes = side.bytes.as_deref().expect("a pointer was read whole");
+            return self.lfs_value(pointer, bytes, side.kind, path);
+        }
+        match &side.bytes {
+            Some(bytes) => self.stored_value(bytes, side.kind).map(Some),
+            None => self
+                .streamed_value(side.oid, side.kind, side.length, before)
+                .map(Some),
+        }
+    }
+
+    /// `bytes`, read whole, stored as a file of `kind` is: text canonicalized, the
+    /// rest byte exact.
+    fn stored_value(
+        &mut self,
+        bytes: &[u8],
+        kind: FileKind,
+    ) -> Result<FileValue, StagedImportError> {
+        let content = canonical_content(FileSnapshot { kind, bytes });
+        self.batch.put_verified(content.borrowed())?;
+        Ok(FileValue {
+            content: content.id(),
+            kind,
+        })
+    }
+
+    fn check_file_length(&self, path: &str, length: u64) -> Result<(), StagedImportError> {
+        if length > self.settings.max_file_bytes {
+            return Err(StagedImportError::FileTooLarge {
+                commit: self.commit,
+                path: path.to_owned(),
+                length,
+                limit: self.settings.max_file_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// The value a Git LFS pointer of `kind` imports as: the object it names, as the
+    /// journal recorded it or freshly expanded; or, when the object is missing and
+    /// that is allowed, the pointer itself. `None` when it is missing and that is not
+    /// allowed: it is reported, and the commit fails once every side is compared.
+    fn lfs_value(
+        &mut self,
+        pointer: &LfsPointer,
+        bytes: &[u8],
+        kind: FileKind,
+        path: &str,
+    ) -> Result<Option<FileValue>, StagedImportError> {
+        let lfs = self
+            .settings
+            .lfs
+            .as_ref()
+            .expect("pointers are told apart only when the import expands them");
+        if !pointer.extensions.is_empty() {
+            // Never expanded, whatever the store holds, so nothing is recorded: the
+            // journal's decision for the object is a plain pointer's to make.
+            if lfs.allow_missing {
+                return self.stored_value(bytes, kind).map(Some);
+            }
+            self.report_missing(pointer, path, MissingLfsReason::Extensions);
+            return Ok(None);
+        }
+        let recorded = match self.journal {
+            Some(journal) => journal.lfs_object(&pointer.oid, pointer.size)?,
+            None => None,
+        };
+        let decision = match recorded {
+            Some(LfsDecision::Expanded(content)) if self.store.contains(content) => {
+                LfsDecision::Expanded(content)
+            }
+            Some(LfsDecision::Missing) => LfsDecision::Missing,
+            _ => {
+                self.check_file_length(path, pointer.size)?;
+                let decision = match self.expand(lfs.resolver, pointer, path)? {
+                    Ok(content) => LfsDecision::Expanded(content),
+                    Err(_) if lfs.allow_missing => LfsDecision::Missing,
+                    Err(reason) => {
+                        self.report_missing(pointer, path, reason);
+                        return Ok(None);
+                    }
+                };
+                if let Some(journal) = self.journal {
+                    journal.record_lfs_object(&pointer.oid, pointer.size, decision)?;
+                }
+                decision
+            }
+        };
+        match decision {
+            LfsDecision::Expanded(content) => Ok(Some(FileValue { content, kind })),
+            LfsDecision::Missing => self.stored_value(bytes, kind).map(Some),
+        }
+    }
+
+    /// Counts a pointer whose object was not expanded, and lists it while the report
+    /// has room.
+    fn report_missing(&mut self, pointer: &LfsPointer, path: &str, reason: MissingLfsReason) {
+        let max_reports = self
+            .settings
+            .lfs
+            .as_ref()
+            .map_or(0, |lfs| lfs.max_missing_reports);
+        self.missing_total += 1;
+        if self.missing.len() < max_reports {
+            self.missing.push(MissingLfsObject {
+                oid: pointer.oid,
+                size: pointer.size,
+                path: path.to_owned(),
+                commit: self.commit,
+                reason,
+            });
+        }
+    }
+
+    /// Streams the object `pointer` names from `resolver` into the store, checked
+    /// against the pointer's size and SHA-256, and returns the content it is stored
+    /// as: canonicalized as any text is, so an expanded file is the value importing
+    /// its bytes from Git would give. Binary and LF text take one pass; text with CRs
+    /// takes a second, canonicalizing.
+    fn expand(
+        &self,
+        resolver: &dyn BlobResolver,
+        pointer: &LfsPointer,
+        path: &str,
+    ) -> Result<Result<ContentId, MissingLfsReason>, StagedImportError> {
+        let request = LfsRequest {
+            pointer,
+            path,
+            commit: self.commit,
+        };
+        let expected = StreamExpectation {
+            length: Some(pointer.size),
+            sha256: Some(pointer.oid),
+        };
+        let ResolvedBlob::Stream(reader) = resolver
+            .resolve(&request)
+            .map_err(|source| self.resolver_error(pointer, path, source))?
+        else {
+            return Ok(Err(MissingLfsReason::NotFound));
+        };
+        let mut reader = TrackedReader::new(reader);
+        let mut capture = StreamingCapture::new(0);
+        let sealed = self
+            .store
+            .seal_reader(&mut reader, expected, |bytes| capture.update(bytes))
+            .map_err(|error| self.stream_error(pointer, path, &reader, error))?;
+        let result = capture.finish();
+        let canonical = ContentId::from_digest(result.digest);
+        if result.kind == CaptureKind::Binary || canonical == sealed.id() {
+            return Ok(Ok(sealed.store()?));
+        }
+        // Text with CR line endings: stored canonicalized, read again to make it.
+        drop(sealed);
+        let ResolvedBlob::Stream(reader) = resolver
+            .resolve(&request)
+            .map_err(|source| self.resolver_error(pointer, path, source))?
+        else {
+            return Err(self.resolver_error(
+                pointer,
+                path,
+                "the object went missing between two reads of it".into(),
+            ));
+        };
+        let mut reader = TrackedReader::new(reader);
+        let mut checked = CheckedReader::new(&mut reader, expected);
+        let mut writer = self.store.writer_for_length(result.bytes as u64);
+        let mut line_endings = LineEndings::default();
+        let mut scratch = vec![0_u8; STREAM_SCRATCH_BYTES];
+        loop {
+            let count = match checked.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(self.stream_error(pointer, path, &reader, store_error(error)));
+                }
+            };
+            let mut written = Ok(());
+            line_endings.update(&scratch[..count], |canonical| {
+                if written.is_ok() {
+                    written = writer.write_all(canonical);
+                }
+            });
+            written.map_err(write_error)?;
+        }
+        let mut written = Ok(());
+        line_endings.finish(|canonical| {
+            if written.is_ok() {
+                written = writer.write_all(canonical);
+            }
+        });
+        written.map_err(write_error)?;
+        Ok(Ok(writer.finish(Some(canonical))?))
+    }
+
+    fn resolver_error(
+        &self,
+        pointer: &LfsPointer,
+        path: &str,
+        source: BlobResolverError,
+    ) -> StagedImportError {
+        StagedImportError::LfsResolver {
+            oid: pointer.oid_hex(),
+            path: path.to_owned(),
+            commit: self.commit,
+            source,
+        }
+    }
+
+    /// A failed stream of the object `pointer` names, by what failed: the resolver's
+    /// reader, the object not being what the pointer says, or the store.
+    fn stream_error(
+        &self,
+        pointer: &LfsPointer,
+        path: &str,
+        reader: &TrackedReader<'_>,
+        error: ContentStoreError,
+    ) -> StagedImportError {
+        if let Some(failure) = &reader.failure {
+            return self.resolver_error(pointer, path, failure.to_string().into());
+        }
+        match error {
+            ContentStoreError::LongerThanExpected { .. }
+            | ContentStoreError::ShorterThanExpected { .. }
+            | ContentStoreError::Sha256Mismatch { .. } => StagedImportError::LfsObjectInvalid {
+                oid: pointer.oid_hex(),
+                path: path.to_owned(),
+                commit: self.commit,
+                source: Box::new(error),
+            },
+            error => error.into(),
+        }
     }
 
     /// The value of the blob `oid` as a file of `kind`, stored. A `before` side, which
@@ -323,13 +700,17 @@ impl TreeDiff<'_> {
             return Ok(FileValue { content, kind });
         }
 
-        let (content, text) = if symlink {
+        let (content, text, stored_length) = if symlink {
             let mut hasher = ContentId::hasher();
             stream_blob(self.git, oid, length, &mut |bytes| {
                 hasher.update(bytes);
                 Ok(())
             })?;
-            (ContentId::from_digest(*hasher.finalize().as_bytes()), false)
+            (
+                ContentId::from_digest(*hasher.finalize().as_bytes()),
+                false,
+                length,
+            )
         } else {
             let mut capture = StreamingCapture::new(0);
             stream_blob(self.git, oid, length, &mut |bytes| {
@@ -340,11 +721,14 @@ impl TreeDiff<'_> {
             (
                 ContentId::from_digest(result.digest),
                 result.kind == CaptureKind::Text,
+                result.bytes as u64,
             )
         };
 
         if !self.store.contains(content) {
-            let mut writer = self.store.writer();
+            // Its stored length is known, so past the threshold it is cut into chunks
+            // from the first byte rather than buffered up to the threshold.
+            let mut writer = self.store.writer_for_length(stored_length);
             if text {
                 let mut line_endings = LineEndings::default();
                 stream_blob(self.git, oid, length, &mut |bytes| {
@@ -378,14 +762,44 @@ impl TreeDiff<'_> {
 
     fn capture_error(&self, path: &str, source: EditCaptureError) -> StagedImportError {
         StagedImportError::EditCapture {
-            commit: self
-                .commit_oid
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            commit: self.commit.to_string(),
             path: path.to_owned(),
             source,
         }
+    }
+}
+
+/// A resolver's reader, remembering whether it failed, so a failed stream is told
+/// apart from the store failing or the object being wrong.
+struct TrackedReader<'r> {
+    inner: Box<dyn io::Read + 'r>,
+    failure: Option<io::Error>,
+}
+
+impl<'r> TrackedReader<'r> {
+    fn new(inner: Box<dyn io::Read + 'r>) -> Self {
+        Self {
+            inner,
+            failure: None,
+        }
+    }
+}
+
+impl io::Read for TrackedReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(out).inspect_err(|error| {
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.failure = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+        })
+    }
+}
+
+/// The store error an I/O error from a [`CheckedReader`] carries.
+fn store_error(error: io::Error) -> ContentStoreError {
+    match error.downcast::<ContentStoreError>() {
+        Ok(error) => error,
+        Err(error) => ContentStoreError::Io(error),
     }
 }
 

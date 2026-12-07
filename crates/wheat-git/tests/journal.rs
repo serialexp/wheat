@@ -1,5 +1,5 @@
 use wheat_core::{ApplicationId, ChangeId, RevisionId, ViewId};
-use wheat_git::journal::{ImportJournal, JournalError, NativeResult};
+use wheat_git::journal::{ImportJournal, JournalError, LfsDecision, LfsPolicy, NativeResult};
 
 fn native(seed: u8) -> NativeResult {
     NativeResult {
@@ -27,8 +27,8 @@ fn restart_preserves_pending_and_completed_work() {
 }
 
 #[test]
-fn journals_from_before_or_after_the_prepared_protocol_are_rejected() {
-    for version in [1, 3] {
+fn journals_of_another_format_version_are_rejected() {
+    for version in [1, 2, 4] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("import.sqlite");
         let connection = rusqlite::Connection::open(&path).unwrap();
@@ -45,6 +45,49 @@ fn journals_from_before_or_after_the_prepared_protocol_are_rejected() {
             Err(JournalError::SnapshotMismatch)
         ));
     }
+}
+
+#[test]
+fn lfs_policy_and_decisions_persist_across_reopening() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("import.sqlite");
+    let expanded = wheat_core::VerifiedContent::new(b"object".to_vec()).id();
+    let policy = LfsPolicy::Expand {
+        allow_missing: true,
+    };
+    {
+        let journal = ImportJournal::open(&path, b"snapshot").unwrap();
+        journal.bind_lfs_policy(policy).unwrap();
+        journal.bind_lfs_policy(policy).unwrap();
+        journal
+            .record_lfs_object(&[1; 32], 6, LfsDecision::Expanded(expanded))
+            .unwrap();
+        journal
+            .record_lfs_object(&[2; 32], 9, LfsDecision::Missing)
+            .unwrap();
+    }
+    let journal = ImportJournal::open(&path, b"snapshot").unwrap();
+    assert!(matches!(
+        journal.bind_lfs_policy(LfsPolicy::Literal),
+        Err(JournalError::LfsPolicyMismatch {
+            journal: LfsPolicy::Expand {
+                allow_missing: true
+            },
+            requested: LfsPolicy::Literal,
+        })
+    ));
+    journal.bind_lfs_policy(policy).unwrap();
+    assert_eq!(
+        journal.lfs_object(&[1; 32], 6).unwrap(),
+        Some(LfsDecision::Expanded(expanded))
+    );
+    assert_eq!(
+        journal.lfs_object(&[2; 32], 9).unwrap(),
+        Some(LfsDecision::Missing)
+    );
+    // An object is its digest and its size together.
+    assert_eq!(journal.lfs_object(&[1; 32], 7).unwrap(), None);
+    assert_eq!(journal.lfs_object(&[3; 32], 6).unwrap(), None);
 }
 
 #[test]

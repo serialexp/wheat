@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 use wheat_core::ObjectId;
-use wheat_git::{FinalizePhase, finalize_import_with_observer, stage_import};
+use wheat_git::{FinalizePhase, StageImportOptions, finalize_import_with_observer, stage_import};
 use wheat_store::*;
 
 const OBJECT_KIND_COUNT: usize = ObjectKind::HIGHEST_CODE as usize;
@@ -94,9 +94,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let journal = output.join("import.sqlite");
     let start = Instant::now();
     println!("starting=stage");
-    let mut staged = stage_import(&source, &journal, &objects, &content, None).await?;
+    let mut staged = stage_import(
+        &source,
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await?;
     while !staged.complete {
-        staged = stage_import(&source, &journal, &objects, &content, None).await?;
+        staged = stage_import(
+            &source,
+            &journal,
+            &objects,
+            &content,
+            None,
+            &StageImportOptions::default(),
+        )
+        .await?;
         println!(
             "stage_progress completed={} pending={} discovery_pending={}",
             staged.completed_commits, staged.pending_commits, staged.discovery_pending
@@ -111,7 +127,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let start = Instant::now();
     println!("starting=resume_verify");
-    let resumed = stage_import(&source, &journal, &objects, &content, Some(0)).await?;
+    let resumed = stage_import(
+        &source,
+        &journal,
+        &objects,
+        &content,
+        Some(0),
+        &StageImportOptions::default(),
+    )
+    .await?;
     assert_eq!(staged, resumed);
     objects.report("resume_verify", start);
     let phase_start = std::cell::Cell::new(None::<Instant>);
@@ -123,6 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &content,
         &heads,
         &branch,
+        &StageImportOptions::default(),
         |phase| {
             if let (Some(previous), Some(start)) = (last_phase.get(), phase_start.get()) {
                 objects.report(previous.as_str(), start);

@@ -581,6 +581,18 @@ fn classify(error: &Error) -> Classification {
                 }
                 StagedImportError::InvalidUtf8(_) => class("input", "invalid_git_import", false, 2),
                 StagedImportError::Git(_) => class("input", "invalid_git_repository", false, 2),
+                StagedImportError::TooManyRefs { .. } | StagedImportError::FileTooLarge { .. } => {
+                    class("limit", "limit_exceeded", false, 5)
+                }
+                StagedImportError::MissingLfsObjects { .. } => {
+                    class("input", "missing_lfs_objects", false, 2)
+                }
+                StagedImportError::LfsResolver { .. } => {
+                    class("transport", "lfs_resolver_failure", true, 8)
+                }
+                StagedImportError::LfsObjectInvalid { .. } => {
+                    class("integrity", "corrupt_lfs_object", false, 6)
+                }
                 StagedImportError::Journal(_)
                 | StagedImportError::Content(_)
                 | StagedImportError::EditCapture { .. }
@@ -741,7 +753,10 @@ fn classify(error: &Error) -> Classification {
                 ContentStoreError::Changed { .. } => class("state", "content_changed", true, 3),
                 ContentStoreError::Corrupt { .. }
                 | ContentStoreError::InvalidFormat { .. }
-                | ContentStoreError::DeltaResolution { .. } => {
+                | ContentStoreError::DeltaResolution { .. }
+                | ContentStoreError::LongerThanExpected { .. }
+                | ContentStoreError::ShorterThanExpected { .. }
+                | ContentStoreError::Sha256Mismatch { .. } => {
                     class("integrity", "corrupt_content", false, 6)
                 }
                 ContentStoreError::DeltaChainTooDeep { .. } => {

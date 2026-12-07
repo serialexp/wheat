@@ -13,6 +13,8 @@ mod import;
 mod import_modes;
 #[path = "../journal.rs"]
 mod journal;
+#[path = "../lfs.rs"]
+mod lfs;
 #[path = "../push.rs"]
 mod push;
 #[path = "../staged_import.rs"]

@@ -345,10 +345,18 @@ budget passes, but by only about 0.7 s.
   has. Then add a bytes budget to `fetch_incremental`.
 - `[ ]` **The size limits for one file disagree (2026-09-26).** `wheat add` takes
   files up to 256 MiB, streaming those over 16 MiB into the store (2026-11-01), as
-  status and materialization do; Git import takes up to 64 MiB
-  (`MAX_IMPORT_FILE_BYTES`); the format takes 1 TiB (Q4 of
+  status and materialization do; staged Git import takes what
+  `StageImportLimits::max_file_bytes` allows, 1 TiB by default (2026-12-07), but the
+  direct importer (`import_repository`) still holds whole files within
+  `ImportLimits`; the format takes 1 TiB (Q4 of
   `docs/design/wheat-large-content.md`). Which limits the tools apply is step 7 of
   that doc.
+- `[ ]` **`content_large_blob.write` took 8.4–9.1 s on 2026-12-07, against 5.5 s on
+  2026-11-01.** Measured at a load average of about 4, while adding
+  `ContentStore::put_reader`, which leaves that path's per-write work unchanged but
+  for one length check. Several store commits landed in between, and the disk
+  holding `~/Projects` was 92% full. A/B the commits between `f4fc0346e3d2` and now
+  to tell a regression from the machine.
 
 ## Benchmarks (2026-09-25)
 

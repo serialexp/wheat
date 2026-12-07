@@ -21,7 +21,9 @@ use wheat_store::{
 use crate::{
     journal::{ImportJournal, JournalError},
     metadata,
-    staged_import::{StagedImportError, pinned_refs, snapshot_bytes, stage_import},
+    staged_import::{
+        StageImportOptions, StagedImportError, pinned_refs, snapshot_bytes, stage_import,
+    },
 };
 
 const PAGE: usize = 256;
@@ -90,6 +92,9 @@ impl FinalizePhase {
 ///
 /// No commits are materialized here. `stage_import(..., Some(0))` only discovers work and
 /// authenticates completed mappings; finalization rejects any remaining work.
+///
+/// `options` must be those the import was staged with: its limits re-pin the refs,
+/// and the journal refuses another LFS policy. No pointer is expanded here.
 pub async fn finalize_import<O, P>(
     git_path: impl AsRef<Path>,
     journal_path: impl AsRef<Path>,
@@ -97,6 +102,7 @@ pub async fn finalize_import<O, P>(
     content: &ContentStore,
     publications: &P,
     working_branch: &str,
+    options: &StageImportOptions<'_>,
 ) -> Result<RepositoryHead, FinalizeImportError>
 where
     O: ImmutableObjectStore,
@@ -109,6 +115,7 @@ where
         content,
         publications,
         working_branch,
+        options,
         |_| {},
     )
     .await
@@ -124,6 +131,7 @@ pub async fn finalize_import_with_observer<O, P, F>(
     content: &ContentStore,
     publications: &P,
     working_branch: &str,
+    options: &StageImportOptions<'_>,
     observer: F,
 ) -> Result<RepositoryHead, FinalizeImportError>
 where
@@ -138,6 +146,7 @@ where
         content,
         publications,
         working_branch,
+        options,
         observer,
         |_| {},
         true,
@@ -168,6 +177,7 @@ where
         content,
         publications,
         working_branch,
+        &StageImportOptions::default(),
         observer,
         validation_observer,
         false,
@@ -182,6 +192,7 @@ async fn finalize_import_inner<O, P, F, V>(
     content: &ContentStore,
     publications: &P,
     working_branch: &str,
+    options: &StageImportOptions<'_>,
     mut observer: F,
     validation_observer: V,
     durable_journal: bool,
@@ -194,9 +205,10 @@ where
 {
     observer(FinalizePhase::Preflight);
     let staged = if durable_journal {
-        stage_import(git_path, journal_path, objects, content, Some(0)).await?
+        stage_import(git_path, journal_path, objects, content, Some(0), options).await?
     } else {
-        super::stage_import_deferred(git_path, journal_path, objects, content, Some(0)).await?
+        super::stage_import_deferred(git_path, journal_path, objects, content, Some(0), options)
+            .await?
     };
     if !staged.complete {
         return Err(FinalizeImportError::Incomplete {
@@ -212,7 +224,7 @@ where
 
     // Re-pin and hold exclusive ownership from this point through head initialization.
     let git = gix::open(git_path).map_err(|e| FinalizeImportError::Git(e.to_string()))?;
-    let pinned = pinned_refs(&git)?;
+    let pinned = pinned_refs(&git, options.limits.max_refs)?;
     let snapshot = snapshot_bytes(&git, git_path, &pinned)?;
     let journal = if durable_journal {
         ImportJournal::open(journal_path, &snapshot)?

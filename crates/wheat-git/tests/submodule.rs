@@ -4,7 +4,7 @@ use std::path::Path;
 
 use wheat_core::{FileKind, FileValue};
 use wheat_git::{
-    import_repository, stage_import,
+    StageImportOptions, import_repository, stage_import,
     submodule::{
         CheckoutHead, GitmodulesError, ResolveUrlError, SubmoduleCheckoutError, checkout_head,
         checkout_submodule, parse_gitmodules, resolve_submodule_url, validate_submodule_path,
@@ -147,9 +147,16 @@ async fn staged_import_of_gitlinks_matches_the_direct_import() {
     let journal = directory.path().join("import.sqlite");
     let reference = import_repository(history.path(), &content).unwrap();
     loop {
-        let progress = stage_import(history.path(), &journal, &objects, &content, Some(1))
-            .await
-            .unwrap();
+        let progress = stage_import(
+            history.path(),
+            &journal,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         if progress.complete {
             break;
         }

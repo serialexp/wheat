@@ -195,8 +195,15 @@ where
         let mut batch = 0_u64;
         loop {
             let batch_started = Instant::now();
-            let progress =
-                stage_import_deferred(git_path, &journal, &objects, &content, None).await?;
+            let progress = stage_import_deferred(
+                git_path,
+                &journal,
+                &objects,
+                &content,
+                None,
+                &super::StageImportOptions::default(),
+            )
+            .await?;
             if let Some(trace) = &trace {
                 observer(AtomicImportEvent::StageProgress {
                     batch,

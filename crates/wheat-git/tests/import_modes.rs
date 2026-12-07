@@ -3,7 +3,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use wheat_git::{
-    AtomicImportError, StagedImportError, atomic_import, finalize_import, stage_import,
+    AtomicImportError, StageImportOptions, StagedImportError, atomic_import, finalize_import,
+    stage_import,
 };
 use wheat_store::{LocalPublicationStore, PackedObjectStore, PublicationStore, RepositoryReader};
 
@@ -150,9 +151,16 @@ async fn resuming_one_commit_at_a_time_accepts_every_valid_mapping() {
     let journal = resumable.join("import.sqlite");
     let mut calls = 0;
     loop {
-        let progress = stage_import(history.path(), &journal, &objects, &content, Some(1))
-            .await
-            .unwrap();
+        let progress = stage_import(
+            history.path(),
+            &journal,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         calls += 1;
         if progress.complete {
             break;
@@ -167,6 +175,7 @@ async fn resuming_one_commit_at_a_time_accepts_every_valid_mapping() {
         &content,
         &LocalPublicationStore::new(resumable.join("repository.head")),
         "refs/heads/main",
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -184,9 +193,16 @@ async fn resuming_after_a_tampered_mapping_is_refused() {
     let journal = root.path().join("import.sqlite");
     let mut calls = 0;
     loop {
-        let progress = stage_import(history.path(), &journal, &objects, &content, Some(1))
-            .await
-            .unwrap();
+        let progress = stage_import(
+            history.path(),
+            &journal,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         if progress.completed_commits >= 2 {
             break;
         }
@@ -206,7 +222,15 @@ async fn resuming_after_a_tampered_mapping_is_refused() {
     assert_eq!(changed, 1);
     drop(connection);
 
-    let result = stage_import(history.path(), &journal, &objects, &content, Some(1)).await;
+    let result = stage_import(
+        history.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await;
     assert!(
         matches!(result, Err(StagedImportError::InvalidMapping(..))),
         "{result:?}"
@@ -245,9 +269,16 @@ async fn atomic_and_resumable_imports_publish_the_same_envelope() {
     let journal = resumable.join("import.sqlite");
     let publications = LocalPublicationStore::new(resumable.join("repository.head"));
     loop {
-        let progress = stage_import(git.path(), &journal, &objects, &content, None)
-            .await
-            .unwrap();
+        let progress = stage_import(
+            git.path(),
+            &journal,
+            &objects,
+            &content,
+            None,
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         if progress.complete {
             break;
         }
@@ -259,6 +290,7 @@ async fn atomic_and_resumable_imports_publish_the_same_envelope() {
         &content,
         &publications,
         "refs/heads/main",
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -302,9 +334,16 @@ async fn resumable_packed_import_reopens_before_authenticated_publication() {
     {
         let objects = PackedObjectStore::open(&storage).unwrap();
         let content = objects.content_store();
-        let progress = stage_import(git.path(), &journal, &objects, &content, Some(1))
-            .await
-            .unwrap();
+        let progress = stage_import(
+            git.path(),
+            &journal,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         assert!(!progress.complete);
         drop(content);
         objects.close().unwrap();
@@ -314,9 +353,16 @@ async fn resumable_packed_import_reopens_before_authenticated_publication() {
         let objects = PackedObjectStore::open(&storage).unwrap();
         let content = objects.content_store();
         loop {
-            let progress = stage_import(git.path(), &journal, &objects, &content, None)
-                .await
-                .unwrap();
+            let progress = stage_import(
+                git.path(),
+                &journal,
+                &objects,
+                &content,
+                None,
+                &StageImportOptions::default(),
+            )
+            .await
+            .unwrap();
             if progress.complete {
                 break;
             }
@@ -336,6 +382,7 @@ async fn resumable_packed_import_reopens_before_authenticated_publication() {
             &content,
             &publications,
             "refs/heads/main",
+            &StageImportOptions::default(),
         )
         .await
         .unwrap();

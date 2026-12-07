@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use wheat_core::{EditOperation, ObjectId, RevisionId, ViewId};
-use wheat_git::{DEFAULT_STAGE_COMMITS, import_repository, stage_import};
+use wheat_git::{DEFAULT_STAGE_COMMITS, StageImportOptions, import_repository, stage_import};
 use wheat_store::{
     ContentStore, ImmutableObjectStore, LooseObjectStore, ObjectKind, ObjectStoreError,
     PackedObjectStore, RepositoryReader, RetainedSetStore, StoredObject,
@@ -233,12 +233,26 @@ async fn interrupted_staging_matches_reference_commit_identities() {
     let content = ContentStore::new(dir.path().join("content"));
     let journal = dir.path().join("import.sqlite");
     let reference = import_repository(git.path(), &content).unwrap();
-    stage_import(git.path(), &journal, &objects, &content, Some(1))
-        .await
-        .unwrap();
-    stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     // Probe every canonical view, not just the chosen branch tip. Matching IDs
     // imply equal canonical records and all historical selections/content roots.
     let reader = RepositoryReader::new(&objects, &content);
@@ -248,9 +262,16 @@ async fn interrupted_staging_matches_reference_commit_identities() {
         let view = reader.view(expected.resulting_view).await.unwrap();
         assert_eq!(view.id(), expected.resulting_view);
     }
-    stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         !dir.path().join("repository.head").exists(),
         "staging must not publish"
@@ -268,17 +289,31 @@ async fn packed_restart_resume_matches_loose_reference_and_never_checkpoints_mis
     {
         let objects = PackedObjectStore::open(directory.path().join("packed")).unwrap();
         let content = objects.content_store();
-        stage_import(git.path(), &journal, &objects, &content, Some(1))
-            .await
-            .unwrap();
+        stage_import(
+            git.path(),
+            &journal,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         drop(content);
         objects.close().unwrap();
     }
     let objects = PackedObjectStore::open(directory.path().join("packed")).unwrap();
     let content = objects.content_store();
-    let resumed = stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    let resumed = stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(resumed.complete);
 
     // The journal cannot be authoritative: every completed mapping must reopen
@@ -335,6 +370,7 @@ async fn sixteen_independent_guarded_edits_match_direct_import() {
         &objects,
         &staged_content,
         None,
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -381,6 +417,7 @@ async fn repeated_line_deletion_uses_a_conservative_guarded_envelope() {
         &objects,
         &content,
         None,
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -425,6 +462,7 @@ async fn dependent_linear_commits_share_one_bounded_acknowledgement_batch() {
         &objects,
         &content,
         Some(8),
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -449,9 +487,16 @@ async fn failed_batch_flush_completes_nothing_and_resume_is_idempotent() {
     let content = ContentStore::new(dir.path().join("content"));
 
     assert!(
-        stage_import(git.path(), &journal_path, &objects, &content, Some(4))
-            .await
-            .is_err()
+        stage_import(
+            git.path(),
+            &journal_path,
+            &objects,
+            &content,
+            Some(4),
+            &StageImportOptions::default()
+        )
+        .await
+        .is_err()
     );
     let completed: i64 = rusqlite::Connection::open(&journal_path)
         .unwrap()
@@ -461,14 +506,28 @@ async fn failed_batch_flush_completes_nothing_and_resume_is_idempotent() {
         .unwrap();
     assert_eq!(completed, 0);
 
-    let resumed = stage_import(git.path(), &journal_path, &objects, &content, Some(4))
-        .await
-        .unwrap();
+    let resumed = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(4),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(resumed.complete);
     assert_eq!(resumed.completed_commits, 4);
-    let repeated = stage_import(git.path(), &journal_path, &objects, &content, Some(4))
-        .await
-        .unwrap();
+    let repeated = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(4),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated, resumed);
 }
 
@@ -480,9 +539,16 @@ async fn invalid_completed_frontier_prevents_prepared_descendant_promotion() {
     let object_path = dir.path().join("objects");
     let objects = LooseObjectStore::new(&object_path);
     let content = ContentStore::new(dir.path().join("content"));
-    let staged = stage_import(git.path(), &journal_path, &objects, &content, Some(2))
-        .await
-        .unwrap();
+    let staged = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(2),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(staged.completed_commits, 2);
     assert_eq!(staged.pending_commits, 1);
 
@@ -504,9 +570,16 @@ async fn invalid_completed_frontier_prevents_prepared_descendant_promotion() {
         blocked: ObjectId::from_digest(blocked.try_into().unwrap()),
     };
     assert!(
-        stage_import(git.path(), &journal_path, &objects, &content, Some(1))
-            .await
-            .is_err()
+        stage_import(
+            git.path(),
+            &journal_path,
+            &objects,
+            &content,
+            Some(1),
+            &StageImportOptions::default()
+        )
+        .await
+        .is_err()
     );
     let connection = rusqlite::Connection::open(&journal_path).unwrap();
     let pending: i64 = connection
@@ -533,9 +606,16 @@ async fn nominally_successful_flush_with_a_missing_object_completes_nothing() {
     let content = ContentStore::new(dir.path().join("content"));
 
     assert!(
-        stage_import(git.path(), &journal_path, &objects, &content, Some(2))
-            .await
-            .is_err()
+        stage_import(
+            git.path(),
+            &journal_path,
+            &objects,
+            &content,
+            Some(2),
+            &StageImportOptions::default()
+        )
+        .await
+        .is_err()
     );
     let connection = rusqlite::Connection::open(&journal_path).unwrap();
     let completed: i64 = connection
@@ -556,9 +636,16 @@ async fn packed_resume_authenticates_and_promotes_prepared_mappings_after_reopen
     let staged = {
         let objects = PackedObjectStore::open(&storage).unwrap();
         let content = objects.content_store();
-        let staged = stage_import(git.path(), &journal_path, &objects, &content, Some(3))
-            .await
-            .unwrap();
+        let staged = stage_import(
+            git.path(),
+            &journal_path,
+            &objects,
+            &content,
+            Some(3),
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
         assert!(staged.complete);
         drop(content);
         objects.close().unwrap();
@@ -581,13 +668,27 @@ async fn packed_resume_authenticates_and_promotes_prepared_mappings_after_reopen
 
     let objects = PackedObjectStore::open(&storage).unwrap();
     let content = objects.content_store();
-    let resumed = stage_import(git.path(), &journal_path, &objects, &content, Some(0))
-        .await
-        .unwrap();
+    let resumed = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(0),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(resumed, staged);
-    let repeated = stage_import(git.path(), &journal_path, &objects, &content, Some(0))
-        .await
-        .unwrap();
+    let repeated = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(0),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated, staged);
 
     // Authentication and promotion must use reopened packed bytes, rather than
@@ -622,9 +723,16 @@ async fn resume_promotes_fully_durable_prepared_mappings_idempotently() {
     let journal_path = dir.path().join("import.sqlite");
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
-    let staged = stage_import(git.path(), &journal_path, &objects, &content, Some(3))
-        .await
-        .unwrap();
+    let staged = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(3),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(staged.complete);
 
     let mut connection = rusqlite::Connection::open(&journal_path).unwrap();
@@ -639,13 +747,27 @@ async fn resume_promotes_fully_durable_prepared_mappings_idempotently() {
     transaction.commit().unwrap();
     drop(connection);
 
-    let resumed = stage_import(git.path(), &journal_path, &objects, &content, Some(0))
-        .await
-        .unwrap();
+    let resumed = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(0),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(resumed, staged);
-    let repeated = stage_import(git.path(), &journal_path, &objects, &content, Some(0))
-        .await
-        .unwrap();
+    let repeated = stage_import(
+        git.path(),
+        &journal_path,
+        &objects,
+        &content,
+        Some(0),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated, staged);
 }
 
@@ -689,9 +811,16 @@ async fn finalization_reads_each_views_content_change_not_its_whole_map() {
     let journal_path = dir.path().join("import.sqlite");
     let objects = CountingGetStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
-    let staged = stage_import(source, &journal_path, &objects, &content, None)
-        .await
-        .unwrap();
+    let staged = stage_import(
+        source,
+        &journal_path,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(staged.complete);
     assert_eq!(staged.completed_commits, commits);
 
@@ -718,6 +847,7 @@ async fn finalization_reads_each_views_content_change_not_its_whole_map() {
         &content,
         &heads,
         "refs/heads/main",
+        &StageImportOptions::default(),
         |phase| {
             let reads = objects.content_map_nodes.load(Ordering::SeqCst);
             match phase {
@@ -755,16 +885,30 @@ async fn default_stage_budget_leaves_large_history_incomplete_then_resumes() {
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
     let journal = dir.path().join("import.sqlite");
-    let first = stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    let first = stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(!first.complete);
     assert!(first.pending_commits > 0 || first.discovery_pending);
     let mut result = first;
     while !result.complete {
-        result = stage_import(git.path(), &journal, &objects, &content, None)
-            .await
-            .unwrap();
+        result = stage_import(
+            git.path(),
+            &journal,
+            &objects,
+            &content,
+            None,
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(result.completed_commits, DEFAULT_STAGE_COMMITS + 1);
 }
@@ -777,16 +921,30 @@ async fn bounded_resume_does_not_reauthenticate_the_completed_prefix() {
     let objects = CountingGetStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
 
-    let first = stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    let first = stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.completed_commits, DEFAULT_STAGE_COMMITS);
     assert!(!first.complete);
 
     objects.gets.store(0, Ordering::SeqCst);
-    let resumed = stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    let resumed = stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(resumed.complete);
     let resume_gets = objects.gets.load(Ordering::SeqCst);
     assert!(
@@ -809,6 +967,7 @@ async fn oversized_stage_budget_is_capped_and_resumable() {
         &objects,
         &content,
         Some(DEFAULT_STAGE_COMMITS + 100),
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -821,6 +980,7 @@ async fn oversized_stage_budget_is_capped_and_resumable() {
         &objects,
         &content,
         Some(DEFAULT_STAGE_COMMITS + 100),
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -835,14 +995,28 @@ async fn resume_rejects_changed_source_refs() {
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
     let journal = dir.path().join("import.sqlite");
-    stage_import(git.path(), &journal, &objects, &content, Some(1))
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     self::git(git.path(), &["commit", "--allow-empty", "-m", "moved"]);
     assert!(
-        stage_import(git.path(), &journal, &objects, &content, None)
-            .await
-            .is_err()
+        stage_import(
+            git.path(),
+            &journal,
+            &objects,
+            &content,
+            None,
+            &StageImportOptions::default()
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -858,9 +1032,16 @@ async fn finalization_observer_orders_success_and_stops_on_preflight_failure() {
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     let journal = dir.path().join("import.sqlite");
 
-    stage_import(git.path(), &journal, &objects, &content, Some(1))
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut failed_phases = Vec::new();
     assert!(
         finalize_import_with_observer(
@@ -870,6 +1051,7 @@ async fn finalization_observer_orders_success_and_stops_on_preflight_failure() {
             &content,
             &heads,
             "refs/heads/main",
+            &StageImportOptions::default(),
             |phase| failed_phases.push(phase),
         )
         .await
@@ -878,9 +1060,16 @@ async fn finalization_observer_orders_success_and_stops_on_preflight_failure() {
     assert_eq!(failed_phases, vec![FinalizePhase::Preflight]);
     assert!(matches!(heads.read(), Err(PublicationError::Missing)));
 
-    stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut phases = Vec::new();
     finalize_import_with_observer(
         git.path(),
@@ -889,6 +1078,7 @@ async fn finalization_observer_orders_success_and_stops_on_preflight_failure() {
         &content,
         &heads,
         "refs/heads/main",
+        &StageImportOptions::default(),
         |phase| phases.push(phase),
     )
     .await
@@ -917,9 +1107,16 @@ async fn finalization_retains_branches_without_journal_and_refuses_partial_impor
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     let journal = dir.path().join("import.sqlite");
     let reference = import_repository(git.path(), &content).unwrap();
-    stage_import(git.path(), &journal, &objects, &content, Some(1))
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         finalize_import(
             git.path(),
@@ -927,15 +1124,23 @@ async fn finalization_retains_branches_without_journal_and_refuses_partial_impor
             &objects,
             &content,
             &heads,
-            "refs/heads/main"
+            "refs/heads/main",
+            &StageImportOptions::default()
         )
         .await
         .is_err()
     );
     assert!(matches!(heads.read(), Err(PublicationError::Missing)));
-    stage_import(git.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    stage_import(
+        git.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     let head = finalize_import(
         git.path(),
         &journal,
@@ -943,6 +1148,7 @@ async fn finalization_retains_branches_without_journal_and_refuses_partial_impor
         &content,
         &heads,
         "refs/heads/main",
+        &StageImportOptions::default(),
     )
     .await
     .unwrap();
@@ -953,7 +1159,8 @@ async fn finalization_retains_branches_without_journal_and_refuses_partial_impor
             &objects,
             &content,
             &heads,
-            "refs/heads/main"
+            "refs/heads/main",
+            &StageImportOptions::default()
         )
         .await
         .unwrap(),
@@ -1020,9 +1227,16 @@ async fn long_blobs_stream_into_whole_file_edits_and_map_their_content() {
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
     let journal = dir.path().join("import.sqlite");
-    stage_import(repo.path(), &journal, &objects, &content, Some(1))
-        .await
-        .unwrap();
+    stage_import(
+        repo.path(),
+        &journal,
+        &objects,
+        &content,
+        Some(1),
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
 
     // The first commit stored the text canonicalized, and the journal maps its blob.
     let canonical = |text: &[u8]| {
@@ -1063,9 +1277,16 @@ async fn long_blobs_stream_into_whole_file_edits_and_map_their_content() {
 
     // Resuming takes the first text's value from the journal, as the second commit's
     // before side, and records each file as one whole-file replacement.
-    let staged = stage_import(repo.path(), &journal, &objects, &content, None)
-        .await
-        .unwrap();
+    let staged = stage_import(
+        repo.path(),
+        &journal,
+        &objects,
+        &content,
+        None,
+        &StageImportOptions::default(),
+    )
+    .await
+    .unwrap();
     let native = staged
         .branches
         .values()

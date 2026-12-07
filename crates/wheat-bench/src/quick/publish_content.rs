@@ -90,7 +90,7 @@ pub(crate) fn write_noise(path: &std::path::Path, seed: usize, len: usize) -> Re
 }
 
 /// Bytes that neither repeat nor compress, different for every seed.
-fn write_noise_into(out: &mut impl Write, seed: usize, len: usize) -> Result<()> {
+pub(crate) fn write_noise_into(out: &mut impl Write, seed: usize, len: usize) -> Result<()> {
     let mut state =
         0x9e37_79b9_7f4a_7c15_u64 ^ (seed as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mut block = [0_u8; 8];

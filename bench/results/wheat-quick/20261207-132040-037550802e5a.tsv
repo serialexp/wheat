@@ -1,0 +1,26 @@
+# wheat-bench results v1
+# profile	wheat-quick
+# stamp	20261207-132040
+# content_large_blob	{"blob_mib":1024}
+# cores	24
+# cpu	AMD Ryzen 9 9900X 12-Core Processor
+# dirty	true
+# release	true
+# rev	037550802e5a
+# scale	full
+# scratch_fs	ext4
+measurement	value	unit
+content_large_blob.total.wall	10.162279413	s
+content_large_blob.total.peak_rss	62099456	bytes
+content_large_blob.write.wall	8.417598929	s
+content_large_blob.write.held_bytes	16777216	bytes
+content_large_blob.write.bytes_written	1073766691	bytes
+content_large_blob.edit.wall	0.798010635	s
+content_large_blob.edit.held_bytes	16777216	bytes
+content_large_blob.edit.bytes_written	2745616	bytes
+content_large_blob.read.wall	0.872365209	s
+content_large_blob.read.held_bytes	4194304	bytes
+run.total_time	10.16453423	s
+process.peak_rss	62099456	bytes
+suite.cases	1	count
+suite.case_failures	0	count

@@ -1,13 +1,15 @@
 //! Large blobs stored as content-defined chunks through `ContentStore::writer` and
-//! read back through `ContentStore::reader`.
+//! read back through `ContentStore::reader`, and blobs streamed in from a reader
+//! through `ContentStore::put_reader`.
 
 use std::io::{Read, Write};
 use std::path::Path;
 
+use sha2::{Digest as _, Sha256};
 use wheat_core::{CHUNKED_CONTENT_THRESHOLD, ContentId, MAX_CONTENT_CHUNK_BYTES, Repository, Tree};
 use wheat_store::{
     ContentStore, ContentStoreError, LocalPublicationStore, PackedObjectStore, RepackOptions,
-    RepositoryPublisher,
+    RepositoryPublisher, StreamExpectation,
 };
 
 const MIB: usize = 1 << 20;
@@ -404,4 +406,218 @@ async fn a_packed_store_keeps_chunked_blobs_through_a_repack() {
         .await
         .unwrap();
     assert!(reopened.execute_repack(&heads, plan).unwrap().no_op);
+}
+
+/// A reader over `bytes` that counts its reads and the largest buffer it was given.
+struct CountingReader<'a> {
+    bytes: &'a [u8],
+    reads: usize,
+    largest_buffer: usize,
+    /// Fails the read that would pass this offset, when set.
+    fail_at: Option<usize>,
+}
+
+impl<'a> CountingReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            reads: 0,
+            largest_buffer: 0,
+            fail_at: None,
+        }
+    }
+}
+
+impl Read for CountingReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        self.largest_buffer = self.largest_buffer.max(out.len());
+        if let Some(offset) = self.fail_at
+            && self.bytes.len() <= offset
+        {
+            return Err(std::io::Error::other("the source went away"));
+        }
+        let take = out.len().min(self.bytes.len());
+        out[..take].copy_from_slice(&self.bytes[..take]);
+        self.bytes = &self.bytes[take..];
+        Ok(take)
+    }
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn exactly(bytes: &[u8]) -> StreamExpectation {
+    StreamExpectation {
+        length: Some(bytes.len() as u64),
+        sha256: Some(sha256(bytes)),
+    }
+}
+
+/// Every file under `root` with its bytes, by path relative to it.
+fn contents(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    files(root)
+        .into_iter()
+        .map(|path| {
+            (
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                std::fs::read(&path).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn put_reader_stores_a_small_blob_exactly_as_put_does() {
+    let streamed = tempfile::tempdir().unwrap();
+    let put = tempfile::tempdir().unwrap();
+    let bytes = noise(20, MIB + 17);
+    let mut reader = CountingReader::new(&bytes);
+    let id = ContentStore::new(streamed.path())
+        .put_reader(&mut reader, exactly(&bytes))
+        .unwrap();
+    assert_eq!(ContentStore::new(put.path()).put(&bytes).unwrap(), id);
+    assert!(contents(streamed.path()) == contents(put.path()));
+    // The read buffer is no larger than the stream needs to show its end.
+    assert!(reader.largest_buffer <= 256 * 1024);
+
+    // So is a blob of exactly the threshold, still stored whole.
+    let streamed = tempfile::tempdir().unwrap();
+    let put = tempfile::tempdir().unwrap();
+    let bytes = noise(21, THRESHOLD);
+    let id = ContentStore::new(streamed.path())
+        .put_reader(bytes.as_slice(), exactly(&bytes))
+        .unwrap();
+    assert_eq!(ContentStore::new(put.path()).put(&bytes).unwrap(), id);
+    assert!(contents(streamed.path()) == contents(put.path()));
+    assert_eq!(files(streamed.path()).len(), 1);
+
+    // And an empty one.
+    let empty = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(empty.path());
+    assert_eq!(
+        store.put_reader(&[][..], exactly(&[])).unwrap(),
+        ContentId::of(&[])
+    );
+}
+
+#[test]
+fn put_reader_stores_a_large_blob_as_the_same_chunks_holding_at_most_one() {
+    let streamed = tempfile::tempdir().unwrap();
+    let put = tempfile::tempdir().unwrap();
+    let bytes = noise(22, 40 * MIB + 12_345);
+    let store = ContentStore::new(streamed.path());
+
+    let mut reader = CountingReader::new(&bytes);
+    let sealed = store
+        .seal_reader(&mut reader, exactly(&bytes), |_| {})
+        .unwrap();
+    assert_eq!(sealed.id(), ContentId::of(&bytes));
+    assert_eq!(sealed.len(), bytes.len() as u64);
+    // With the length known, chunking starts at the first byte: the writer never
+    // buffers the threshold's worth, only the chunk it is cutting.
+    assert!(
+        sealed.peak_held_bytes() <= MAX_CHUNK,
+        "the writer held {} bytes",
+        sealed.peak_held_bytes()
+    );
+    // One fixed read buffer: the reads are the blob's length over it, plus the end.
+    assert_eq!(reader.largest_buffer, 256 * 1024);
+    assert_eq!(reader.reads, bytes.len().div_ceil(256 * 1024) + 1);
+    let id = sealed.store().unwrap();
+
+    assert_eq!(ContentStore::new(put.path()).put(&bytes).unwrap(), id);
+    assert!(contents(streamed.path()) == contents(put.path()));
+    let manifest = store.chunk_manifest(id).unwrap().unwrap();
+    assert!(Some(manifest) == ContentStore::new(put.path()).chunk_manifest(id).unwrap());
+    assert!(read(&store, id).0 == bytes);
+}
+
+#[test]
+fn put_reader_without_a_length_buffers_up_to_the_threshold_then_chunks() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(directory.path());
+    let bytes = noise(23, 20 * MIB);
+    let sealed = store
+        .seal_reader(bytes.as_slice(), StreamExpectation::default(), |_| {})
+        .unwrap();
+    assert!(sealed.peak_held_bytes() <= THRESHOLD);
+    let id = sealed.store().unwrap();
+    let put = tempfile::tempdir().unwrap();
+    assert_eq!(ContentStore::new(put.path()).put(&bytes).unwrap(), id);
+    assert!(contents(directory.path()) == contents(put.path()));
+}
+
+#[test]
+fn put_reader_passes_every_byte_to_inspect_in_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(directory.path());
+    let bytes = noise(24, 3 * MIB + 5);
+    let mut seen = Vec::new();
+    let sealed = store
+        .seal_reader(bytes.as_slice(), exactly(&bytes), |piece| {
+            seen.extend_from_slice(piece)
+        })
+        .unwrap();
+    assert!(seen == bytes);
+    // Sealed but not stored: nothing names it until it is.
+    assert!(!store.contains(sealed.id()));
+    let id = sealed.id();
+    drop(sealed);
+    assert!(!store.contains(id));
+}
+
+/// Each check fails the stream and names nothing, for a blob stored whole and for one
+/// stored as chunks.
+#[test]
+fn put_reader_refuses_a_stream_of_the_wrong_length_or_digest() {
+    for length in [MIB, 2 * THRESHOLD] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(directory.path());
+        let bytes = noise(25 + length as u64, length);
+        let named = ContentId::of(&bytes);
+
+        let longer = StreamExpectation {
+            length: Some(bytes.len() as u64 + 1),
+            sha256: None,
+        };
+        assert!(matches!(
+            store.put_reader(bytes.as_slice(), longer),
+            Err(ContentStoreError::ShorterThanExpected { expected, actual })
+                if expected == bytes.len() as u64 + 1 && actual == bytes.len() as u64
+        ));
+        let shorter = StreamExpectation {
+            length: Some(bytes.len() as u64 - 1),
+            sha256: None,
+        };
+        assert!(matches!(
+            store.put_reader(bytes.as_slice(), shorter),
+            Err(ContentStoreError::LongerThanExpected { expected })
+                if expected == bytes.len() as u64 - 1
+        ));
+        let mut wrong = sha256(&bytes);
+        wrong[0] ^= 1;
+        let digest = StreamExpectation {
+            length: Some(bytes.len() as u64),
+            sha256: Some(wrong),
+        };
+        assert!(matches!(
+            store.put_reader(bytes.as_slice(), digest),
+            Err(ContentStoreError::Sha256Mismatch { expected, actual })
+                if expected == wrong && actual == sha256(&bytes)
+        ));
+        let mut failing = CountingReader::new(&bytes);
+        failing.fail_at = Some(length / 2);
+        assert!(matches!(
+            store.put_reader(&mut failing, exactly(&bytes)),
+            Err(ContentStoreError::Io(_))
+        ));
+        assert!(!store.contains(named), "a refused stream is never named");
+
+        assert_eq!(
+            store.put_reader(bytes.as_slice(), exactly(&bytes)).unwrap(),
+            named
+        );
+    }
 }

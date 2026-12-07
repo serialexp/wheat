@@ -220,7 +220,9 @@ pub use content_gc::{
     ContentInventory, ContentMarks, GcError, MarkCounts, SWEEP_PAGE_IDS, SweepCounts, sweep,
 };
 pub use content_store::{ContentItem, ContentStore, ContentStoreError};
-pub use content_stream::{ContentReader, ContentWriter};
+pub use content_stream::{
+    CheckedReader, ContentReader, ContentWriter, SealedContent, StreamExpectation,
+};
 
 /// Read-only segment and loose-object access for analysis tools (e.g.
 /// `wheat store analyze`).

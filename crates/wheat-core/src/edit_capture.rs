@@ -260,6 +260,14 @@ impl CanonicalSnapshot<'_> {
     }
 }
 
+/// The content a file is stored as: text in a regular or executable file with its line
+/// endings canonicalized to LF, anything else byte exact. A transition's sides are
+/// stored as this, so a value derived from it matches what capture records.
+#[must_use]
+pub fn canonical_content(snapshot: FileSnapshot<'_>) -> VerifiedContent<Cow<'_, [u8]>> {
+    canonicalize(snapshot).content
+}
+
 fn canonicalize(snapshot: FileSnapshot<'_>) -> CanonicalSnapshot<'_> {
     let (bytes, is_text) = if snapshot.kind.is_byte_exact() {
         (Cow::Borrowed(snapshot.bytes), false)

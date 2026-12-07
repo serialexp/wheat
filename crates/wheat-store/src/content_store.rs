@@ -138,6 +138,22 @@ pub enum ContentStoreError {
     DeltaChainTooDeep { id: ContentId },
     #[error("content {id} delta resolution failed: {reason}")]
     DeltaResolution { id: ContentId, reason: String },
+    /// A stream held more bytes than the length it was expected to have.
+    #[error("streamed content is longer than the expected {expected} bytes")]
+    LongerThanExpected { expected: u64 },
+    /// A stream ended before the length it was expected to have.
+    #[error("streamed content is {actual} bytes, not the expected {expected}")]
+    ShorterThanExpected { expected: u64, actual: u64 },
+    /// A stream's bytes do not have the SHA-256 digest they were expected to have.
+    #[error(
+        "streamed content has SHA-256 {}, not the expected {}",
+        hex::encode(.actual),
+        hex::encode(.expected)
+    )]
+    Sha256Mismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
 }
 
 impl From<ContentMismatch> for ContentStoreError {
