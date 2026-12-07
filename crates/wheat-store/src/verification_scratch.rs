@@ -5,7 +5,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use wheat_core::{
     ApplicationMapId, ChangeId, ChangeObjectId, ConflictId, ConflictSetId, ContentId, ContentSetId,
-    DirectoryChunkId, ObjectId, RetainedSetId, RevisionMapId, TreeId,
+    DirectoryChunkId, ObjectId, RetainedSetId, RevisionMapId, TreeId, ViewId,
 };
 
 /// What proving a wide directory's chunk found: see `verified_chunk_auth`.
@@ -18,6 +18,15 @@ pub(crate) struct ChunkProof {
     /// The greatest height of a subdirectory among those entries, plus one; zero
     /// when they are all files.
     pub height: usize,
+}
+
+/// What is wrong with a lineage edge; see [`VerificationScratch::first_bad_lineage_edge`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BadLineageEdge {
+    /// Its child is not a retained view.
+    Unretained,
+    /// Its child does not weigh more than its parent.
+    NotIncreasing,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +72,15 @@ const UPDATE_TREE_CONTENT_COUNT: &str =
 const DELETE_TREE_CONTENT_COUNT: &str =
     include_str!("verification_sql/delete_tree_content_count.sql");
 const COUNT_TREE_CONTENTS: &str = include_str!("verification_sql/count_tree_contents.sql");
+const INSERT_LINEAGE_EDGE: &str = include_str!("verification_sql/insert_lineage_edge.sql");
+const HAS_LINEAGE_PARENT: &str = include_str!("verification_sql/has_lineage_parent.sql");
+const HAS_LINEAGE_EDGE: &str = include_str!("verification_sql/has_lineage_edge.sql");
+const LINEAGE_CHILDREN: &str = include_str!("verification_sql/lineage_children.sql");
+const INSERT_VIEW_WEIGHT: &str = include_str!("verification_sql/insert_view_weight.sql");
+const FIRST_BAD_LINEAGE_EDGE: &str = include_str!("verification_sql/first_bad_lineage_edge.sql");
+const VIEWS_BY_WEIGHT: &str = include_str!("verification_sql/views_by_weight.sql");
+const REACHED_LINEAGE_PARENT: &str = include_str!("verification_sql/reached_lineage_parent.sql");
+const INSERT_LINEAGE_REACHED: &str = include_str!("verification_sql/insert_lineage_reached.sql");
 
 #[derive(Debug, Error)]
 pub enum VerificationScratchError {
@@ -462,9 +480,202 @@ impl VerificationScratch {
     }
 }
 
+impl VerificationScratch {
+    /// Records the lineage edge `parent` → `child`. A repeated edge fails: lineage
+    /// children are a set.
+    pub(crate) fn insert_lineage_edge(
+        &self,
+        parent: ViewId,
+        child: ViewId,
+    ) -> Result<(), VerificationScratchError> {
+        self.connection()
+            .prepare_cached(INSERT_LINEAGE_EDGE)?
+            .execute(params![
+                parent.as_bytes().as_slice(),
+                child.as_bytes().as_slice()
+            ])?;
+        Ok(())
+    }
+
+    /// Whether some lineage edge leads to `child`.
+    pub(crate) fn has_lineage_parent(
+        &self,
+        child: ViewId,
+    ) -> Result<bool, VerificationScratchError> {
+        Ok(self
+            .connection()
+            .prepare_cached(HAS_LINEAGE_PARENT)?
+            .query_row([child.as_bytes().as_slice()], |row| row.get(0))?)
+    }
+
+    pub(crate) fn has_lineage_edge(
+        &self,
+        parent: ViewId,
+        child: ViewId,
+    ) -> Result<bool, VerificationScratchError> {
+        Ok(self
+            .connection()
+            .prepare_cached(HAS_LINEAGE_EDGE)?
+            .query_row(
+                params![parent.as_bytes().as_slice(), child.as_bytes().as_slice()],
+                |row| row.get(0),
+            )?)
+    }
+
+    /// The lineage children of `parent`, in ID order, into `children` (cleared first).
+    pub(crate) fn lineage_children(
+        &self,
+        parent: ViewId,
+        children: &mut Vec<ViewId>,
+    ) -> Result<(), VerificationScratchError> {
+        children.clear();
+        let connection = self.connection();
+        let mut statement = connection.prepare_cached(LINEAGE_CHILDREN)?;
+        let mut rows = statement.query([parent.as_bytes().as_slice()])?;
+        while let Some(row) = rows.next()? {
+            children.push(ViewId::from_digest(row.get(0)?));
+        }
+        Ok(())
+    }
+
+    /// Records retained view `view`'s weight. Each view has one.
+    pub(crate) fn insert_view_weight(
+        &self,
+        view: ViewId,
+        weight: u64,
+    ) -> Result<(), VerificationScratchError> {
+        self.connection()
+            .prepare_cached(INSERT_VIEW_WEIGHT)?
+            .execute(params![weight_key(weight), view.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// The first lineage edge, in (parent, child) order, that names an unretained
+    /// child or does not increase the weight; the parents are retained views, whose
+    /// weights are all recorded.
+    pub(crate) fn first_bad_lineage_edge(
+        &self,
+    ) -> Result<Option<BadLineageEdge>, VerificationScratchError> {
+        match self
+            .connection()
+            .prepare_cached(FIRST_BAD_LINEAGE_EDGE)?
+            .query_row([], |row| row.get::<_, bool>(0))
+        {
+            Ok(true) => Ok(Some(BadLineageEdge::Unretained)),
+            Ok(false) => Ok(Some(BadLineageEdge::NotIncreasing)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// At most `limit` retained views in (weight, ID) order after `after`, into
+    /// `views` (cleared first).
+    pub(crate) fn views_by_weight(
+        &self,
+        after: Option<(u64, ViewId)>,
+        limit: usize,
+        views: &mut Vec<(u64, ViewId)>,
+    ) -> Result<(), VerificationScratchError> {
+        views.clear();
+        let weight = after.map(|(weight, _)| weight_key(weight));
+        let view = after.map(|(_, view)| *view.as_bytes());
+        let connection = self.connection();
+        let mut statement = connection.prepare_cached(VIEWS_BY_WEIGHT)?;
+        let mut rows = statement.query(params![
+            weight,
+            view.as_ref().map(<[u8; 32]>::as_slice),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            views.push((
+                weight_from_key(row.get(0)?),
+                ViewId::from_digest(row.get(1)?),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The first, by ID, of `child`'s lineage parents already reached.
+    pub(crate) fn reached_lineage_parent(
+        &self,
+        child: ViewId,
+    ) -> Result<Option<ViewId>, VerificationScratchError> {
+        match self
+            .connection()
+            .prepare_cached(REACHED_LINEAGE_PARENT)?
+            .query_row([child.as_bytes().as_slice()], |row| {
+                row.get::<_, [u8; 32]>(0)
+            }) {
+            Ok(parent) => Ok(Some(ViewId::from_digest(parent))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn record_lineage_reached(
+        &self,
+        view: ViewId,
+    ) -> Result<(), VerificationScratchError> {
+        self.connection()
+            .prepare_cached(INSERT_LINEAGE_REACHED)?
+            .execute([view.as_bytes().as_slice()])?;
+        Ok(())
+    }
+}
+
+/// A view weight as SQLite stores it: a weight is a `u64` and SQLite's integers are
+/// signed, so the top bit is flipped, which maps `0..=u64::MAX` onto
+/// `i64::MIN..=i64::MAX` in the same order.
+fn weight_key(weight: u64) -> i64 {
+    weight.cast_signed() ^ i64::MIN
+}
+
+/// The weight [`weight_key`] stored as `key`.
+fn weight_from_key(key: i64) -> u64 {
+    (key ^ i64::MIN).cast_unsigned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn views_page_in_weight_order_across_the_whole_range() {
+        let scratch = VerificationScratch::new().unwrap();
+        let weights = [u64::MAX, 1 << 63, (1 << 63) - 1, 1, 0];
+        for (index, weight) in (0u8..).zip(weights) {
+            scratch
+                .insert_view_weight(ViewId::from_digest([index; 32]), weight)
+                .unwrap();
+        }
+        // A second view at the top weight, ordered after it by ID.
+        scratch
+            .insert_view_weight(ViewId::from_digest([9; 32]), u64::MAX)
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut page = Vec::new();
+        let mut after = None;
+        loop {
+            scratch.views_by_weight(after, 2, &mut page).unwrap();
+            let Some(&last) = page.last() else { break };
+            seen.extend(
+                page.iter()
+                    .map(|&(weight, view)| (weight, view.as_bytes()[0])),
+            );
+            after = Some(last);
+        }
+        assert_eq!(
+            seen,
+            [
+                (0, 4),
+                (1, 3),
+                ((1 << 63) - 1, 2),
+                (1 << 63, 1),
+                (u64::MAX, 0),
+                (u64::MAX, 9),
+            ]
+        );
+    }
 
     #[test]
     fn tree_content_entries_count_only_positive_counts() {

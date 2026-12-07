@@ -1,9 +1,5 @@
 //! Inventory-driven verification with a per-run disk-backed membership and memo index.
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    num::NonZeroUsize,
-    sync::Mutex,
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use async_trait::async_trait;
 use lru::LruCache;
@@ -16,7 +12,7 @@ use crate::{
     radix::{ContextWalkStep, DiffLimits, PairedContextWalkStep, Store as RadixStore},
     revision_map::RevisionCollection,
     semantic_checks::{Checks, Membership, Retained, invalid},
-    verification_scratch::{ChunkProof, RadixReceiptKind, VerificationScratch},
+    verification_scratch::{BadLineageEdge, ChunkProof, RadixReceiptKind, VerificationScratch},
 };
 use wheat_core::*;
 type Result<T> = std::result::Result<T, RepositoryPublicationError>;
@@ -53,35 +49,45 @@ impl RepositoryValidationPhase {
     }
 }
 
+/// The memory a validation's object cache may hold, its entries' bookkeeping
+/// included. The per-view phases visit the views in history order, and consecutive
+/// views share all but a few radix nodes, so a small cache holds each phase's
+/// working set and a miss reads the record from the store again. Measured at 5,000
+/// commits, two validations took 22.6 s with 8 MiB, 20.0 s with 32 MiB and 17.9 s
+/// with the 128 MiB of objects the cache used to hold (250-300 MiB of process
+/// memory); this size costs about a tenth of the time for a quarter of the memory.
+const VALIDATION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// What one cached object holds besides its bytes: its key, the stored record, the
+/// LRU's links and its table slot, and the shared buffer's header.
+const CACHE_ENTRY_OVERHEAD: usize = 160;
+
 /// A store caching the objects read through it, for one validation run. It trusts
-/// nothing across runs, and its fixed bounds keep its memory independent of the
-/// repository's size.
+/// nothing across runs, and its bound, which counts each entry's bookkeeping as well
+/// as its bytes, keeps its memory independent of the repository's size.
 pub(crate) struct CachedObjects<'a, O> {
     inner: &'a O,
-    max_entries: usize,
     max_bytes: usize,
     cache: Mutex<(LruCache<ObjectId, StoredObject>, usize)>,
 }
 
 impl<'a, O> CachedObjects<'a, O> {
-    /// The cache a whole-repository validation reads through: it covers the active
-    /// radix DAG of a medium repository.
+    /// The cache a whole-repository or increment validation reads through.
     pub(crate) fn for_validation(inner: &'a O) -> Self {
-        Self::new(inner, 262_144, 128 * 1024 * 1024)
+        Self::new(inner, VALIDATION_CACHE_BYTES)
     }
 
-    fn new(inner: &'a O, max_entries: usize, max_bytes: usize) -> Self {
+    fn new(inner: &'a O, max_bytes: usize) -> Self {
         Self {
             inner,
-            max_entries,
             max_bytes,
-            cache: Mutex::new((
-                LruCache::new(
-                    NonZeroUsize::new(max_entries.max(1)).expect("positive cache capacity"),
-                ),
-                0,
-            )),
+            cache: Mutex::new((LruCache::unbounded(), 0)),
         }
+    }
+
+    /// The memory an object of `bytes` bytes takes in the cache.
+    fn charge(bytes: usize) -> usize {
+        bytes.saturating_add(CACHE_ENTRY_OVERHEAD)
     }
 }
 
@@ -107,19 +113,21 @@ impl<O: ImmutableObjectStore> ImmutableObjectStore for CachedObjects<'_, O> {
             return Ok(object);
         }
         let object = self.inner.get(id).await?;
-        let object_bytes = object.canonical_bytes.len();
+        let charge = Self::charge(object.canonical_bytes.len());
+        if charge > self.max_bytes {
+            return Ok(object);
+        }
         let mut cache = self.cache.lock().expect("verification cache poisoned");
-        while (cache.0.len() >= self.max_entries || cache.1 + object_bytes > self.max_bytes)
+        if let Some(previous) = cache.0.pop(&id) {
+            cache.1 -= Self::charge(previous.canonical_bytes.len());
+        }
+        while cache.1 + charge > self.max_bytes
             && let Some((_id, evicted)) = cache.0.pop_lru()
         {
-            cache.1 -= evicted.canonical_bytes.len();
+            cache.1 -= Self::charge(evicted.canonical_bytes.len());
         }
-        if self.max_entries != 0 && object_bytes <= self.max_bytes {
-            cache.1 += object_bytes;
-            if let Some(previous) = cache.0.put(id, object.clone()) {
-                cache.1 -= previous.canonical_bytes.len();
-            }
-        }
+        cache.1 += charge;
+        cache.0.put(id, object.clone());
         Ok(object)
     }
 
@@ -183,18 +191,47 @@ struct Verifier<'a, 'r, O, F> {
     observer: F,
 }
 
-struct LineageGraph {
-    retained: BTreeSet<ViewId>,
-    children_by_parent: BTreeMap<ViewId, Vec<ViewId>>,
+/// Retained views read from the scratch's weight order at a time.
+const VIEW_PAGE: usize = 256;
+
+/// The retained views in weight order, from the scratch a page at a time. Weight order
+/// is history order: consecutive views share all but a few nodes of their maps, so the
+/// phases that read every view's maps keep a small working set, where ID order would
+/// visit node versions from all over the history.
+struct WeightOrder {
+    page: Vec<(u64, ViewId)>,
+    next: usize,
+    after: Option<(u64, ViewId)>,
+    done: bool,
 }
 
-/// A view whose tree and content map are proven equal, and the next of its lineage
-/// children to check against it.
-struct ViewTreeFrame {
-    view_id: ViewId,
-    view: ViewRecord,
-    depth: usize,
-    next_child: usize,
+impl WeightOrder {
+    fn new() -> Self {
+        Self {
+            page: Vec::with_capacity(VIEW_PAGE),
+            next: 0,
+            after: None,
+            done: false,
+        }
+    }
+
+    fn next(&mut self, scratch: &VerificationScratch) -> Result<Option<ViewId>> {
+        if self.next == self.page.len() {
+            if self.done {
+                return Ok(None);
+            }
+            scratch.views_by_weight(self.after, VIEW_PAGE, &mut self.page)?;
+            self.next = 0;
+            self.done = self.page.len() < VIEW_PAGE;
+            let Some(last) = self.page.last() else {
+                return Ok(None);
+            };
+            self.after = Some(*last);
+        }
+        let (_, view) = self.page[self.next];
+        self.next += 1;
+        Ok(Some(view))
+    }
 }
 
 impl<O, F> Verifier<'_, '_, O, F>
@@ -438,77 +475,48 @@ where
         })
     }
 
+    /// Proves each retained view's content map equal to its tree's content. The base
+    /// is checked in full; each other view is checked once, against a lineage parent
+    /// already proven, so by induction from the base every view's content map equals
+    /// its tree's content. Views go in weight order, which `verify_lineage_semantics`
+    /// proved every edge increases, so a view comes after all its parents: one with no
+    /// proven parent is unreachable from the base. The graph and the proven views are
+    /// in the scratch, so memory does not grow with the history.
     #[tracing::instrument(level = "debug", skip_all)]
     async fn verify_view_trees_by_lineage_delta(
         &self,
         state: &RepositoryStateRecord,
         aggregate: ContentSetId,
-        graph: &LineageGraph,
     ) -> Result<()> {
-        // The base is checked in full; each other view is checked once, against the
-        // first lineage parent that reaches it, so by induction from the base every
-        // view's content map equals its tree's content.
         let base = self.reader.view(state.base_view).await?;
         self.tree(base.tree, aggregate).await?;
         self.checks()
             .content_map_matches_tree(&self.scratch, base.tree, base.required_content)
             .await?;
+        self.scratch.record_lineage_reached(state.base_view)?;
 
-        let mut completed = BTreeSet::from([state.base_view]);
-        let mut stack = vec![ViewTreeFrame {
-            view_id: state.base_view,
-            view: base,
-            depth: 0,
-            next_child: 0,
-        }];
-        while let Some(ViewTreeFrame {
-            view_id,
-            view,
-            depth,
-            next_child,
-        }) = stack.pop()
-        {
-            let children = graph
-                .children_by_parent
-                .get(&view_id)
-                .map_or(&[][..], Vec::as_slice);
-            if next_child == children.len() {
+        let mut views = WeightOrder::new();
+        while let Some(view_id) = views.next(&self.scratch)? {
+            if view_id == state.base_view {
                 continue;
             }
-            stack.push(ViewTreeFrame {
-                view_id,
-                view,
-                depth,
-                next_child: next_child + 1,
-            });
-            let child_id = children[next_child];
-            if !completed.insert(child_id) {
-                continue;
-            }
-            let child = self.reader.view(child_id).await?;
-            self.authenticate_tree(child.tree).await?;
-            let child_depth = depth.checked_add(1).ok_or_else(|| {
-                invalid("view lineage traversal depth exceeds verification limit")
-            })?;
+            let Some(parent_id) = self.scratch.reached_lineage_parent(view_id)? else {
+                return Err(invalid("retained view is unreachable from base lineage"));
+            };
+            let parent = self.reader.view(parent_id).await?;
+            let view = self.reader.view(view_id).await?;
+            self.authenticate_tree(view.tree).await?;
             if !self
                 .checks()
-                .content_map_follows_tree_diff(&view, &child)
+                .content_map_follows_tree_diff(&parent, &view)
                 .await?
             {
-                self.tree(child.tree, aggregate).await?;
+                self.tree(view.tree, aggregate).await?;
                 self.checks()
-                    .content_map_matches_tree(&self.scratch, child.tree, child.required_content)
+                    .content_map_matches_tree(&self.scratch, view.tree, view.required_content)
                     .await?;
             }
-            stack.push(ViewTreeFrame {
-                view_id: child_id,
-                view: child,
-                depth: child_depth,
-                next_child: 0,
-            });
-        }
-        if completed != graph.retained {
-            return Err(invalid("retained view is unreachable from base lineage"));
+            self.scratch.record_lineage_reached(view_id)?;
         }
         Ok(())
     }
@@ -645,46 +653,36 @@ where
     /// induction from the base, every view is its lineage's applications in canonical
     /// order (I2, per application).
     ///
-    /// `children` lists each view's lineage children, each list in ID order.
+    /// The lineage edges are in the scratch.
     #[tracing::instrument(level = "debug", skip_all)]
     async fn verify_composition(
         &self,
         state: &RepositoryStateRecord,
         id: ViewId,
         view: &ViewRecord,
-        children: &BTreeMap<ViewId, Vec<ViewId>>,
     ) -> Result<()> {
         if id == state.base_view {
             return self.checks().base(view).await;
         }
         self.checks()
             .composition(view, |parent| {
-                children
-                    .get(&parent)
-                    .is_some_and(|children| children.binary_search(&id).is_ok())
+                Ok(self.scratch.has_lineage_edge(parent, id)?)
             })
             .await?;
         Ok(())
     }
 
+    /// Checks the lineage of the retained views and leaves its edges and the views'
+    /// weights in the scratch, for `verify_view_trees_by_lineage_delta`.
     #[tracing::instrument(level = "debug", skip_all)]
-    async fn verify_lineage_semantics(
-        &self,
-        state: &RepositoryStateRecord,
-    ) -> Result<LineageGraph> {
+    async fn verify_lineage_semantics(&self, state: &RepositoryStateRecord) -> Result<()> {
         let retained = RetainedSetStore::new(self.reader.objects);
         let lineage = crate::ViewLineageMapStore::new(self.reader.objects);
-        let mut retained_views = BTreeSet::new();
         let mut views = retained.cursor(state.retained_views).await?;
-        while let Some(id) = views.next().await? {
-            retained_views.insert(ViewId::from_digest(*id.as_bytes()));
-        }
-
-        let mut children_by_parent = BTreeMap::<ViewId, Vec<ViewId>>::new();
-        let mut incoming = BTreeMap::<ViewId, usize>::new();
-        for parent in &retained_views {
+        while let Some(parent) = views.next().await? {
+            let parent = ViewId::from_digest(*parent.as_bytes());
             let Some(children_root) = lineage
-                .get(state.view_lineage, *parent)
+                .get(state.view_lineage, parent)
                 .await
                 .map_err(|_| invalid("invalid view lineage"))?
             else {
@@ -692,39 +690,40 @@ where
             };
             let mut children = retained.cursor(children_root).await?;
             while let Some(child) = children.next().await? {
-                let child = ViewId::from_digest(*child.as_bytes());
-                *incoming.entry(child).or_default() += 1;
-                children_by_parent.entry(*parent).or_default().push(child);
+                self.scratch
+                    .insert_lineage_edge(parent, ViewId::from_digest(*child.as_bytes()))?;
             }
         }
-        for children in children_by_parent.values_mut() {
-            children.sort_unstable();
-        }
-        let mut weights = BTreeMap::new();
-        for view in &retained_views {
-            if *view != state.base_view && incoming.get(view).copied().unwrap_or_default() == 0 {
+        let mut views = retained.cursor(state.retained_views).await?;
+        while let Some(view) = views.next().await? {
+            let view = ViewId::from_digest(*view.as_bytes());
+            if view != state.base_view && !self.scratch.has_lineage_parent(view)? {
                 return Err(invalid("retained non-base view lacks incoming lineage"));
             }
-            let record = self.reader.view(*view).await?;
-            self.verify_composition(state, *view, &record, &children_by_parent)
-                .await?;
-            weights.insert(*view, record.order.weight);
+            let record = self.reader.view(view).await?;
+            self.scratch.insert_view_weight(view, record.order.weight)?;
+        }
+        // Compositions in weight order, so each view's maps are read right after its
+        // parent's, which they share all but a path with.
+        let mut views = WeightOrder::new();
+        while let Some(view) = views.next(&self.scratch)? {
+            let record = self.reader.view(view).await?;
+            self.verify_composition(state, view, &record).await?;
         }
         // Every edge increases the weight, so the lineage has no cycle, whatever other
         // valid states it is joined with.
-        for (parent, children) in &children_by_parent {
-            for child in children {
-                match (weights.get(parent), weights.get(child)) {
-                    (Some(parent), Some(child)) if child > parent => {}
-                    (Some(_), Some(_)) => {
-                        return Err(invalid("lineage edge does not increase view weight"));
-                    }
-                    _ => return Err(invalid("lineage edge names an unretained view")),
-                }
+        match self.scratch.first_bad_lineage_edge()? {
+            None => {}
+            Some(BadLineageEdge::NotIncreasing) => {
+                return Err(invalid("lineage edge does not increase view weight"));
+            }
+            Some(BadLineageEdge::Unretained) => {
+                return Err(invalid("lineage edge names an unretained view"));
             }
         }
 
         let applications = crate::ApplicationMapStore::new(self.reader.objects);
+        let mut children = Vec::new();
         let mut retained_applications = retained.cursor(state.retained_applications).await?;
         while let Some(id) = retained_applications.next().await? {
             let application_id = ApplicationId::from_digest(*id.as_bytes());
@@ -740,11 +739,9 @@ where
             // one whose later changes leave the tree as it was has the same tree, so the
             // tree does not tell them apart.
             let mut matches = 0usize;
-            for child in children_by_parent
-                .get(&application.target_view)
-                .into_iter()
-                .flatten()
-            {
+            self.scratch
+                .lineage_children(application.target_view, &mut children)?;
+            for child in &children {
                 let view = self.reader.view(*child).await?;
                 if view.order.last == Some(revision.change_id)
                     && applications
@@ -761,10 +758,7 @@ where
                 ));
             }
         }
-        Ok(LineageGraph {
-            retained: retained_views,
-            children_by_parent,
-        })
+        Ok(())
     }
 
     async fn validate(&mut self, id: RepositoryStateId) -> Result<()> {
@@ -861,27 +855,23 @@ where
             )
             .await
             .map_err(|_| invalid("invalid view lineage"))?;
-        let lineage = self.verify_lineage_semantics(&state).await?;
+        self.verify_lineage_semantics(&state).await?;
         (self.observer)(RepositoryValidationPhase::VerifyViewTrees);
-        self.verify_view_trees_by_lineage_delta(&state, aggregate, &lineage)
+        self.verify_view_trees_by_lineage_delta(&state, aggregate)
             .await?;
+        // The map phases visit the retained views, which `verify_lineage_semantics`
+        // recorded with their weights, in weight order.
         (self.observer)(RepositoryValidationPhase::VerifyViewRevisionMaps);
-        let mut cursor = retained.cursor(state.retained_views).await?;
-        while let Some(id) = cursor.next().await? {
-            let view = self
-                .reader
-                .view(ViewId::from_digest(*id.as_bytes()))
-                .await?;
+        let mut views = WeightOrder::new();
+        while let Some(id) = views.next(&self.scratch)? {
+            let view = self.reader.view(id).await?;
             self.revision_map(view.revisions, state.retained_revisions)
                 .await?;
         }
         (self.observer)(RepositoryValidationPhase::VerifyViewApplicationMaps);
-        let mut cursor = retained.cursor(state.retained_views).await?;
-        while let Some(id) = cursor.next().await? {
-            let view = self
-                .reader
-                .view(ViewId::from_digest(*id.as_bytes()))
-                .await?;
+        let mut views = WeightOrder::new();
+        while let Some(id) = views.next(&self.scratch)? {
+            let view = self.reader.view(id).await?;
             self.application_map(
                 view.applications,
                 view.revisions,
@@ -991,7 +981,7 @@ mod wide_directory_tests {
     //! at the key it was proved at.
 
     use std::{
-        collections::HashSet,
+        collections::{BTreeMap, HashSet},
         sync::atomic::{AtomicUsize, Ordering},
     };
 

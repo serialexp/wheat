@@ -696,7 +696,7 @@ where
     pub(crate) async fn composition(
         &self,
         view: &ViewRecord,
-        has_edge_from: impl FnOnce(ViewId) -> bool,
+        has_edge_from: impl FnOnce(ViewId) -> Result<bool>,
     ) -> Result<Composition> {
         let change = view
             .order
@@ -722,7 +722,7 @@ where
         if parent.order.then(change, revision.generation) != Some(view.order) {
             return Err(invalid("view order does not follow its composition parent"));
         }
-        if !has_edge_from(application.target_view) {
+        if !has_edge_from(application.target_view)? {
             return Err(invalid(
                 "view lacks a lineage edge from its composition parent",
             ));

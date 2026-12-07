@@ -98,6 +98,31 @@ CREATE TABLE produced_conflicts (
     PRIMARY KEY (conflict_root, conflict_id)
 ) WITHOUT ROWID;
 
+-- The retained views' lineage edges, read once from the lineage map so the checks
+-- that follow it do not hold the graph in memory.
+CREATE TABLE lineage_edges (
+    parent BLOB NOT NULL,
+    child BLOB NOT NULL,
+    PRIMARY KEY (parent, child)
+) WITHOUT ROWID;
+CREATE INDEX lineage_edges_by_child ON lineage_edges(child, parent);
+
+-- Each retained view's weight, with its top bit flipped so the signed integers sort
+-- as the unsigned weights do. Every lineage edge increases the weight, so weight
+-- order visits a view after all its parents.
+CREATE TABLE view_weights (
+    weight INTEGER NOT NULL,
+    view_id BLOB NOT NULL,
+    PRIMARY KEY (weight, view_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX view_weights_by_view ON view_weights(view_id);
+
+-- Views whose content map is proven equal to their tree's content, reached from the
+-- base view through lineage edges.
+CREATE TABLE lineage_reached (
+    view_id BLOB PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+
 -- Verification scratch has no durability value and is deleted with the run. Keep
 -- its millions of membership and receipt operations in one transaction instead
 -- of paying SQLite's per-statement autocommit machinery.

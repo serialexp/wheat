@@ -17,6 +17,19 @@ Finished items, moved here from `TODO.md` under the same headings.
   steps: `finding_the_next_commit_does_not_grow_with_the_history` holds them equal at
   200 and 2,000 commits, and `scheduling_state_follows_every_kind_of_change` checks the
   derived state against a recount after each kind of change.
+- `[x]` **Complete-state validation holds the history in memory.** Profiled: the
+  lineage collections were small (about 1 MB at 5,000 commits) but the object cache
+  held 262,144 entries, 128 MiB of objects plus their bookkeeping, which was most of
+  the 250-300 MiB. The cache is now bounded by bytes, bookkeeping included, at 32 MiB
+  (`VALIDATION_CACHE_BYTES`), and the lineage edges, view weights and reached views
+  live in the verification scratch database, so no structure of the validation grows
+  with the history. The per-view phases (compositions, revision maps, application maps,
+  tree deltas) visit views in weight order from the scratch, so consecutive views share
+  their map nodes; at 20,000 commits that cut application-map reads from 165 to 6 a
+  view and the validation from 220 s to 121 s (two runs). At 5,000 commits validation
+  peaks at 134 MB (was 289 MB), and `import_finalize` budgets it at 200 MiB
+  (`validate.peak_rss`). What still grows at 20k and 50k is the packed store's
+  resident index, under its own item.
 
 ## Found while naming published content (2026-11-07)
 

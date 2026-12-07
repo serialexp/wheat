@@ -10,13 +10,17 @@
 //! history's length.
 //!
 //! Finalization ends by validating the envelope it built, with the store's
-//! complete-state validation. That validation's peak is recorded, phase by phase, but
-//! not budgeted here, nor are the phases after it: it is the store's, it holds every
-//! retained view in memory, and it grows with the history (see `TODO.md`).
+//! complete-state validation, and the case then runs that validation again on its own,
+//! recording each phase's peak. The validation keeps what grows with the history in an
+//! on-disk scratch database and reads objects through a cache of fixed size, so its
+//! peak has a budget too: the larger of the two runs' peaks.
+//!
+//! `WHEAT_BENCH_IMPORT_COMMITS` overrides the number of commits, to measure how the
+//! case scales; the results file records the number used.
 
 use std::{fmt::Write as _, fs, time::Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use wheat_git::{FinalizePhase, StageImportOptions, finalize_import_with_observer, stage_import};
 use wheat_store::{LocalPublicationStore, RepositoryReader, RepositoryValidationPhase};
 
@@ -33,6 +37,10 @@ const MIB: f64 = 1024.0 * 1024.0;
 /// object writes are 8 MiB each, and Git's object caches and the runtime come to tens
 /// of MiB; what finalization keeps per commit is on disk.
 const FINALIZE_PEAK_BUDGET_BYTES: f64 = 160.0 * MIB;
+/// Budget for the validation's peak, the finalizing phases' resident set included: the
+/// validation's object cache is 32 MiB and its scratch database's page cache 8 MiB, on
+/// top of what finalization left resident.
+const VALIDATE_PEAK_BUDGET_BYTES: f64 = 200.0 * MIB;
 /// A side branch is merged back into `main` after this many commits.
 const MERGE_EVERY: usize = 50;
 /// Files the history writes, so trees stay a realistic size.
@@ -41,7 +49,12 @@ const FILES_PER_DIRECTORY: usize = 100;
 const COMMIT_TIME: &str = "1767225600 +0000";
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let commits = context.scale.pick(5_000, 300);
+    let commits = match std::env::var("WHEAT_BENCH_IMPORT_COMMITS") {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("WHEAT_BENCH_IMPORT_COMMITS={value:?} is not a count"))?,
+        Err(_) => context.scale.pick(5_000, 300),
+    };
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("commits", commits);
     recorder.parameter("merge_every", MERGE_EVERY);
@@ -118,11 +131,14 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         // the resident set, which does not shrink once the validation has grown it, so
         // the phases after it show its memory, not their own.
         let mut finalize_peak = 0.0_f64;
+        let mut validate_peak = 0.0_f64;
         let mut validated = false;
         for (phase, bytes) in phases {
             let bytes = bytes?;
-            validated |= phase == FinalizePhase::PrepareEnvelopeValidation;
-            if !validated {
+            if phase == FinalizePhase::PrepareEnvelopeValidation {
+                validated = true;
+                validate_peak = bytes;
+            } else if !validated {
                 finalize_peak = finalize_peak.max(bytes);
             }
             recorder.value(
@@ -137,6 +153,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         let reader = RepositoryReader::new(&scratch.objects, &scratch.content);
         let mut phases = Vec::new();
         let mut current = None::<RepositoryValidationPhase>;
+        let started = Instant::now();
         reader
             .validate_envelope_with_observer(head.envelope, |phase| {
                 if let Some(previous) = current.replace(phase) {
@@ -144,19 +161,24 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
                 }
             })
             .await?;
+        recorder.wall("validate", started.elapsed().as_secs_f64());
         if let Some(last) = current {
             phases.push((last, peak.take()));
         }
         for (phase, bytes) in phases {
+            let bytes = bytes?;
+            validate_peak = validate_peak.max(bytes);
             recorder.value(
                 &format!("validate.{}.peak_rss", phase.as_str()),
-                bytes?,
+                bytes,
                 "bytes",
             );
         }
+        recorder.peak_rss("validate", validate_peak);
         Ok(())
     })?;
     recorder.at_most("finalize.peak_rss", FINALIZE_PEAK_BUDGET_BYTES, "bytes");
+    recorder.at_most("validate.peak_rss", VALIDATE_PEAK_BUDGET_BYTES, "bytes");
     Ok(recorder.finish())
 }
 

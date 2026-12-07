@@ -745,7 +745,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         scratch: &mut Option<VerificationScratch>,
     ) -> Result<()> {
         let composition = checks
-            .composition(view, |parent| edges.contains(&(parent, id)))
+            .composition(view, |parent| Ok(edges.contains(&(parent, id))))
             .await?;
         checks
             .membership

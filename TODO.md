@@ -5,14 +5,27 @@ the same commit.
 
 ## Found while building fork-aware Git imports (2026-12-07)
 
-- [ ] **Complete-state validation holds the history in memory.**
-  `validate_complete_with_observer` (`crates/wheat-store/src/repository_verify.rs`)
-  keeps every retained view, a children-by-parent map and the completed set in
-  `BTree` collections. In the `import_finalize` bench at 5,000 commits its phases peak
-  at 250-280 MiB, against about 75 MiB for finalization's own (disk-spilled) phases, so
-  finalizing or validating a very long import is bounded by this validation, not by
-  the import. Profile which structure dominates first (resident pack pages may count),
-  then spill or stream it; the bench records `validate.<phase>.peak_rss` for the check.
+- [ ] **The packed store keeps every sealed segment's index in memory.**
+  `PackedCatalog` opens a `SegmentReader` for each sealed segment it reads and never
+  drops it, and each reader holds its segment's whole index (`entries_by_key`, about
+  100 bytes an object, plus two parallel `Vec`s), as the deferred bulk segment does for
+  its own entries. A heap profile (massif, `import_finalize` at 10,000 commits) shows
+  18 MiB in sealed readers' indexes and 9 MiB in the bulk segment's, of a 50 MiB live
+  heap at the end of staging; that is what makes the process grow with the history,
+  every phase included: stage peaks at 75, 156 and 299 MB at 5k, 20k and 50k commits,
+  and both `import_finalize` budgets, met at 5k, fail at 20k (finalize 194 MB, validate
+  244 MB) and 50k (377, 442 MB). Look entries up in the segment's on-disk index, or the
+  locator, instead of holding it, and bound the open readers; then budget the case at
+  20k too.
+- [ ] **Validating the view maps costs more per view as the maps grow.** Two
+  complete-state validations took 8.3 s at 5,000 commits, 61 s at 20,000 and 249 s at
+  50,000 (1.7, 3.0 and 5.0 ms a commit). At 20,000, `application_map` and
+  `revision_map` are 80 of the 125 s (two runs), almost all in-process: weight order
+  made their store reads about 6 a view. `PairedContextWalk` (`radix.rs`) reads and
+  decodes a child on both sides before announcing it, so a pruned subtree still costs
+  two node decodes, and the root's 256 children are decoded for every view; nodes grow
+  with the map, so each view costs more. Announce a child from its parent's reference
+  and read it only when it is not pruned, then count decodes per view in a contract.
 - [ ] **The journal's `progress()` and the rollover's reachability scan grow with
   it.** `ImportJournal::progress` counts every row on each `stage_import` call, and a
   rollover's `missing_reachable` walks the whole journal. Both are once per call or
