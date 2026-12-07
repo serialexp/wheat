@@ -8,6 +8,10 @@
 //!
 //! An opener keeps the networks it has open in [`OpenNetworks`], which opens a
 //! network's store with the first of its repositories and closes it with the last.
+//! Work that writes to a network's store outside a publish (the objects a fork brings
+//! when it joins its upstream's network, say) holds a [`NetworkWriter`] from
+//! [`OpenNetworks::acquire_network_writer`], which a quiesce waits for as it waits
+//! for a publish.
 //!
 //! [`Registry::quiesce`]: crate::registry::Registry::quiesce
 
@@ -26,7 +30,7 @@ use wheat_store::{
 };
 
 use crate::naming::ContentNaming;
-use crate::quiesce::{Quiesced, Writers};
+use crate::quiesce::{Quiesced, Writers, Writing};
 
 /// A fork network's stores, shared by the repositories of it that are open.
 #[derive(Clone)]
@@ -239,6 +243,69 @@ impl NetworkStores {
     }
 }
 
+/// Writes to a network's store outside a publish; see
+/// [`OpenNetworks::acquire_network_writer`]. A quiesce of the network waits for it to
+/// be dropped, and it keeps the network open meanwhile.
+#[must_use = "the network can be quiesced again once this is dropped"]
+pub struct NetworkWriter {
+    network: Network,
+    _writing: Writing,
+}
+
+impl NetworkWriter {
+    /// The network's object store (a [`RepositoryStore`] is an
+    /// [`ImmutableObjectStore`]).
+    #[must_use]
+    pub fn objects(&self) -> &(impl RepositoryStore + use<>) {
+        &self.network
+    }
+
+    /// The network's content store.
+    #[must_use]
+    pub fn content(&self) -> &ContentStore {
+        &self.network.content
+    }
+}
+
+impl std::fmt::Debug for NetworkWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkWriter").finish_non_exhaustive()
+    }
+}
+
+/// Why [`OpenNetworks::acquire_network_writer`] gave no writer.
+#[derive(Debug)]
+pub enum AcquireNetworkWriterError<E> {
+    /// The network was not open, and its store did not open.
+    Open(E),
+    /// The network is quiesced. `retry_after` is how much of the hold its holders
+    /// expect is left, when they said.
+    Quiesced {
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for AcquireNetworkWriterError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(error) => write!(f, "the network's store did not open: {error}"),
+            Self::Quiesced { .. } => f.write_str(
+                "the network is not taking writes for the moment (it is being backed up, \
+                 moved or collected); write again shortly",
+            ),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for AcquireNetworkWriterError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open(error) => Some(error),
+            Self::Quiesced { .. } => None,
+        }
+    }
+}
+
 /// The networks an opener has open, by key (a network ID, say).
 pub struct OpenNetworks<K> {
     slots: Arc<Mutex<HashMap<K, Arc<Slot>>>>,
@@ -345,6 +412,32 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> OpenNetworks<K> {
         let stores = Arc::new(NetworkStores::new(store, self.naming.clone(), Some(closed)));
         *state = Some(Arc::downgrade(&stores));
         Ok(Network(stores))
+    }
+
+    /// Starts writing to the network `key`, opening it with `open` as [`Self::open`]
+    /// does when it is not open, and blocking where that does.
+    ///
+    /// The writer counts as a publish writing: a quiesce of the network
+    /// ([`Registry::quiesce`](crate::registry::Registry::quiesce)) waits for it to be
+    /// dropped, and while the network is quiesced it is refused, as a publish is, with
+    /// how long the hold is expected to last when its holders said.
+    pub fn acquire_network_writer<E>(
+        &self,
+        key: &K,
+        open: impl FnOnce() -> Result<Box<dyn RepositoryStore>, E>,
+    ) -> Result<NetworkWriter, AcquireNetworkWriterError<E>> {
+        let network = self
+            .open(key, open)
+            .map_err(AcquireNetworkWriterError::Open)?;
+        let Some(writing) = network.writers.begin() else {
+            return Err(AcquireNetworkWriterError::Quiesced {
+                retry_after: network.writers.retry_after(),
+            });
+        };
+        Ok(NetworkWriter {
+            network,
+            _writing: writing,
+        })
     }
 
     /// How many networks are open or closing.

@@ -28,6 +28,8 @@ mod group_commit_test;
 mod mirror_test;
 #[path = "../naming_test.rs"]
 mod naming_test;
+#[path = "../network_writer_test.rs"]
+mod network_writer_test;
 #[path = "../protocol_test.rs"]
 mod protocol_test;
 #[path = "../publish_test.rs"]
