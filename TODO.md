@@ -13,10 +13,12 @@ the same commit.
   finalizing or validating a very long import is bounded by this validation, not by
   the import. Profile which structure dominates first (resident pack pages may count),
   then spill or stream it; the bench records `validate.<phase>.peak_rss` for the check.
-- [ ] **Staging throughput at long histories.** `import_finalize` stages 5,000
-  commits at about 10 ms each, but a 50,000-commit run did not finish staging and
-  finalizing within 25 minutes, so staging may grow superlinearly with the journal.
-  Run the case at 20k/50k with `WHEAT_TRACE_SUMMARY=1` before changing anything.
+- [ ] **The journal's `progress()` and the rollover's reachability scan grow with
+  it.** `ImportJournal::progress` counts every row on each `stage_import` call, and a
+  rollover's `missing_reachable` walks the whole journal. Both are once per call or
+  rollover, not per commit, so they are small next to staging (80 ms over 158 calls at
+  20,000 commits), but each is O(history) per call. Keep running counts in the journal
+  (trigger-maintained, like `unmet_parents`) and count the work in a contract.
 
 ## Found while adding Git submodules (2026-12-07)
 

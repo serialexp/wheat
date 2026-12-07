@@ -2,6 +2,22 @@
 
 Finished items, moved here from `TODO.md` under the same headings.
 
+## Found while building fork-aware Git imports (2026-12-07)
+
+- `[x]` **Staging throughput at long histories.** Profiled with `WHEAT_TRACE_SUMMARY=1`
+  at 1k-20k commits. Three causes: discovery committed one durable SQLite transaction
+  (an fsync, about 4.5 ms) per discovered commit; `ready()` scanned every pending row
+  for each staged commit; and `missing_parents()` anti-joined all of `work_parent` for
+  each discovered commit, so both queries were O(N) per commit. Discovery now runs in
+  one transaction (`ImportJournal::begin_discovery`), and the journal (format 5) keeps
+  each row's count of unmet parents and the set of missing parents in triggers, behind
+  an index that finds the next ready commit directly. Staging went from 50.6 s to 7.3 s
+  at 5,000 commits, and is 34 s at 20,000 and 105 s at 50,000 (1.5, 1.7 and 2.1 ms a
+  commit; what still grows is the radix maps' depth). The journal counts its SQLite
+  steps: `finding_the_next_commit_does_not_grow_with_the_history` holds them equal at
+  200 and 2,000 commits, and `scheduling_state_follows_every_kind_of_change` checks the
+  derived state against a recount after each kind of change.
+
 ## Found while naming published content (2026-11-07)
 
 - `[x]` **A store failure during a publish's upload drops the connection.** A store

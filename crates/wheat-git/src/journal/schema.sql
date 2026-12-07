@@ -12,6 +12,10 @@ CREATE TABLE IF NOT EXISTS work (
     revision_id BLOB,
     view_id BLOB,
     application_id BLOB,
+    -- How many of this commit's parents are neither completed nor prepared; a parent
+    -- not discovered yet counts. The triggers below keep it, so finding a ready commit
+    -- is an index lookup rather than a check of every pending one.
+    unmet_parents INTEGER NOT NULL DEFAULT 0 CHECK (unmet_parents >= 0),
     CHECK (
         (status = 0 AND change_id IS NULL AND revision_id IS NULL
             AND view_id IS NULL AND application_id IS NULL)
@@ -30,6 +34,16 @@ CREATE TABLE IF NOT EXISTS work_parent (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS work_parent_parent_oid ON work_parent(parent_oid);
+
+-- Pending work by readiness, in discovery order: `ready` reads the front of
+-- `status = 0 AND unmet_parents = 0`.
+CREATE INDEX IF NOT EXISTS work_ready ON work(status, unmet_parents, sequence);
+
+-- Parents named by work that are not work themselves yet: the discovery frontier.
+-- Kept by the triggers below.
+CREATE TABLE IF NOT EXISTS missing_parent (
+    oid BLOB PRIMARY KEY
+) STRICT, WITHOUT ROWID;
 
 -- Prepared mappings remain separate until backing-store proof and are gated by
 -- journal format version 2; older prototype journals are deliberately restarted.
@@ -88,3 +102,57 @@ CREATE TABLE IF NOT EXISTS seed_open (
     target_view BLOB NOT NULL CHECK (length(target_view) = 32),
     FOREIGN KEY (oid) REFERENCES work(oid) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
+
+-- The parents of each commit that are neither completed nor prepared, a parent not
+-- discovered yet included.
+CREATE VIEW IF NOT EXISTS unmet_parent AS
+SELECT p.oid AS oid, p.parent_oid AS parent_oid
+FROM work_parent p
+LEFT JOIN work parent ON parent.oid = p.parent_oid
+WHERE parent.oid IS NULL
+   OR (parent.status != 1
+       AND NOT EXISTS (SELECT 1 FROM prepared_work x WHERE x.oid = p.parent_oid));
+
+-- Derived scheduling state. `unmet_parents` of a commit changes when a parent of it
+-- is discovered, pruned, completed, prepared or unprepared; each trigger recounts the
+-- commits that name the changed one, so the count is exact whatever path changed it
+-- (staging, seeding, a rollover's prune, a reset of prepared work).
+CREATE TRIGGER IF NOT EXISTS work_parent_added AFTER INSERT ON work_parent BEGIN
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid = NEW.oid;
+    INSERT OR IGNORE INTO missing_parent(oid)
+    SELECT NEW.parent_oid WHERE NOT EXISTS (SELECT 1 FROM work WHERE oid = NEW.parent_oid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS work_parent_removed AFTER DELETE ON work_parent
+WHEN NOT EXISTS (SELECT 1 FROM work_parent WHERE parent_oid = OLD.parent_oid) BEGIN
+    DELETE FROM missing_parent WHERE oid = OLD.parent_oid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS work_added AFTER INSERT ON work BEGIN
+    DELETE FROM missing_parent WHERE oid = NEW.oid;
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid IN (SELECT c.oid FROM work_parent c WHERE c.parent_oid = NEW.oid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS work_removed AFTER DELETE ON work BEGIN
+    INSERT OR IGNORE INTO missing_parent(oid)
+    SELECT OLD.oid WHERE EXISTS (SELECT 1 FROM work_parent WHERE parent_oid = OLD.oid);
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid IN (SELECT c.oid FROM work_parent c WHERE c.parent_oid = OLD.oid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS work_status_changed AFTER UPDATE OF status ON work BEGIN
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid IN (SELECT c.oid FROM work_parent c WHERE c.parent_oid = NEW.oid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS prepared_work_added AFTER INSERT ON prepared_work BEGIN
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid IN (SELECT c.oid FROM work_parent c WHERE c.parent_oid = NEW.oid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS prepared_work_removed AFTER DELETE ON prepared_work BEGIN
+    UPDATE work SET unmet_parents = (SELECT COUNT(*) FROM unmet_parent u WHERE u.oid = work.oid)
+    WHERE oid IN (SELECT c.oid FROM work_parent c WHERE c.parent_oid = OLD.oid);
+END;

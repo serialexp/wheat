@@ -21,7 +21,7 @@ use wheat_store::{
 };
 
 use crate::{
-    journal::{ImportJournal, JournalError, LfsPolicy, NativeResult},
+    journal::{ImportJournal, JournalDiscovery, JournalError, LfsPolicy, NativeResult},
     lfs::{BlobResolver, BlobResolverError, MissingLfsObject},
     metadata,
 };
@@ -337,6 +337,7 @@ pub(crate) async fn stage_import_deferred<O: ImmutableObjectStore>(
     .await
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 async fn stage_import_inner<O: ImmutableObjectStore>(
     git_path: &Path,
     journal_path: &Path,
@@ -346,6 +347,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
     options: &StageImportOptions<'_>,
     durable_journal: bool,
 ) -> Result<StagedImportResult, StagedImportError> {
+    let open_span = tracing::debug_span!("stage_open").entered();
     let git = gix::open(git_path).map_err(git_error_local)?;
     let branches = pinned_refs(&git, options.limits.max_refs)?;
     let snapshot = snapshot_bytes(&git, git_path, &branches)?;
@@ -360,27 +362,9 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
         return Err(StagedImportError::UnfinishedSeed { unfinished });
     }
     let settings = tree_diff::ImportSettings::staging(options, journal.is_seeded()?);
+    drop(open_span);
 
-    for oid in branches.values() {
-        add_commit(&git, &mut journal, *oid)?;
-    }
-    // Discover at most one durable batch. Repeating invocations eventually reaches
-    // every ancestor without retaining the source graph in process memory. Fetching
-    // the next missing page after each insertion makes a linear history advance by
-    // a full batch, rather than just one parent per invocation.
-    let mut discovered = 0usize;
-    while discovered < DISCOVERY_BATCH {
-        let missing = journal.missing_parents(DISCOVERY_BATCH - discovered)?;
-        if missing.is_empty() {
-            break;
-        }
-        discovered += missing.len();
-        for bytes in missing {
-            let oid = gix::ObjectId::from_bytes_or_panic(&bytes);
-            add_commit(&git, &mut journal, oid)?;
-        }
-    }
-    let discovery_pending = !journal.missing_parents(1)?.is_empty();
+    let discovery_pending = discover(&git, &mut journal, &branches)?;
 
     // Writes deliberately go directly to the buffered backing store: a cache hit
     // must never make a pending write appear durable. Reads after each flush use
@@ -570,6 +554,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
 /// A seeded journal may ask for before-side values from that view first; they are
 /// looked up in one shared walk of its tree and the comparison runs again.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "debug", skip_all)]
 async fn commit_edits<O: ImmutableObjectStore>(
     git: &gix::Repository,
     commit: &gix::Commit<'_>,
@@ -752,6 +737,7 @@ async fn authenticate_content_map_once<O: ImmutableObjectStore>(
     Ok(())
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 async fn verify_durable_mapping<O: ImmutableObjectStore>(
     objects: &O,
     content: &ContentStore,
@@ -788,6 +774,7 @@ async fn verify_durable_mapping<O: ImmutableObjectStore>(
     Ok(())
 }
 
+#[tracing::instrument(level = "debug", skip_all)]
 async fn authenticate_completed_parents<O: ImmutableObjectStore>(
     objects: &O,
     content: &ContentStore,
@@ -820,17 +807,51 @@ async fn authenticate_completed_parents<O: ImmutableObjectStore>(
     Ok(())
 }
 
-fn add_commit(
+/// Adds the tips and at most one durable batch of their missing ancestors to the
+/// journal, in one transaction; returns whether ancestors remain undiscovered.
+/// Repeating invocations eventually reach every ancestor without retaining the source
+/// graph in process memory. Fetching the next missing page after each insertion makes
+/// a linear history advance by a full batch, rather than just one parent per
+/// invocation.
+#[tracing::instrument(level = "debug", skip_all)]
+fn discover(
     git: &gix::Repository,
     journal: &mut ImportJournal,
+    branches: &BTreeMap<String, gix::ObjectId>,
+) -> Result<bool, StagedImportError> {
+    let discovery = journal.begin_discovery()?;
+    let mut parents = Vec::new();
+    for oid in branches.values() {
+        add_commit(git, &discovery, *oid, &mut parents)?;
+    }
+    let mut discovered = 0usize;
+    while discovered < DISCOVERY_BATCH {
+        let missing = discovery.missing_parents(DISCOVERY_BATCH - discovered)?;
+        if missing.is_empty() {
+            break;
+        }
+        discovered += missing.len();
+        for bytes in missing {
+            let oid = gix::ObjectId::from_bytes_or_panic(&bytes);
+            add_commit(git, &discovery, oid, &mut parents)?;
+        }
+    }
+    let pending = !discovery.missing_parents(1)?.is_empty();
+    discovery.commit()?;
+    Ok(pending)
+}
+
+/// Adds Git commit `oid` as pending work; `parents` is reused scratch.
+fn add_commit(
+    git: &gix::Repository,
+    discovery: &JournalDiscovery<'_>,
     oid: gix::ObjectId,
+    parents: &mut Vec<Vec<u8>>,
 ) -> Result<(), StagedImportError> {
     let commit = git.find_commit(oid).map_err(git_error_local)?;
-    let parents = commit
-        .parent_ids()
-        .map(|p| p.as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    journal.add_pending(oid.as_bytes(), &parents)?;
+    parents.clear();
+    parents.extend(commit.parent_ids().map(|p| p.as_bytes().to_vec()));
+    discovery.add_pending(oid.as_bytes(), parents)?;
     Ok(())
 }
 

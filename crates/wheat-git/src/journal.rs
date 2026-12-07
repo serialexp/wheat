@@ -4,21 +4,23 @@
 //! Callers must durably write and verify those objects before calling [`ImportJournal::complete`].
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, StatementStatus, TransactionBehavior, params};
 use thiserror::Error;
 use wheat_core::{ApplicationId, ChangeId, ContentId, RevisionId, ViewId};
 
 // Version 2 introduces crash-durable prepared mappings; version 3 pins how Git LFS
 // pointers are treated and records each LFS object's expansion; version 4 records
-// seeded mappings. Prototype journals are deliberately not migrated: callers must
-// restart from the pinned source snapshot.
-const FORMAT_VERSION: i64 = 4;
+// seeded mappings; version 5 keeps each commit's unmet parents and the missing
+// parents as trigger-maintained scheduling state. Prototype journals are
+// deliberately not migrated: callers must restart from the pinned source snapshot.
+const FORMAT_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -121,6 +123,8 @@ pub struct NativeResult {
 pub struct ImportJournal {
     connection: Connection,
     _ownership: File,
+    /// SQLite virtual-machine steps spent finding work; see [`Self::scheduling_steps`].
+    scheduling_steps: Cell<u64>,
 }
 
 impl ImportJournal {
@@ -228,6 +232,7 @@ impl ImportJournal {
             Self {
                 connection,
                 _ownership: ownership,
+                scheduling_steps: Cell::new(0),
             },
             bound,
         ))
@@ -290,22 +295,24 @@ impl ImportJournal {
     /// or prepared mapping. Prepared parents allow one bounded write batch to
     /// advance through dependent commits without claiming they are durable yet.
     /// Ordering is stable insertion order, while parent order is retained separately.
+    ///
+    /// `unmet_parents` is kept by the schema's triggers, so this reads the front of the
+    /// `work_ready` index; it skips only the commits prepared in the current group.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn ready(&self, limit: usize) -> Result<Vec<PendingWork>, JournalError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut statement = self.connection.prepare(
-            "SELECT w.oid FROM work w WHERE w.status = 0 \
+        let mut statement = self.connection.prepare_cached(
+            "SELECT w.oid FROM work w WHERE w.status = 0 AND w.unmet_parents = 0 \
              AND NOT EXISTS (SELECT 1 FROM prepared_work prepared WHERE prepared.oid = w.oid) \
-             AND NOT EXISTS (\
-             SELECT 1 FROM work_parent p LEFT JOIN work pw ON pw.oid = p.parent_oid \
-             LEFT JOIN prepared_work prepared ON prepared.oid = p.parent_oid \
-             WHERE p.oid = w.oid AND (pw.oid IS NULL OR (pw.status != 1 AND prepared.oid IS NULL))) \
              ORDER BY w.sequence LIMIT ?1",
         )?;
         let oids = statement
             .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
             .collect::<Result<Vec<Vec<u8>>, _>>()?;
+        self.count_steps(&mut statement);
+        drop(statement);
         oids.into_iter()
             .map(|oid| {
                 Ok(PendingWork {
@@ -328,6 +335,7 @@ impl ImportJournal {
     }
 
     /// Returns a mapping usable while staging, including an unpromoted prepared mapping.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn mapping(&self, oid: &[u8]) -> Result<Option<NativeResult>, JournalError> {
         if let Some(result) = self.result(oid)? {
             return Ok(Some(result));
@@ -468,19 +476,36 @@ impl ImportJournal {
     }
 
     /// Returns a bounded set of parent OIDs referenced by work but not yet discovered.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn missing_parents(&self, limit: usize) -> Result<Vec<Vec<u8>>, JournalError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut statement = self
-            .connection
-            .prepare(include_str!("journal/missing_parents.sql"))?;
-        Ok(statement
-            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
-            .collect::<Result<_, _>>()?)
+        missing_parents(&self.connection, &self.scheduling_steps, limit)
+    }
+
+    /// SQLite virtual-machine steps spent so far by [`Self::ready`] and
+    /// [`Self::missing_parents`] (in or out of discovery): the work of finding the next
+    /// commit to discover or stage, which a performance contract bounds per call
+    /// whatever the journal's size.
+    pub fn scheduling_steps(&self) -> u64 {
+        self.scheduling_steps.get()
+    }
+
+    fn count_steps(&self, statement: &mut rusqlite::CachedStatement<'_>) {
+        count_steps(&self.scheduling_steps, statement);
+    }
+
+    /// Starts discovering source commits in one SQLite transaction; see
+    /// [`JournalDiscovery`].
+    pub fn begin_discovery(&mut self) -> Result<JournalDiscovery<'_>, JournalError> {
+        self.connection.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(JournalDiscovery {
+            connection: &self.connection,
+            scheduling_steps: &self.scheduling_steps,
+            finished: false,
+        })
     }
 
     /// Number of completed and pending work rows, respectively.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn progress(&self) -> Result<(usize, usize), JournalError> {
         let (complete, pending): (i64, i64) =
             self.connection
@@ -526,6 +551,7 @@ impl ImportJournal {
 
     /// Records a mapping inside the active preparation transaction. It remains
     /// invisible to completed-only APIs until [`Self::complete_many`] promotes it.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn prepare(&self, oid: &[u8], result: NativeResult) -> Result<(), JournalError> {
         let status: Option<i64> = self
             .connection
@@ -582,6 +608,7 @@ impl ImportJournal {
     }
 
     /// Atomically promotes the supplied bounded set of prepared mappings.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub fn complete_many(
         &mut self,
         mappings: &[(Vec<u8>, NativeResult)],
@@ -744,6 +771,27 @@ fn completed_result(
         .optional()
 }
 
+fn missing_parents(
+    connection: &Connection,
+    steps: &Cell<u64>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, JournalError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare_cached(include_str!("journal/missing_parents.sql"))?;
+    let missing = statement
+        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    count_steps(steps, &mut statement);
+    Ok(missing)
+}
+
+fn count_steps(steps: &Cell<u64>, statement: &mut rusqlite::CachedStatement<'_>) {
+    let spent = statement.reset_status(StatementStatus::VmStep);
+    steps.set(steps.get() + u64::try_from(spent).unwrap_or(0));
+}
+
 fn parents_for(connection: &Connection, oid: &[u8]) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
     let mut statement = connection
         .prepare_cached("SELECT parent_oid FROM work_parent WHERE oid = ?1 ORDER BY position")?;
@@ -772,6 +820,50 @@ fn array<const N: usize>(bytes: Vec<u8>, name: &'static str) -> Result<[u8; N], 
             Box::new(io::Error::new(io::ErrorKind::InvalidData, name)),
         )
     })
+}
+
+/// Discovery of source commits, in one SQLite transaction: the tips, then pages of
+/// [`Self::missing_parents`] added with [`Self::add_pending`], made durable together by
+/// [`Self::commit`] rather than one synchronous commit per discovered commit. Dropping
+/// it uncommitted rolls the batch back; a later invocation discovers it again.
+pub struct JournalDiscovery<'a> {
+    connection: &'a Connection,
+    scheduling_steps: &'a Cell<u64>,
+    finished: bool,
+}
+
+impl JournalDiscovery<'_> {
+    /// Adds a commit as pending work; returns whether it was new. An existing one must
+    /// have the same parents.
+    pub fn add_pending(&self, oid: &[u8], parents: &[Vec<u8>]) -> Result<bool, JournalError> {
+        insert_pending(self.connection, oid, parents)
+    }
+
+    /// At most `limit` parents named by work that are not work yet, including the
+    /// commits this discovery added.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub fn missing_parents(&self, limit: usize) -> Result<Vec<Vec<u8>>, JournalError> {
+        missing_parents(self.connection, self.scheduling_steps, limit)
+    }
+
+    /// [`ImportJournal::scheduling_steps`], counting this discovery's calls.
+    pub fn scheduling_steps(&self) -> u64 {
+        self.scheduling_steps.get()
+    }
+
+    pub fn commit(mut self) -> Result<(), JournalError> {
+        self.connection.execute_batch("COMMIT")?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for JournalDiscovery<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
 }
 
 /// One rollover of a journal to a new source snapshot, in one SQLite transaction.

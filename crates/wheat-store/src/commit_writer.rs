@@ -119,6 +119,7 @@ impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
         Ok(view.id())
     }
 
+    #[tracing::instrument(name = "commit_write", level = "debug", skip_all)]
     pub async fn write(&self, parent: ViewId, proposal: ChangeProposal) -> Result<PersistedCommit> {
         if proposal.dependencies.len() > 1 {
             return Err(CommitWriterError::MultipleDependencies);

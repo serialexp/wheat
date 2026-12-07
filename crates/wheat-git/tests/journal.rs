@@ -28,7 +28,7 @@ fn restart_preserves_pending_and_completed_work() {
 
 #[test]
 fn journals_of_another_format_version_are_rejected() {
-    for version in [1, 2, 3, 5] {
+    for version in [1, 2, 3, 4, 6] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("import.sqlite");
         let connection = rusqlite::Connection::open(&path).unwrap();
@@ -313,4 +313,186 @@ fn completed_mapping_pages_are_bounded_and_exhaustive() {
         }
     }
     assert_eq!(seen, (0..7).collect::<Vec<_>>());
+}
+
+/// Fails unless the journal's trigger-kept scheduling state equals a recount from its
+/// work, parents and prepared mappings.
+fn assert_scheduling_state_exact(path: &std::path::Path) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let wrong: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM work w WHERE w.unmet_parents != (
+                 SELECT COUNT(*) FROM work_parent p
+                 LEFT JOIN work parent ON parent.oid = p.parent_oid
+                 WHERE p.oid = w.oid AND (parent.oid IS NULL OR (parent.status != 1
+                     AND p.parent_oid NOT IN (SELECT oid FROM prepared_work))))",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(wrong, 0, "unmet_parents disagrees with a recount");
+    let column = |sql: &str| {
+        let mut statement = connection.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        column("SELECT oid FROM missing_parent ORDER BY oid"),
+        column(
+            "SELECT DISTINCT p.parent_oid FROM work_parent p \
+             WHERE p.parent_oid NOT IN (SELECT oid FROM work) ORDER BY 1"
+        ),
+        "missing_parent disagrees with a recount"
+    );
+}
+
+#[test]
+fn scheduling_state_follows_every_kind_of_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("import.sqlite");
+    let mut journal = ImportJournal::open(&path, b"snapshot").unwrap();
+    let check = |journal: ImportJournal| {
+        drop(journal);
+        assert_scheduling_state_exact(&path);
+        ImportJournal::open_for_rollover(&path, b"snapshot")
+            .unwrap()
+            .0
+    };
+
+    // Discovered tip first, as staging does: a merge of two lines, one naming the same
+    // parent twice, and a parent that is never discovered.
+    let discovery = journal.begin_discovery().unwrap();
+    discovery
+        .add_pending(b"merge", &[b"left".to_vec(), b"right".to_vec()])
+        .unwrap();
+    discovery
+        .add_pending(b"right", &[b"root".to_vec(), b"root".to_vec()])
+        .unwrap();
+    assert_eq!(
+        discovery.missing_parents(10).unwrap(),
+        [b"left".to_vec(), b"root".to_vec()]
+    );
+    discovery.add_pending(b"left", &[b"root".to_vec()]).unwrap();
+    discovery.add_pending(b"root", &[]).unwrap();
+    discovery
+        .add_pending(b"orphan", &[b"gone".to_vec()])
+        .unwrap();
+    assert_eq!(discovery.missing_parents(10).unwrap(), [b"gone".to_vec()]);
+    discovery.commit().unwrap();
+    journal = check(journal);
+    assert_eq!(journal.ready(10).unwrap()[0].oid, b"root");
+
+    // An uncommitted discovery leaves nothing behind.
+    let discovery = journal.begin_discovery().unwrap();
+    discovery.add_pending(b"gone", &[]).unwrap();
+    drop(discovery);
+    assert_eq!(journal.missing_parents(10).unwrap(), [b"gone".to_vec()]);
+    journal = check(journal);
+
+    // Preparing makes children ready; a reset of prepared work takes that back.
+    journal.begin_preparing().unwrap();
+    journal.prepare(b"root", native(1)).unwrap();
+    journal.commit_preparing().unwrap();
+    journal = check(journal);
+    let ready = journal.ready(10).unwrap();
+    assert_eq!(
+        ready
+            .iter()
+            .map(|work| work.oid.as_slice())
+            .collect::<Vec<_>>(),
+        [b"right".as_slice(), b"left".as_slice()]
+    );
+    journal.reset_prepared().unwrap();
+    journal = check(journal);
+    assert_eq!(journal.ready(10).unwrap()[0].oid, b"root");
+
+    // Prepared then promoted, and completed directly.
+    journal.begin_preparing().unwrap();
+    journal.prepare(b"root", native(1)).unwrap();
+    journal.prepare(b"right", native(2)).unwrap();
+    journal.commit_preparing().unwrap();
+    let prepared = journal.prepared(10).unwrap();
+    journal.complete_many(&prepared).unwrap();
+    journal = check(journal);
+    journal.complete(b"left", native(3)).unwrap();
+    journal = check(journal);
+    assert_eq!(journal.ready(10).unwrap()[0].oid, b"merge");
+
+    // Seeding completes work too.
+    let seeding = journal.begin_seeding().unwrap();
+    seeding
+        .complete(b"merge", native(4), native(3).view_id)
+        .unwrap();
+    seeding.commit().unwrap();
+    journal = check(journal);
+
+    // A rollover to a tip that reaches only `left` prunes the rest, the orphan and its
+    // missing parent included.
+    let rollover = journal.begin_rollover().unwrap();
+    rollover.add_tip(b"left", &[b"root".to_vec()]).unwrap();
+    rollover.mark_reachable().unwrap();
+    rollover.finish(b"snapshot").unwrap();
+    journal = check(journal);
+    assert!(journal.missing_parents(10).unwrap().is_empty());
+    assert_eq!(journal.progress().unwrap(), (2, 0));
+}
+
+/// SQLite steps spent finding the next commit, at most, over a whole linear history
+/// of `commits` discovered tip first and then staged root first, as staging does.
+fn most_scheduling_steps_per_call(commits: u32) -> (u64, u64) {
+    let directory = tempfile::tempdir().unwrap();
+    // Deferred durability: what is counted is SQLite's steps, not its syncs.
+    let mut journal =
+        ImportJournal::open_deferred(directory.path().join("import.sqlite"), b"snapshot").unwrap();
+    let oid = |n: u32| n.to_be_bytes().to_vec();
+    let parents = |n: u32| if n == 0 { vec![] } else { vec![oid(n - 1)] };
+    let mut most_discovery = 0;
+    let discovery = journal.begin_discovery().unwrap();
+    let tip = commits - 1;
+    discovery.add_pending(&oid(tip), &parents(tip)).unwrap();
+    let mut before = journal_steps(&discovery);
+    loop {
+        let missing = discovery.missing_parents(1).unwrap();
+        let after = journal_steps(&discovery);
+        most_discovery = most_discovery.max(after - before);
+        let Some(next) = missing.into_iter().next() else {
+            break;
+        };
+        let n = u32::from_be_bytes(next.try_into().unwrap());
+        discovery.add_pending(&oid(n), &parents(n)).unwrap();
+        before = journal_steps(&discovery);
+    }
+    discovery.commit().unwrap();
+
+    let mut most_ready = 0;
+    loop {
+        let before = journal.scheduling_steps();
+        let ready = journal.ready(1).unwrap();
+        most_ready = most_ready.max(journal.scheduling_steps() - before);
+        let Some(work) = ready.into_iter().next() else {
+            break;
+        };
+        let n = u32::from_be_bytes(work.oid.clone().try_into().unwrap());
+        journal.complete(&work.oid, native(n as u8)).unwrap();
+    }
+    assert_eq!(journal.progress().unwrap(), (commits as usize, 0));
+    (most_discovery, most_ready)
+}
+
+fn journal_steps(discovery: &wheat_git::journal::JournalDiscovery<'_>) -> u64 {
+    discovery.scheduling_steps()
+}
+
+/// Finding the next commit to discover or stage reads an index, not every pending
+/// commit: a history ten times longer costs no more per call.
+#[test]
+fn finding_the_next_commit_does_not_grow_with_the_history() {
+    let short = most_scheduling_steps_per_call(200);
+    let long = most_scheduling_steps_per_call(2_000);
+    assert_eq!(short, long, "steps per call grew with the history");
+    // A bound in steps, so a scan slipping back in fails here at any size.
+    assert!(long.0 <= 64 && long.1 <= 64, "{long:?}");
 }
