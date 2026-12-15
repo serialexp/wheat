@@ -2982,8 +2982,8 @@ fn parse_lower_hex_digest(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut digest = [0; 32];
-    for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
-        digest[index] = nibble(pair[0])? << 4 | nibble(pair[1])?;
+    for (index, &[high, low]) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        digest[index] = nibble(high)? << 4 | nibble(low)?;
     }
     Some(digest)
 }

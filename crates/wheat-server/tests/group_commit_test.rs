@@ -103,7 +103,7 @@ impl RepositoryStore for GatedStore {
         let failing = self
             .gate
             .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if failing {
             return Err(ObjectStoreError::Backend("the disk is full".into()).into());
@@ -111,7 +111,7 @@ impl RepositoryStore for GatedStore {
         let panicking = self
             .gate
             .panics
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         assert!(!panicking, "a bug in the store");
         self.inner.put_publication(objects, content).await

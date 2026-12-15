@@ -277,8 +277,10 @@ pub fn parse_commit_hex(hex: &str) -> Result<Vec<u8>> {
         })
     };
     digits
-        .chunks_exact(2)
-        .map(|pair| Ok(digit(pair[0])? << 4 | digit(pair[1])?))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| Ok(digit(high)? << 4 | digit(low)?))
         .collect()
 }
 

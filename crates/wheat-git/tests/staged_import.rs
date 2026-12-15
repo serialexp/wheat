@@ -378,7 +378,9 @@ async fn sixteen_independent_guarded_edits_match_direct_import() {
     let tip = self::git(git.path(), &["rev-parse", "HEAD"]);
     let tip = tip
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect::<Vec<_>>();
     let expected = &direct.commits[&tip];
@@ -425,7 +427,9 @@ async fn repeated_line_deletion_uses_a_conservative_guarded_envelope() {
 
     let tip = commit
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect::<Vec<_>>();
     let native = staged

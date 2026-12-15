@@ -1,5 +1,3 @@
-use tracing_subscriber::layer::SubscriberExt as _;
-
 use super::*;
 
 /// Runs `work` with a recorder installed on this thread and returns what it recorded.
