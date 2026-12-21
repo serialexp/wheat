@@ -122,6 +122,8 @@ mod workspace_add;
 mod workspace_add_all;
 #[path = "../workspace_diff.rs"]
 mod workspace_diff;
+#[path = "../workspace_name_equivalence.rs"]
+mod workspace_name_equivalence;
 #[path = "../workspace_registry.rs"]
 mod workspace_registry;
 #[path = "../workspace_restore.rs"]

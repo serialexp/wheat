@@ -44,7 +44,11 @@ use crate::{
         read_workspace_file_in, workspace_file_is_absent_in,
     },
     workspace_metadata::{MaterializedState, WorkspaceMetadata, WorkspaceMetadataPublishError},
+    workspace_names,
 };
+
+mod namespace;
+use namespace::{apply_respellings, authenticate_adoptions, preflight_names, split_leaf};
 
 const VERSION: u32 = 5;
 const JOURNAL_NAME: &str = "materialization.json";
@@ -224,6 +228,7 @@ fn initial_installs(files: Vec<TreeFile>) -> Vec<Install> {
             restore_consent: false,
             empty_directory: false,
             staged: format!("leaf-{index:08x}"),
+            respell: None,
             tombstone: None,
         })
         .collect()
@@ -403,6 +408,34 @@ struct Install {
     empty_directory: bool,
     staged: String,
     tombstone: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    respell: Option<Respell>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Respell {
+    /// Only a sibling in the destination parent may be respelled.
+    from: String,
+    mode: RespellMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RespellMode {
+    Exclusive,
+    ReplaceAlias,
+    AdoptDirectory,
+}
+
+impl From<RespellMode> for sys::Rename {
+    fn from(mode: RespellMode) -> Self {
+        match mode {
+            RespellMode::Exclusive => Self::NoReplace,
+            RespellMode::ReplaceAlias => Self::Replace,
+            RespellMode::AdoptDirectory => unreachable!("adoption does not rename"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -692,7 +725,7 @@ pub async fn materialize_locked(
 
     let transaction_id = Uuid::now_v7();
     let source = metadata.materialized.clone();
-    let (installs, submodules) = if let Some(current) = &source {
+    let (mut installs, submodules) = if let Some(current) = &source {
         plan_delta(repository, current.tree, tree, transaction_id).await?
     } else {
         let files = target_files(repository, tree).await?;
@@ -701,6 +734,30 @@ pub async fn materialize_locked(
         validate_initial_workspace(lock.root(), &files)?;
         (initial_installs(files), submodules)
     };
+    let pairs = preflight_names(
+        lock,
+        &installs,
+        &submodules,
+        std::iter::empty(),
+        repository,
+        source.as_ref().map(|_| tree),
+    )
+    .await?;
+    if !pairs.is_empty() {
+        let mut paired_sources = HashSet::with_capacity(pairs.len());
+        for (from, to, respell) in pairs {
+            installs[to].old = installs[from].old;
+            installs[to].respell = Some(respell);
+            paired_sources.insert(from);
+        }
+        let mut index = 0;
+        installs.retain(|_| {
+            let keep = !paired_sources.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+    authenticate_adoptions(lock.root(), control, repository, &installs)?;
     preflight_submodule_directories(lock.root(), &installs, &submodules)?;
     let installs = preflight_materialization(lock.root(), repository, installs)?;
     // Before the journal exists, so a refusal leaves the workspace untouched.
@@ -752,6 +809,7 @@ pub async fn materialize_locked(
     checkpoint("journal-created")?;
     let complete = roll_forward(
         lock.root(),
+        control,
         repository,
         &tx,
         &mut progress,
@@ -760,6 +818,7 @@ pub async fn materialize_locked(
     )?;
     checkpoint("all-installed")?;
     apply_submodule_directories(lock.root(), &submodules)?;
+    authenticate_adoptions(lock.root(), control, repository, &journal.installs)?;
     publish_target(control, metadata, &journal)?;
     checkpoint("target-published")?;
     if !complete {
@@ -811,6 +870,15 @@ pub async fn restore(
 
     let transaction_id = Uuid::now_v7();
     let mut installs = Vec::with_capacity(selected.len() + normalized_selectors.len());
+    preflight_names(
+        &lock,
+        &[],
+        &submodules,
+        selected.keys().map(String::as_str),
+        repository,
+        Some(pinned.tree),
+    )
+    .await?;
     let representatives = descendant_representatives(&normalized_selectors, &selected, |_| {});
     let mut structural_obstructions = HashSet::new();
     for selector in &normalized_selectors {
@@ -829,6 +897,7 @@ pub async fn restore(
                     restore_consent: true,
                     empty_directory: false,
                     staged: format!("leaf-{index:08x}"),
+                    respell: None,
                     tombstone: Some(
                         format!("wheat-delete-v1:{transaction_id}:{index:08x}").into_bytes(),
                     ),
@@ -885,6 +954,7 @@ pub async fn restore(
             restore_consent: true,
             empty_directory,
             staged: format!("leaf-{index:08x}"),
+            respell: None,
             tombstone: None,
         });
     }
@@ -933,6 +1003,7 @@ pub async fn restore(
     checkpoint("journal-created")?;
     let complete = match roll_forward(
         lock.root(),
+        control,
         repository,
         &tx,
         &mut progress,
@@ -1055,6 +1126,7 @@ pub async fn recover_locked(
     metadata: &mut WorkspaceMetadata,
 ) -> Result<()> {
     let control = lock.control();
+    workspace_names::cleanup_probe(control)?;
     let Some(journal) = read_journal(control)? else {
         cleanup_orphan_transactions(control)?;
         crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
@@ -1095,6 +1167,7 @@ pub async fn recover_locked(
     let planner = PlannerContext::new(&journal.installs);
     let complete = match roll_forward(
         lock.root(),
+        control,
         repository,
         &tx,
         &mut progress,
@@ -1115,6 +1188,7 @@ pub async fn recover_locked(
     };
     apply_submodule_directories(lock.root(), &submodules)?;
     if journal.operation == Operation::Materialize {
+        authenticate_adoptions(lock.root(), control, repository, &journal.installs)?;
         publish_target(control, metadata, &journal)?;
         checkpoint("target-published")?;
     }
@@ -1226,6 +1300,7 @@ async fn plan_delta(
             empty_directory: was_submodule,
             // Both are named once the installs are in order, below.
             staged: String::new(),
+            respell: None,
             tombstone: None,
         });
     }
@@ -1363,11 +1438,76 @@ async fn authenticate_journal(
             (installs, submodules)
         }
     };
+    authenticate_install_list(journal.operation, &journal.installs, expected)?;
+    Ok(submodules)
+}
+
+/// Rebuild the logical operations from the pinned trees. A journal may pair
+/// two canonical siblings but cannot supply a new path, value, or staging name.
+fn authenticate_install_list(
+    operation: Operation,
+    installs: &[Install],
+    mut expected: Vec<Install>,
+) -> Result<()> {
+    if installs.iter().any(|install| install.respell.is_some()) {
+        ensure!(
+            operation == Operation::Materialize,
+            "unexpected restore respelling"
+        );
+        let mut indices = HashMap::with_capacity(expected.len());
+        for (index, install) in expected.iter().enumerate() {
+            indices.insert(install.path.as_str(), index);
+        }
+        let mut removed = HashSet::new();
+        let mut pairs = Vec::new();
+        let mut source_path = String::new();
+        for actual in installs {
+            let Some(respell) = &actual.respell else {
+                continue;
+            };
+            let (parent, _) = split_leaf(&actual.path);
+            source_path.clear();
+            if respell.mode != RespellMode::AdoptDirectory && !parent.is_empty() {
+                source_path.push_str(parent);
+                source_path.push('/');
+            }
+            source_path.push_str(&respell.from);
+            let from = *indices
+                .get(source_path.as_str())
+                .context("respelling source is not in the tree delta")?;
+            let to = *indices
+                .get(actual.path.as_str())
+                .context("respelling destination is not in the tree delta")?;
+            let source = &expected[from];
+            let target = &expected[to];
+            ensure!(
+                source.new.is_none()
+                    && source.old.is_some()
+                    && !source.empty_directory
+                    && target.old.is_none()
+                    && target.new == source.old
+                    && !target.empty_directory
+                    && removed.insert(from),
+                "respelling does not match a single unchanged leaf in the tree delta"
+            );
+            pairs.push((to, source.old, respell.clone()));
+        }
+        for (to, old, respell) in pairs {
+            expected[to].old = old;
+            expected[to].respell = Some(respell);
+        }
+        let mut index = 0;
+        expected.retain(|_| {
+            let keep = !removed.contains(&index);
+            index += 1;
+            keep
+        });
+    }
     ensure!(
-        journal.installs == expected,
+        installs == expected,
         "journal does not match authenticated tree delta"
     );
-    Ok(submodules)
+    Ok(())
 }
 
 async fn authenticate_target(repository: &LocalRepository, journal: &Journal) -> Result<()> {
@@ -1580,7 +1720,7 @@ fn authenticate_preflight_with(
 ) -> Result<BTreeSet<usize>> {
     let mut satisfied = BTreeSet::new();
     for (index, install) in installs.iter().enumerate() {
-        if planner.is_shadowed_by_removed_leaf(&install.path) {
+        if install.respell.is_some() || planner.is_shadowed_by_removed_leaf(&install.path) {
             continue;
         }
         if let Some(replacement) = planner.replaced_directories.get(install.path.as_str()) {
@@ -1638,6 +1778,7 @@ fn authenticate_preflight_with(
 
 fn roll_forward(
     root: &File,
+    control: &File,
     repository: &LocalRepository,
     tx: &File,
     progress: &mut File,
@@ -1649,6 +1790,7 @@ fn roll_forward(
         return Ok(true);
     }
     let completed = state.intents;
+    authenticate_adoptions(root, control, repository, &journal.installs)?;
     if completed == 0 {
         // Re-authenticate the entire plan immediately before its first mutation.
         // This preserves all-or-nothing refusal when recovery starts after a user
@@ -1666,6 +1808,9 @@ fn roll_forward(
         }
     }
     checkpoint("structural-recheck-complete")?;
+    if completed == 0 {
+        apply_respellings(root, control, repository, progress, &journal.installs)?;
+    }
     // A batch's intents are recorded together, and its renames become durable only
     // once the whole batch is applied, so any install of the last recorded batch
     // may have been interrupted. Settle each of them again, one at a time.
@@ -1775,9 +1920,12 @@ fn load_install<'a>(
     };
     let old = preimage(install.old)?;
     let new = preimage(install.new)?;
-    let resident_bytes = new
-        .as_ref()
-        .map_or(0, |new| ContentReader::held_bound(new.length));
+    let resident_bytes = if install.respell.is_some() {
+        0
+    } else {
+        new.as_ref()
+            .map_or(0, |new| ContentReader::held_bound(new.length))
+    };
     Ok(LoadedInstall {
         index,
         install,
@@ -2007,6 +2155,9 @@ fn prepare_install<'a>(
     planner: &PlannerContext,
 ) -> Result<Option<StagedLeaf<'a>>> {
     let install = loaded.install;
+    if install.respell.is_some() {
+        return Ok(None);
+    }
     if !install.empty_directory {
         remove_replaced_directory(root, tx, install, planner)?;
     }
@@ -2080,6 +2231,9 @@ fn apply_or_recover_install<'a>(
     planner: &PlannerContext,
     syncs: &mut BatchSyncs<'a>,
 ) -> Result<()> {
+    if install.respell.is_some() {
+        return Ok(());
+    }
     match (install.old, install.new) {
         (None, Some(_)) => {
             let (parent, name) = open_parent(root, &install.path)?;
@@ -2599,6 +2753,30 @@ fn validate_journal_bounds(journal: &Journal) -> Result<()> {
     let mut path_bytes = 0usize;
     for install in &journal.installs {
         validate_path(&install.path)?;
+        if let Some(respell) = &install.respell {
+            let (_, leaf) = split_leaf(&install.path);
+            ensure!(
+                journal.operation == Operation::Materialize
+                    && (respell.mode == RespellMode::AdoptDirectory
+                        || (!respell.from.is_empty()
+                            && respell.from != "."
+                            && respell.from != ".."
+                            && respell.from != leaf
+                            && !respell.from.contains(['/', '\0'])
+                            && respell.from.len() <= MAX_PATH_BYTES))
+                    && install.old.is_some()
+                    && install.old == install.new
+                    && !install.empty_directory
+                    && install.tombstone.is_none(),
+                "invalid journal leaf respelling"
+            );
+            if respell.mode == RespellMode::AdoptDirectory || !install.path.contains('/') {
+                validate_path(&respell.from)?;
+            }
+            path_bytes = path_bytes
+                .checked_add(respell.from.len())
+                .context("journal path byte count overflow")?;
+        }
         ensure!(
             install.staged.len() <= 64,
             "journal staged name exceeds byte limit"
@@ -3700,6 +3878,40 @@ mod tests {
     }
 
     #[test]
+    fn journal_respelling_requires_the_unchanged_leaf_in_both_trees() {
+        let value = FileValue {
+            content: ContentId::of(b"value"),
+            kind: FileKind::Regular,
+        };
+        let mut canonical = initial_installs(vec![
+            TreeFile {
+                path: "dir/OLD".into(),
+                value,
+            },
+            TreeFile {
+                path: "dir/old".into(),
+                value,
+            },
+        ]);
+        canonical[0].old = canonical[0].new.take();
+        let mut renamed = canonical[1].clone();
+        renamed.old = Some(value);
+        renamed.respell = Some(Respell {
+            from: "OLD".into(),
+            mode: RespellMode::Exclusive,
+        });
+        let check = |renamed: Install| {
+            authenticate_install_list(Operation::Materialize, &[renamed], canonical.clone())
+        };
+        check(renamed.clone()).unwrap();
+        let mut changed = renamed.clone();
+        changed.respell.as_mut().unwrap().from = "unrelated".into();
+        assert!(check(changed).is_err());
+        renamed.new.as_mut().unwrap().content = ContentId::of(b"different");
+        assert!(check(renamed).is_err());
+    }
+
+    #[test]
     fn planner_context_indexes_large_structural_delta_by_path_depth() {
         const REPLACEMENTS: usize = 20_000;
         const DEPTH: usize = 2;
@@ -3717,6 +3929,7 @@ mod tests {
                 restore_consent: false,
                 empty_directory: false,
                 staged: String::new(),
+                respell: None,
                 tombstone: Some(Vec::new()),
             });
         }
@@ -3729,6 +3942,7 @@ mod tests {
                 restore_consent: false,
                 empty_directory: false,
                 staged: String::new(),
+                respell: None,
                 tombstone: None,
             });
         }
@@ -3785,6 +3999,7 @@ mod tests {
                 restore_consent: false,
                 empty_directory: false,
                 staged: String::new(),
+                respell: None,
                 tombstone: Some(Vec::new()),
             },
             Install {
@@ -3795,6 +4010,7 @@ mod tests {
                 restore_consent: false,
                 empty_directory: false,
                 staged: String::new(),
+                respell: None,
                 tombstone: None,
             },
             Install {
@@ -3805,6 +4021,7 @@ mod tests {
                 restore_consent: false,
                 empty_directory: false,
                 staged: String::new(),
+                respell: None,
                 tombstone: None,
             },
         ];
@@ -3982,6 +4199,7 @@ mod tests {
                     restore_consent: false,
                     empty_directory: false,
                     staged: format!("staged-{index:02}"),
+                    respell: None,
                     tombstone: None,
                 }
             })
