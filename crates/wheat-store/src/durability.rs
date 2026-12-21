@@ -39,6 +39,7 @@ impl Durability {
 ///
 /// Linux uses one `syncfs` for the stage's filesystem. macOS syncs each file
 /// and then each directory after its descendants, without syncing unrelated trees.
+/// The macOS walker allows up to 64 nested directories below the stage root.
 #[cfg(target_os = "linux")]
 pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -79,6 +80,11 @@ pub fn sync_staged_directory(_path: &Path) -> io::Result<()> {
     ))
 }
 
+// A stage holds store files, not materialized source trees. Keep the maximum
+// far below macOS's default 256 descriptors, with room for the caller's handles.
+#[cfg(any(target_os = "macos", test))]
+const MAX_STAGE_DIRECTORY_DEPTH: usize = 64;
+
 /// Walk one directory stream per level, reusing a single path buffer. `visit`
 /// sees each regular file and each directory exactly once, in postorder.
 #[cfg(any(target_os = "macos", test))]
@@ -97,6 +103,16 @@ fn walk_stage(root: &Path, mut visit: impl FnMut(&Path, bool) -> io::Result<()>)
             let kind = entry.file_type()?;
             path.push(entry.file_name());
             if kind.is_dir() {
+                // The existing stream count is the child directory's depth.
+                if directories.len() > MAX_STAGE_DIRECTORY_DEPTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "stage directory exceeds depth limit of {MAX_STAGE_DIRECTORY_DEPTH}: {}",
+                            path.display()
+                        ),
+                    ));
+                }
                 directories.push(fs::read_dir(&path)?);
             } else if kind.is_file() {
                 visit(&path, false)?;
@@ -216,6 +232,46 @@ mod tests {
         })
         .unwrap();
         assert_eq!(directories, [leaf, stage.join("deep"), stage]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stage_walk_bounds_directory_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        let mut leaf = stage.clone();
+        for _ in 0..64 {
+            leaf.push("d");
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        let file = leaf.join("file");
+        File::create_new(&file).unwrap();
+
+        // Count only this stage's handles, even if unrelated descriptors are open.
+        let mut saw_leaf_file = false;
+        walk_stage(&stage, |path, _| {
+            if path == file {
+                saw_leaf_file = true;
+                let stage_descriptors = fs::read_dir("/proc/self/fd")?
+                    .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+                    .filter(|path| path.starts_with(&stage))
+                    .count();
+                assert!(stage_descriptors <= 65, "{stage_descriptors} descriptors");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_leaf_file);
+
+        let too_deep = leaf.join("d");
+        fs::create_dir(&too_deep).unwrap();
+        let error = walk_stage(&stage, |_, _| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("depth limit of 64"), "{error}");
+        assert!(
+            error.to_string().contains(too_deep.to_str().unwrap()),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
