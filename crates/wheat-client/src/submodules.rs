@@ -177,7 +177,7 @@ pub fn update(
         let outcome = match action {
             Action::Report(outcome) => outcome,
             Action::Clone { url, destination } => {
-                stage_and_publish(&lock, &path, destination, &url, commit)
+                stage_and_publish(&context.root, &lock, &path, destination, &url, commit)
                     .with_context(|| format!("check out submodule {path} from {url}"))?;
                 SubmoduleOutcome::CheckedOut { url }
             }
@@ -270,6 +270,7 @@ fn is_empty(directory: &File) -> std::io::Result<bool> {
 }
 
 fn stage_and_publish(
+    workspace: &Path,
     lock: &WorkspaceLock,
     path: &str,
     destination: Destination,
@@ -288,8 +289,9 @@ fn stage_and_publish(
             sys::same_file(&destination.parent, &parent.metadata()?),
             "submodule parent changed during checkout"
         );
+        let checkout_identity = checkout.metadata()?;
         ensure!(
-            directory_matches(&stage, "checkout", &checkout.metadata()?)?,
+            directory_matches(&stage, "checkout", &checkout_identity)?,
             "private checkout stage changed"
         );
         publish(
@@ -301,7 +303,13 @@ fn stage_and_publish(
             &mut preserve,
         )?;
         sys::sync_directory(&parent)?;
-        Ok(())
+        verify_publication(
+            workspace,
+            lock,
+            path,
+            &destination.parent,
+            &checkout_identity,
+        )
     })();
     if preserve {
         return result
@@ -317,6 +325,33 @@ fn stage_and_publish(
             "could not clean private stage .wheat/{stage_name}: {cleanup}"
         )),
     }
+}
+
+// Rename uses the authenticated parent even if it moves after opening. We
+// cannot roll back a successful rename through a changed namespace, but must
+// not report a checkout at the intended path unless we can still observe it.
+fn verify_publication(
+    workspace: &Path,
+    lock: &WorkspaceLock,
+    path: &str,
+    expected_parent: &Metadata,
+    expected_checkout: &Metadata,
+) -> Result<()> {
+    let verify = || -> Result<()> {
+        verified_path::verify_directory(lock.root(), workspace)?;
+        let (parent, name) = open_parent(lock.root(), path)?;
+        ensure!(
+            sys::matches_file_identity(&parent, expected_parent)?,
+            "submodule parent changed"
+        );
+        ensure!(
+            directory_matches(&parent, name, expected_checkout)?,
+            "published checkout changed"
+        );
+        Ok(())
+    };
+    verify()
+        .context("submodule was published into its opened parent, but the workspace path changed")
 }
 
 fn directory_matches(parent: &File, name: &str, expected: &Metadata) -> Result<bool> {
@@ -468,6 +503,41 @@ mod tests {
             assert_eq!(parse_commit_hex(&hex).unwrap(), commit);
             assert_eq!(parse_commit_hex(&hex.to_uppercase()).unwrap(), commit);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn publication_requires_the_original_parent_and_checkout_at_the_workspace_path() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".wheat")).unwrap();
+        fs::create_dir(root.join("vendor")).unwrap();
+        let lock = WorkspaceLock::acquire(&root).unwrap();
+        let stage =
+            sys::make_owned_directory_at(lock.control(), OsStr::new("stage"), 0o700).unwrap();
+        let checkout = sys::make_owned_directory_at(&stage, OsStr::new("checkout"), 0o755).unwrap();
+        let path = "vendor/module";
+        let (parent, name) = open_parent(lock.root(), path).unwrap();
+        let expected_parent = parent.metadata().unwrap();
+        let expected_checkout = checkout.metadata().unwrap();
+        let verify =
+            || verify_publication(&root, &lock, path, &expected_parent, &expected_checkout);
+
+        let moved = temp.path().join("moved");
+        fs::rename(root.join("vendor"), &moved).unwrap();
+        fs::create_dir(root.join("vendor")).unwrap();
+        publish(&stage, &checkout, &parent, name, None, &mut false).unwrap();
+        assert!(moved.join("module").is_dir());
+        assert!(verify().is_err());
+
+        fs::remove_dir(root.join("vendor")).unwrap();
+        fs::rename(&moved, root.join("vendor")).unwrap();
+        verify().unwrap();
+        fs::rename(root.join(path), &moved).unwrap();
+        fs::create_dir(root.join(path)).unwrap();
+        assert!(verify().is_err());
     }
 
     #[test]

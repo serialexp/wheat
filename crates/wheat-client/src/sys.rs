@@ -8,6 +8,10 @@ use std::{fs::File, io};
 
 pub(crate) mod verified_path;
 
+pub(crate) fn matches_file_identity(file: &File, expected: &std::fs::Metadata) -> io::Result<bool> {
+    Ok(same_file(expected, &file.metadata()?))
+}
+
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
