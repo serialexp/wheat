@@ -175,10 +175,7 @@ pub fn run(
         "descendant reused ancestor change identity"
     );
     fs::write(&regular, b"Wheat profile descendant value\n")?;
-    fs::write(
-        workspace.join("wheat-profile-added"),
-        b"descendant addition\n",
-    )?;
+    let added = create_descendant_file(&workspace)?;
     run.wheat_ok(
         "capture.descendant_paths",
         &workspace,
@@ -187,7 +184,7 @@ pub fn run(
             "--message",
             "Capture descendant paths",
             &selected.regular,
-            "wheat-profile-added",
+            &added,
         ],
     )?;
 
@@ -226,14 +223,14 @@ pub fn run(
     permissions.set_mode(0o755);
     fs::set_permissions(&executable, permissions)?;
     fs::remove_file(&symlink_path)?;
-    fs::remove_file(workspace.join("wheat-profile-added"))?;
+    fs::remove_file(workspace.join(&added))?;
     run.wheat_ok(
         "materialize.conflicted_working",
         &workspace,
         &["materialize"],
     )?;
     ensure!(
-        workspace.join("wheat-profile-added").is_file(),
+        workspace.join(&added).is_file(),
         "successful descendant edit missing"
     );
     run.wheat_ok(
@@ -279,7 +276,7 @@ pub fn run(
     let mut expected_changed = vec![
         selected.regular.as_str(),
         selected.executable.as_str(),
-        "wheat-profile-added",
+        added.as_str(),
         "wheat-profile-link",
     ];
     expected_changed.sort_unstable();
@@ -303,7 +300,7 @@ pub fn run(
         "symlink target mismatch"
     );
     ensure!(
-        fs::read(clone.join("wheat-profile-added"))? == b"descendant addition\n",
+        fs::read(clone.join(&added))? == b"descendant addition\n",
         "added content mismatch"
     );
 
@@ -363,4 +360,45 @@ fn output_field(output: &BoundedOutput, name: &str) -> Result<String> {
         .lines()
         .find_map(|line| line.strip_prefix(&format!("{name} ")).map(str::to_owned))
         .with_context(|| format!("missing {name} in Wheat output"))
+}
+
+fn create_descendant_file(workspace: &Path) -> Result<String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("wheat-profile-added-")
+        .tempfile_in(workspace)?;
+    file.write_all(b"descendant addition\n")?;
+    let name = file
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("benchmark fixture filename is not UTF-8")?
+        .to_owned();
+    file.keep()?;
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_descendant_never_reuses_a_corpus_entry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let existing = workspace.path().join("wheat-profile-added");
+        let referent = workspace.path().join("preserved");
+        fs::write(&referent, b"corpus").unwrap();
+        symlink(&referent, &existing).unwrap();
+        let first = create_descendant_file(workspace.path()).unwrap();
+        let second = create_descendant_file(workspace.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::read(workspace.path().join(first)).unwrap(),
+            b"descendant addition\n"
+        );
+        assert_eq!(
+            fs::read(workspace.path().join(second)).unwrap(),
+            b"descendant addition\n"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"corpus");
+    }
 }
