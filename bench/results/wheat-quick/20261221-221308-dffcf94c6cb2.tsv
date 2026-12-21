@@ -1,0 +1,21 @@
+# wheat-bench results v1
+# profile	wheat-quick
+# stamp	20261221-221308
+# cores	24
+# cpu	AMD Ryzen 9 9900X 12-Core Processor
+# dirty	false
+# network_import	{"changes":10000}
+# release	true
+# rev	dffcf94c6cb2
+# scale	full
+# scratch_fs	ext4
+measurement	value	unit
+network_import.total.wall	155.73689098	s
+network_import.total.peak_rss	252862464	bytes
+network_import.import.wall	41.978165908	s
+network_import.content_count	10000	count
+network_import.content_bytes	168890	bytes
+run.total_time	155.743260234	s
+process.peak_rss	252862464	bytes
+suite.cases	1	count
+suite.case_failures	0	count
