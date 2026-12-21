@@ -11,7 +11,7 @@ mod platform {
     use std::{
         os::{
             fd::{AsFd, BorrowedFd},
-            unix::ffi::OsStrExt,
+            unix::{ffi::OsStrExt, fs::MetadataExt},
         },
         path::Component,
     };
@@ -177,7 +177,18 @@ mod platform {
         }
 
         pub(crate) fn lock_file(&self, name: &OsStr) -> io::Result<File> {
-            self.open_file(name, LOCK_FLAGS)
+            self.open_private_file(name, LOCK_FLAGS)
+        }
+
+        pub(crate) fn open_private_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
+            let file = self.open_file(name, flags)?;
+            if file.metadata()?.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "private store file has multiple links",
+                ));
+            }
+            Ok(file)
         }
 
         pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
@@ -640,6 +651,84 @@ mod platform {
 }
 
 pub(crate) use platform::{Directory, WalkEntry};
+
+/// Private backend directory for opens of derived writable leaves. On Unix,
+/// each open is relative to a held directory and never follows the leaf.
+/// Other targets retain the server backend's pathname implementation.
+#[derive(Debug)]
+pub(crate) struct PrivateDirectory {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    directory: Directory,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    path: std::path::PathBuf,
+}
+
+impl PrivateDirectory {
+    pub(crate) fn open(path: &Path, create: bool) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let directory = if create {
+                Directory::provision(path)?
+            } else {
+                Directory::open(path)?
+            };
+            Ok(Self { directory })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            if create {
+                std::fs::create_dir_all(path)?;
+            }
+            Ok(Self {
+                path: path.to_owned(),
+            })
+        }
+    }
+
+    pub(crate) fn write_file(&self, name: &OsStr, create: bool) -> io::Result<File> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if create {
+                self.directory.lock_file(name)
+            } else {
+                self.directory
+                    .open_private_file(name, rustix::fs::OFlags::RDWR)
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .open(self.path.join(name))
+        }
+    }
+
+    pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.create_file(name)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            File::create_new(self.path.join(name))
+        }
+    }
+
+    pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.unlink(name)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            std::fs::remove_file(self.path.join(name))
+        }
+    }
+}
+
 /// Removes a private failed-init stage by its name under an open parent. A
 /// replacement directory is never traversed; an overdeep stage is left intact.
 /// Callers must prevent concurrent mutation of the stage itself.

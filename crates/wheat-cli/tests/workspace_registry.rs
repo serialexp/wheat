@@ -224,3 +224,78 @@ fn private_store_packed_locator_refuses_redirected_sidecars() {
     );
     assert_eq!(fs::read(&outside).unwrap(), b"keep");
 }
+#[cfg(unix)]
+fn assert_status_refuses_private_write_leaf(
+    leaf: &str,
+    redirect: impl FnOnce(&std::path::Path, &std::path::Path),
+    existing: bool,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let stores = root.path().join("stores");
+    let workspace = root.path().join("workspace");
+    ok(
+        root.path(),
+        &stores,
+        &["init", "--store-in-workspace", workspace.to_str().unwrap()],
+    );
+    let leaf = workspace.join(".wheat/store").join(leaf);
+    if leaf.exists() {
+        fs::remove_file(&leaf).unwrap();
+    }
+    let outside = root.path().join("outside");
+    if existing {
+        fs::write(&outside, b"keep").unwrap();
+    }
+    redirect(&outside, &leaf);
+    let status = wheat(&workspace, &stores, &["status"]);
+    if existing {
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    } else {
+        assert!(!outside.exists(), "status created a file outside the store");
+    }
+    assert!(
+        !status.status.success(),
+        "status accepted {}",
+        leaf.display()
+    );
+    assert!(
+        leaf.symlink_metadata().is_ok(),
+        "status removed the invalid entry"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_refuses_redirected_repository_lock() {
+    assert_status_refuses_private_write_leaf(
+        "repository.lock",
+        |target, leaf| std::os::unix::fs::symlink(target, leaf).unwrap(),
+        false,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_refuses_redirected_catalog_session() {
+    assert_status_refuses_private_write_leaf(
+        "storage/packed/catalog.session",
+        |target, leaf| std::os::unix::fs::symlink(target, leaf).unwrap(),
+        true,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_refuses_multiply_linked_write_leaves() {
+    for leaf in [
+        "repository.lock",
+        "storage/packed/catalog.session",
+        "storage/packed/catalog.lock",
+    ] {
+        assert_status_refuses_private_write_leaf(
+            leaf,
+            |target, leaf| fs::hard_link(target, leaf).unwrap(),
+            true,
+        );
+    }
+}

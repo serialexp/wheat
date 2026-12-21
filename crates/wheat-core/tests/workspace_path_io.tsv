@@ -586,12 +586,8 @@ wheat-store/src/packed/active.rs	ActiveSegment::begin_append	OpenOptions::new().
 # Private bulk-segment temporary under the configured packed-store root.
 wheat-store/src/packed/bulk.rs	BulkSegment::create	OpenOptions::new() .read(true) .write(true) .create_new(true) .open(&path)
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	Session::begin	path.try_exists()
-wheat-store/src/packed/catalog.rs	Session::begin	File::create(&path)
-wheat-store/src/packed/catalog.rs	Session::drop	fs::remove_file(&self.path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	directory.try_exists()
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	fs::create_dir_all(directory)
-wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	OpenOptions::new() .create(true) .truncate(false) .read(true) .write(true) .open(root.join(CATALOG_LOCK_FILE))
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	index_path.exists()
 wheat-store/src/packed/catalog.rs	PackedCatalog::publish_finalized_bulk	fs::rename(&finalized.path, &segment_path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(self.root.join(&source.path))
@@ -748,11 +744,7 @@ wheat-store/src/packed/sweep.rs	PackedObjectStore::sweep	fs::create_dir_all(&dir
 wheat-store/src/path_history_index.rs	PathHistoryIndex::open	std::fs::remove_file(&file)
 wheat-store/src/path_history_index.rs	PathHistoryIndex::connect	Connection::open(path)
 # Store-internal repository head payload API, serialized by its publication lock; path API also used by private UUID stages.
-wheat-store/src/publication.rs	LocalPublicationStore::with_lock	fs::create_dir_all(parent)
-wheat-store/src/publication.rs	LocalPublicationStore::with_lock	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(&self.lock_path)
 wheat-store/src/publication.rs	LocalPublicationStore::read_record_unlocked	fs::read(&self.head_path)
-wheat-store/src/publication.rs	LocalPublicationStore::with_repack_authority	fs::create_dir_all(parent)
-wheat-store/src/publication.rs	LocalPublicationStore::with_repack_authority	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(&self.lock_path)
 wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	OpenOptions::new() .write(true) .create_new(true) .open(&temporary)
 wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	fs::rename(&temporary, &self.head_path)
 wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	fs::remove_file(&temporary)

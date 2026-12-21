@@ -10,7 +10,7 @@ use wheat_core::{
     StoreRecordError, decode_repository_head, encode_repository_head,
 };
 
-use crate::Durability;
+use crate::{Durability, directory_fs::PrivateDirectory};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepositoryHead {
@@ -112,23 +112,20 @@ impl LocalPublicationStore {
         }
     }
 
+    fn open_lock(&self) -> io::Result<std::fs::File> {
+        let name = self
+            .lock_path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = self.lock_path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        PrivateDirectory::open(parent, true)?.write_file(name, true)
+    }
+
     fn with_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, PublicationError>,
     ) -> Result<T, PublicationError> {
-        let parent = self.head_path.parent().ok_or_else(|| {
-            PublicationError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "head path has no parent",
-            ))
-        })?;
-        fs::create_dir_all(parent)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock_path)?;
+        let lock = self.open_lock()?;
         lock.lock()?;
         let result = operation();
         let unlock_result = lock.unlock();
@@ -216,17 +213,7 @@ impl LocalPublicationStore {
         expected: RepositoryHead,
         operation: impl FnOnce() -> Result<T, crate::RepackError>,
     ) -> Result<T, crate::RepackError> {
-        let parent = self
-            .head_path
-            .parent()
-            .ok_or_else(|| crate::RepackError::Authority("head path has no parent".into()))?;
-        fs::create_dir_all(parent)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock_path)?;
+        let lock = self.open_lock()?;
         lock.lock()?;
         let result = match self.read_unlocked() {
             Ok(actual) if actual == expected => operation(),

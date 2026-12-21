@@ -8,7 +8,8 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    ffi::OsStr,
+    fs::{self, File},
     io::{self, Write},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -37,7 +38,7 @@ use super::{
     },
     trace::PackedStoreTraceCounters,
 };
-use crate::Durability;
+use crate::{Durability, directory_fs::PrivateDirectory};
 
 #[path = "loose_index.rs"]
 mod loose_index;
@@ -326,24 +327,31 @@ pub(crate) struct PackedCatalog {
 
 /// Removes the session marker when the catalog that wrote it closes or drops.
 struct Session {
-    path: PathBuf,
+    root: PrivateDirectory,
 }
 
 impl Session {
     /// Whether the last catalog at `root` ended without closing, and the marker for
     /// this one. Called under the catalog's lock.
-    fn begin(root: &Path) -> Result<(bool, Self), CatalogError> {
-        let path = root.join(SESSION_FILE);
-        let unclean = path.try_exists()?;
-        File::create(&path)?;
-        Ok((unclean, Self { path }))
+    fn begin(root: PrivateDirectory) -> Result<(bool, Self), CatalogError> {
+        let name = OsStr::new(SESSION_FILE);
+        let unclean = match root.create_file(name) {
+            Ok(_) => false,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // The marker's presence, not its bytes, indicates interrupted recovery.
+                root.write_file(name, false)?;
+                true
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok((unclean, Self { root }))
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // A marker that cannot be removed only makes the next open check the locator.
-        let _ = fs::remove_file(&self.path);
+        let _ = self.root.unlink(OsStr::new(SESSION_FILE));
     }
 }
 
@@ -686,14 +694,10 @@ impl PackedCatalog {
             fs::create_dir_all(directory)?;
         }
 
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(root.join(CATALOG_LOCK_FILE))?;
+        let directory = PrivateDirectory::open(&root, false)?;
+        let lock = directory.write_file(OsStr::new(CATALOG_LOCK_FILE), true)?;
         try_lock_exclusive(&lock)?;
-        let (unclean, session) = Session::begin(&root)?;
+        let (unclean, session) = Session::begin(directory)?;
         // A new store's directories are synced at once. After a crash, recovery below
         // may write, and an open that created the directories may have crashed before
         // syncing them. Otherwise nothing is written yet, and a read-only command
