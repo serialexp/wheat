@@ -205,7 +205,7 @@ wheat-client/src/authoring_metadata.rs	read_optional	metadata.file_type().is_sym
 # Personal or trusted store configuration selected by the caller; config lock, reads and atomic write durability are not workspace-relative.
 wheat-client/src/authoring_metadata.rs	read_optional	fs::File::open(path)
 # Metadata from an already-open file handle; no fresh Path resolution.
-wheat-client/src/authoring_metadata.rs	read_optional	file.metadata()
+wheat-client/src/authoring_metadata.rs	decode_config	file.metadata()
 # Personal or trusted store configuration selected by the caller; config lock, reads and atomic write durability are not workspace-relative.
 wheat-client/src/authoring_metadata.rs	write_config	fs::create_dir_all(parent)
 wheat-client/src/authoring_metadata.rs	write_config	fs::File::open(parent)

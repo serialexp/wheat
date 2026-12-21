@@ -74,6 +74,39 @@ async fn records(
     panic!("change record missing")
 }
 
+#[test]
+fn local_config_refuses_redirected_or_multiply_linked_lock() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let config_home = parent.path().join("config");
+    ok(&root, &config_home, &["init"]);
+    let store = store_path(&root);
+    let lock = store.join("config.lock");
+    let outside = parent.path().join("outside");
+    let args = ["config", "set", "actor.name", "Repository Name"];
+
+    symlink(&outside, &lock).unwrap();
+    let redirected = command(&root, &config_home, &args);
+    let created_outside = outside.exists();
+    fs::remove_file(&lock).unwrap();
+    fs::write(&outside, b"outside bytes").unwrap();
+    fs::hard_link(&outside, &lock).unwrap();
+    let multiply_linked = command(&root, &config_home, &args);
+    assert!(
+        !redirected.status.success() && !created_outside && !multiply_linked.status.success(),
+        "redirected: {}; outside created: {created_outside}; multiply linked: {}",
+        redirected.status,
+        multiply_linked.status,
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+    assert!(!store.join("config.json").exists());
+    fs::remove_file(&lock).unwrap();
+    ok(&root, &config_home, &args);
+}
+
 #[tokio::test]
 async fn repository_config_overrides_global_and_metadata_round_trips() {
     let parent = tempfile::tempdir().unwrap();

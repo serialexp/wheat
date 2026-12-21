@@ -11,6 +11,8 @@ use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use wheat_core::{Actor, ChangeMetadata, RevisionMetadata, Timestamp};
 
+use crate::sys::{self, Creation, OpenFile, Rename, verified_path::single_link};
+
 const CONFIG_FORMAT: &str = "wheat-config";
 const CONFIG_VERSION: u32 = 2;
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -172,17 +174,48 @@ pub fn set(
     };
     validate_value(key, value)?;
     let parent = path.parent().context("Wheat config path has no parent")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create Wheat config directory {}", parent.display()))?;
-    let lock_path = path.with_extension("lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
+    let directory = if global {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create Wheat config directory {}", parent.display()))?;
+        None
+    } else {
+        Some(sys::open_directory(parent).context("open Wheat store config directory")?)
+    };
+    let lock = match &directory {
+        Some(directory) => {
+            let lock = sys::open_file_at(directory, "config.lock", OpenFile::LOCK)
+                .context("open Wheat store config.lock")?;
+            ensure!(
+                single_link(&lock)?,
+                "Wheat store config.lock must be a regular file with one link"
+            );
+            lock
+        }
+        None => {
+            let lock_path = path.with_extension("lock");
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?
+        }
+    };
     lock.lock()?;
-    let mut config = read_optional(&path)?.unwrap_or_default();
+    let mut config = match &directory {
+        Some(directory) => match sys::open_file_at(directory, "config.json", OpenFile::READ) {
+            Ok(file) => {
+                ensure!(
+                    single_link(&file)?,
+                    "Wheat store config.json must be a regular file with one link"
+                );
+                decode_config(file, &path)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Config::default(),
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        },
+        None => read_optional(&path)?.unwrap_or_default(),
+    };
     match key {
         ConfigKey::ActorName => config.actor.name = Some(value.to_owned()),
         ConfigKey::ActorEmail => config.actor.email = Some(value.to_owned()),
@@ -206,7 +239,10 @@ pub fn set(
                 .helper = Some(value.to_owned());
         }
     }
-    let result = write_config(&path, &config);
+    let result = match &directory {
+        Some(directory) => write_config_at(directory, &config),
+        None => write_config(&path, &config),
+    };
     let unlock = lock.unlock();
     result.and_then(|()| unlock.map_err(Into::into))
 }
@@ -398,6 +434,10 @@ fn read_optional(path: &Path) -> Result<Option<Config>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
+    decode_config(file, path).map(Some)
+}
+
+fn decode_config(file: fs::File, path: &Path) -> Result<Config> {
     let length = file.metadata()?.len();
     ensure!(
         length <= MAX_CONFIG_BYTES,
@@ -428,19 +468,51 @@ fn read_optional(path: &Path) -> Result<Option<Config>> {
     if let Some(email) = &config.actor.email {
         validate_value(ConfigKey::ActorEmail, email)?;
     }
-    Ok(Some(config))
+    Ok(config)
 }
 
-fn write_config(path: &Path, config: &Config) -> Result<()> {
-    let parent = path.parent().context("Wheat config path has no parent")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create Wheat config directory {}", parent.display()))?;
+fn config_bytes(config: &Config) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(config)?;
     bytes.push(b'\n');
     ensure!(
         bytes.len() as u64 <= MAX_CONFIG_BYTES,
         "Wheat config is too large"
     );
+    Ok(bytes)
+}
+
+fn write_config_at(directory: &fs::File, config: &Config) -> Result<()> {
+    let bytes = config_bytes(config)?;
+    let name = format!(".config-{}.tmp", uuid::Uuid::new_v4());
+    let mut temporary = sys::open_file_at(
+        directory,
+        &name,
+        OpenFile {
+            read: false,
+            write: true,
+            append: false,
+            creation: Creation::New,
+            mode: 0o600,
+        },
+    )?;
+    let publish = (|| -> io::Result<()> {
+        temporary.write_all(&bytes)?;
+        temporary.sync_all()?;
+        sys::rename_at(directory, &name, directory, "config.json", Rename::Replace)
+    })();
+    if let Err(error) = publish {
+        let _ = sys::remove_file_at(directory, &name);
+        return Err(error).context("publish Wheat store config.json");
+    }
+    sys::sync_directory(directory)?;
+    Ok(())
+}
+
+fn write_config(path: &Path, config: &Config) -> Result<()> {
+    let parent = path.parent().context("Wheat config path has no parent")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create Wheat config directory {}", parent.display()))?;
+    let bytes = config_bytes(config)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
