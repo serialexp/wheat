@@ -27,7 +27,6 @@ use crate::{
     materialization,
     outcome::{CliFailure, Success},
     rewrite_transaction, selection_recovery,
-    workspace_metadata::WorkspaceMetadata,
     workspace_scan::ensure_workspace_clean_locked,
 };
 
@@ -44,15 +43,16 @@ pub fn pull(
     let repository = open(&context.store_root)?;
     let _operation =
         rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &repository)?;
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
     runtime.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &repository, &mut context.workspace)?;
+    selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
     ensure_workspace_clean_locked(&context.root, &repository, &context.workspace)?;
 
     let label = context.workspace.followed_label("pull")?.to_owned();
@@ -155,6 +155,7 @@ pub fn pull(
         .tree;
     let materialized = runtime.block_on(materialization::materialize_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
         head,

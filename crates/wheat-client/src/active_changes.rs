@@ -43,15 +43,21 @@ pub fn read(
     let local = crate::local::open(&context.store_root)?;
     let _operation =
         crate::rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &local)?;
-    let _workspace_lock = crate::materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = crate::workspace_metadata::WorkspaceMetadata::read(&context.root)?;
+    let workspace_lock = crate::materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = workspace_lock.read_metadata(&context.root)?;
     let runtime = crate::local::runtime()?;
     runtime.block_on(crate::materialization::recover_locked(
         &context.root,
+        &workspace_lock,
         &local,
         &mut context.workspace,
     ))?;
-    crate::selection_recovery::recover(&context.root, &local, &mut context.workspace)?;
+    crate::selection_recovery::recover(
+        &context.root,
+        &workspace_lock,
+        &local,
+        &mut context.workspace,
+    )?;
     let head = local.heads.read()?;
     runtime.block_on(inspect(
         &local,

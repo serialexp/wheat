@@ -504,31 +504,17 @@ impl Drop for RegistryLock {
 }
 
 fn workspace_identity_matches(path: &Path, expected: &WorkspacePin) -> Result<bool> {
-    let metadata_path = WorkspaceMetadata::path(path);
-    let file = match open_read_no_follow(&metadata_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| format!("open {}", metadata_path.display()));
+    let workspace = match WorkspaceMetadata::read(path) {
+        Ok(workspace) => workspace,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
         }
+        Err(error) => return Err(error),
     };
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file(),
-        "workspace metadata is not a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_DOCUMENT_BYTES,
-        "workspace metadata is too large"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_DOCUMENT_BYTES,
-        "workspace metadata is too large"
-    );
-    let workspace = WorkspaceMetadata::decode(&bytes)
-        .with_context(|| format!("decode {}", metadata_path.display()))?;
     Ok(workspace.workspace_id == expected.workspace_id
         && workspace.registration_token == expected.registration_token)
 }

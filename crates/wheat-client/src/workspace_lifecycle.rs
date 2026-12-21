@@ -284,13 +284,14 @@ pub fn unregister(workspace: &Path, explicit_store: Option<&Path>) -> Result<Suc
     let _operation =
         crate::rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &local)?;
     let lock = WorkspaceLock::acquire(&context.root)?;
-    let mut metadata = WorkspaceMetadata::read(&context.root)?;
+    let mut metadata = lock.read_metadata(&context.root)?;
     crate::local::runtime()?.block_on(crate::materialization::recover_locked(
         &context.root,
+        &lock,
         &local,
         &mut metadata,
     ))?;
-    crate::selection_recovery::recover(&context.root, &local, &mut metadata)?;
+    crate::selection_recovery::recover(&context.root, &lock, &local, &mut metadata)?;
     ensure!(
         metadata.workspace_id == context.workspace.workspace_id
             && metadata.registration_token == context.workspace.registration_token

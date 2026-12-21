@@ -52,11 +52,12 @@ pub fn import(
     repository: &LocalRepository,
     workspace: &WorkspaceMetadata,
 ) -> Result<ImportedIgnores> {
-    let _lock = crate::materialization::WorkspaceLock::acquire(root)?;
+    let lock = crate::materialization::WorkspaceLock::acquire(root)?;
     let runtime = crate::local::runtime()?;
     let mut workspace = workspace.clone();
     runtime.block_on(crate::materialization::recover_locked(
         root,
+        &lock,
         repository,
         &mut workspace,
     ))?;

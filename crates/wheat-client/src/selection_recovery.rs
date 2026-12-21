@@ -1,12 +1,15 @@
 use anyhow::{Context, Result};
 use wheat_store::PublicationStore;
 
-use crate::{local::LocalRepository, workspace_metadata::WorkspaceMetadata};
+use crate::{
+    local::LocalRepository, materialization::WorkspaceLock, workspace_metadata::WorkspaceMetadata,
+};
 
 /// Complete or discard a workspace publication intent after an interrupted repository CAS.
 #[tracing::instrument(name = "recover_selection", level = "debug", skip_all)]
 pub fn recover(
     root: &std::path::Path,
+    lock: &WorkspaceLock,
     repository: &LocalRepository,
     metadata: &mut WorkspaceMetadata,
 ) -> Result<()> {
@@ -26,7 +29,7 @@ pub fn recover(
         metadata.pending_repository_operation = None;
     }
     metadata
-        .replace_prepared(root)
+        .replace_prepared_in(lock.control())
         .context("prepare recovered workspace operation")?
         .publish()
         .map_err(|error| anyhow::anyhow!(error))?;

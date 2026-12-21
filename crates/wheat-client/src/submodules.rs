@@ -23,7 +23,6 @@ use crate::{
     outcome::CliFailure,
     rewrite_transaction::StoreOperationGuard,
     workspace_files::{WorkspaceFileError, read_workspace_file},
-    workspace_metadata::WorkspaceMetadata,
 };
 
 /// The file that says where each submodule comes from.
@@ -91,11 +90,12 @@ pub fn update(
     let context = resolve_context(workspace, explicit_store)?;
     let local = open(&context.store_root)?;
     let _operation = StoreOperationGuard::acquire(&context.store_root, &local)?;
-    let _lock = WorkspaceLock::acquire(&context.root)?;
-    let mut metadata = WorkspaceMetadata::read(&context.root)?;
+    let lock = WorkspaceLock::acquire(&context.root)?;
+    let mut metadata = lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
     runtime.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         &local,
         &mut metadata,
     ))?;

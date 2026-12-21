@@ -89,15 +89,21 @@ pub fn add(
     // publication prevents either a staged rewrite or another head mutation from
     // interleaving before the compare-and-swap.
     let _operation = StoreOperationGuard::acquire(&context.store_root, &local)?;
-    let _workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = workspace_lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
-    runtime.block_on(materialization::recover(
+    runtime.block_on(materialization::recover_locked(
         &context.root,
+        &workspace_lock,
         &local,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &local, &mut context.workspace)?;
+    selection_recovery::recover(
+        &context.root,
+        &workspace_lock,
+        &local,
+        &mut context.workspace,
+    )?;
 
     let paths = match request.paths {
         AddPaths::Modified => {
@@ -485,15 +491,21 @@ pub fn create_change(
     let mut context = resolve_context(workspace, explicit_store)?;
     let local = open(&context.store_root)?;
     let _operation = StoreOperationGuard::acquire(&context.store_root, &local)?;
-    let _workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = workspace_lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
-    runtime.block_on(materialization::recover(
+    runtime.block_on(materialization::recover_locked(
         &context.root,
+        &workspace_lock,
         &local,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &local, &mut context.workspace)?;
+    selection_recovery::recover(
+        &context.root,
+        &workspace_lock,
+        &local,
+        &mut context.workspace,
+    )?;
     let expected = local.heads.read()?;
     let use_frontier = request.dependencies.is_empty() && !request.independent;
     let (change_metadata, revision_metadata) =
@@ -565,15 +577,21 @@ pub fn select_change(
     let mut context = resolve_context(workspace, explicit_store)?;
     let local = open(&context.store_root)?;
     let _operation = StoreOperationGuard::acquire(&context.store_root, &local)?;
-    let _workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let workspace_lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = workspace_lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
     runtime.block_on(materialization::recover_locked(
         &context.root,
+        &workspace_lock,
         &local,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &local, &mut context.workspace)?;
+    selection_recovery::recover(
+        &context.root,
+        &workspace_lock,
+        &local,
+        &mut context.workspace,
+    )?;
     let head = local.heads.read()?;
     let title = runtime
         .block_on(active_changes::in_view(

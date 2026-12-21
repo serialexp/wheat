@@ -175,8 +175,16 @@ pub fn read_workspace_file(
     path: &Path,
     byte_limit: usize,
 ) -> Result<Option<WorkspaceFileSnapshot>, WorkspaceFileError> {
+    read_workspace_file_in(&crate::sys::open_directory(root)?, path, byte_limit)
+}
+
+pub(crate) fn read_workspace_file_in(
+    root: &File,
+    path: &Path,
+    byte_limit: usize,
+) -> Result<Option<WorkspaceFileSnapshot>, WorkspaceFileError> {
     let components = validate_path(path)?;
-    platform::read(root, &components, byte_limit)
+    platform::read_in(root, &components, byte_limit)
 }
 
 /// Read a tracked path whose shape changed as absent, for capture and status: a
@@ -264,15 +272,30 @@ pub fn observe_workspace_file(
     path: &Path,
     byte_limit: usize,
 ) -> Result<Option<RawPreimage>, WorkspaceFileError> {
+    observe_workspace_file_in(&crate::sys::open_directory(root)?, path, byte_limit)
+}
+
+pub(crate) fn observe_workspace_file_in(
+    root: &File,
+    path: &Path,
+    byte_limit: usize,
+) -> Result<Option<RawPreimage>, WorkspaceFileError> {
     let components = validate_path(path)?;
-    platform::observe(root, &components, byte_limit, None)
+    platform::observe_in(root, &components, byte_limit, None)
 }
 
 /// Whether nothing is at `path`, without reading a leaf that is there. A directory
 /// or special file at `path` is refused rather than reported as present.
 pub fn workspace_file_is_absent(root: &Path, path: &Path) -> Result<bool, WorkspaceFileError> {
+    workspace_file_is_absent_in(&crate::sys::open_directory(root)?, path)
+}
+
+pub(crate) fn workspace_file_is_absent_in(
+    root: &File,
+    path: &Path,
+) -> Result<bool, WorkspaceFileError> {
     let components = validate_path(path)?;
-    platform::is_absent(root, &components)
+    platform::is_absent_in(root, &components)
 }
 
 /// Whether the leaf at `path` is exactly `expected`, streaming a regular file
@@ -283,9 +306,23 @@ pub fn authenticate_workspace_preimage(
     expected: &RawPreimage,
     byte_limit: usize,
 ) -> Result<bool, WorkspaceFileError> {
+    authenticate_workspace_preimage_in(
+        &crate::sys::open_directory(root)?,
+        path,
+        expected,
+        byte_limit,
+    )
+}
+
+pub(crate) fn authenticate_workspace_preimage_in(
+    root: &File,
+    path: &Path,
+    expected: &RawPreimage,
+    byte_limit: usize,
+) -> Result<bool, WorkspaceFileError> {
     let components = validate_path(path)?;
     Ok(
-        platform::observe(root, &components, byte_limit, Some(expected))?.as_ref()
+        platform::observe_in(root, &components, byte_limit, Some(expected))?.as_ref()
             == Some(expected),
     )
 }
@@ -527,7 +564,7 @@ mod platform {
     impl Directories {
         pub(super) fn new(root: &Path) -> Result<Self, WorkspaceFileError> {
             Ok(Self {
-                root: File::open(root)?,
+                root: crate::sys::open_directory(root)?,
                 open: Vec::new(),
             })
         }
@@ -544,7 +581,9 @@ mod platform {
                 .take_while(|((open, _), parent)| open.as_os_str() == **parent)
                 .count();
             self.open.truncate(kept);
-            for parent in &parents[kept..] {
+            const CACHED_ANCESTORS: usize = 32;
+            let cache_depth = parents.len().min(CACHED_ANCESTORS);
+            for parent in &parents[kept..cache_depth] {
                 let above = self
                     .open
                     .last()
@@ -554,11 +593,20 @@ mod platform {
                 };
                 self.open.push(((*parent).to_owned(), directory));
             }
-            let directory = self
+            let cached = self
                 .open
                 .last()
                 .map_or(&self.root, |(_, directory)| directory);
-            stat_at(directory, name)
+            // Walk any remaining depth with a rolling handle, not one per component.
+            let mut deep = None;
+            for parent in &parents[cache_depth..] {
+                let Some(directory) = open_directory(deep.as_ref().unwrap_or(cached), parent)?
+                else {
+                    return Ok(None);
+                };
+                deep = Some(directory);
+            }
+            stat_at(deep.as_ref().unwrap_or(cached), name)
         }
     }
 
@@ -671,13 +719,13 @@ mod platform {
         }
     }
 
-    pub(super) fn observe(
-        root: &Path,
+    pub(super) fn observe_in(
+        root: &File,
         components: &[&OsStr],
         limit: usize,
         expected: Option<&RawPreimage>,
     ) -> Result<Option<RawPreimage>, WorkspaceFileError> {
-        let Some(directory) = open_parent(root, components)? else {
+        let Some(directory) = open_parent_in(root, components)? else {
             return Ok(None);
         };
         let name = c_name(components.last().expect("validated nonempty path"))?;
@@ -693,11 +741,11 @@ mod platform {
         observe_leaf(directory.as_raw_fd(), &c_name(name)?, limit, expected)
     }
 
-    pub(super) fn is_absent(
-        root: &Path,
+    pub(super) fn is_absent_in(
+        root: &File,
         components: &[&OsStr],
     ) -> Result<bool, WorkspaceFileError> {
-        let Some(directory) = open_parent(root, components)? else {
+        let Some(directory) = open_parent_in(root, components)? else {
             return Ok(true);
         };
         let name = c_name(components.last().expect("validated nonempty path"))?;
@@ -850,12 +898,12 @@ mod platform {
         *hasher.finalize().as_bytes()
     }
 
-    pub(super) fn read(
-        root: &Path,
+    pub(super) fn read_in(
+        root: &File,
         components: &[&OsStr],
         limit: usize,
     ) -> Result<Option<WorkspaceFileSnapshot>, WorkspaceFileError> {
-        let Some(directory) = open_parent(root, components)? else {
+        let Some(directory) = open_parent_in(root, components)? else {
             return Ok(None);
         };
 
@@ -896,14 +944,24 @@ mod platform {
     /// Opens the directory holding the leaf of `components`, without following a
     /// symlink on the way; `None` when a directory on the way is missing.
     fn open_parent(root: &Path, components: &[&OsStr]) -> Result<Option<File>, WorkspaceFileError> {
-        let mut directory = File::open(root)?;
+        open_parent_in(&crate::sys::open_directory(root)?, components)
+    }
+
+    fn open_parent_in(
+        root: &File,
+        components: &[&OsStr],
+    ) -> Result<Option<File>, WorkspaceFileError> {
+        let mut directory: Option<File> = None;
         for component in &components[..components.len() - 1] {
-            match open_directory(&directory, component)? {
-                Some(next) => directory = next,
+            match open_directory(directory.as_ref().unwrap_or(root), component)? {
+                Some(next) => directory = Some(next),
                 None => return Ok(None),
             }
         }
-        Ok(Some(directory))
+        Ok(Some(match directory {
+            Some(directory) => directory,
+            None => root.try_clone()?,
+        }))
     }
 
     /// The directory `name` in `directory`, not following a symlink; `None` when it
@@ -1161,8 +1219,8 @@ mod platform {
         unsupported()
     }
 
-    pub(super) fn observe(
-        _root: &Path,
+    pub(super) fn observe_in(
+        _root: &File,
         _components: &[&OsStr],
         _limit: usize,
         _expected: Option<&RawPreimage>,
@@ -1170,8 +1228,8 @@ mod platform {
         unsupported()
     }
 
-    pub(super) fn read(
-        _root: &Path,
+    pub(super) fn read_in(
+        _root: &File,
         _components: &[&OsStr],
         _limit: usize,
     ) -> Result<Option<WorkspaceFileSnapshot>, WorkspaceFileError> {
@@ -1187,8 +1245,8 @@ mod platform {
         unsupported()
     }
 
-    pub(super) fn is_absent(
-        _root: &Path,
+    pub(super) fn is_absent_in(
+        _root: &File,
         _components: &[&OsStr],
     ) -> Result<bool, WorkspaceFileError> {
         unsupported()
@@ -1523,6 +1581,42 @@ mod tests {
             read_workspace_file(root.path(), Path::new("escape/secret"), 100),
             Err(WorkspaceFileError::IntermediateSymlink)
         ));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn deep_stats_do_not_pin_one_descriptor_per_ancestor() {
+        #[cfg(target_os = "linux")]
+        let descriptors = "/proc/self/fd";
+        #[cfg(target_os = "macos")]
+        let descriptors = "/dev/fd";
+        let count = || fs::read_dir(descriptors).unwrap().count();
+        let root = tempfile::tempdir().unwrap();
+        let relative = (0..100).map(|_| "d/").collect::<String>();
+        fs::create_dir_all(root.path().join(&relative)).unwrap();
+        let leaf = format!("{relative}leaf");
+        fs::write(root.path().join(&leaf), b"data").unwrap();
+        let before = count();
+        let mut stats = WorkspaceStats::new(root.path()).unwrap();
+        assert!(stats.stat(Path::new(&leaf)).unwrap().is_some());
+        assert!(count() <= before + 33, "deep scan pinned ancestor handles");
+        drop(stats);
+        assert_eq!(count(), before);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn rejects_symlink_as_workspace_root() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let real = scratch.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("file"), b"must not be read").unwrap();
+        let alias = scratch.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        assert!(read_workspace_file(&alias, Path::new("file"), 100).is_err());
+        assert!(WorkspaceStats::new(&alias).is_err());
     }
 
     #[test]

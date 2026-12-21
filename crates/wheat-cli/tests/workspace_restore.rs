@@ -429,6 +429,7 @@ fn completion_and_cleanup_interruptions_never_resurrect_discarded_bytes() {
         "completion-persisted",
         "staged-preimage-unlinked",
         "journal-unlinked",
+        "journal-unlink-durable",
     ] {
         let (_root, workspace, stores) = fixture();
         fs::write(workspace.join("dir/a"), b"discard me\n").unwrap();

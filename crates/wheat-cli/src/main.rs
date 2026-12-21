@@ -2018,14 +2018,15 @@ fn move_label(
             None,
         );
     };
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
     runtime()?.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         repository,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, repository, &mut context.workspace)?;
+    selection_recovery::recover(&context.root, &lock, repository, &mut context.workspace)?;
     let view = view.unwrap_or_else(|| context.workspace.effective_view());
     label_service::move_label_command(
         repository,
@@ -2051,14 +2052,15 @@ fn materialize_active_workspace(
     let repository = open(&context.store_root)?;
     let _operation =
         rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &repository)?;
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
     runtime()?.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &repository, &mut context.workspace)?;
+    selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
     let resolved = runtime()?.block_on(frontier_service::pinned(
         &repository,
         context.workspace.basis,
@@ -2068,6 +2070,7 @@ fn materialize_active_workspace(
     let label = context.workspace.active_label.clone();
     runtime()?.block_on(materialization::materialize_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
         resolved.head,
@@ -2106,14 +2109,15 @@ fn switch_workspace(
     let repository = open(&context.store_root)?;
     let _operation =
         rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &repository)?;
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
     runtime()?.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &repository, &mut context.workspace)?;
+    selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
     ensure_workspace_clean_locked(&context.root, &repository, &context.workspace)?;
     let (label, resolved) = match to {
         SwitchTo::Label { label, frontier } => {
@@ -2129,6 +2133,7 @@ fn switch_workspace(
     let view = resolved.effective_view();
     runtime()?.block_on(materialization::materialize_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
         resolved.head,
@@ -2184,15 +2189,16 @@ fn refresh_workspace(
         let repository = open(&context.store_root)?;
         let _operation =
             rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &repository)?;
-        let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-        context.workspace = WorkspaceMetadata::read(&context.root)?;
+        let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+        context.workspace = lock.read_metadata(&context.root)?;
         let runtime = runtime()?;
         runtime.block_on(materialization::recover_locked(
             &context.root,
+            &lock,
             &repository,
             &mut context.workspace,
         ))?;
-        selection_recovery::recover(&context.root, &repository, &mut context.workspace)?;
+        selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
         let label = context.workspace.followed_label("refresh")?.to_owned();
         let listed = runtime.block_on(frontier_service::list(&repository, &label))?;
         let effective = context.workspace.effective_view();
@@ -2241,15 +2247,16 @@ fn integrate_workspace(
     let repository = open(&context.store_root)?;
     let _operation =
         rewrite_transaction::StoreOperationGuard::acquire(&context.store_root, &repository)?;
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
     let runtime = runtime()?;
     runtime.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
     ))?;
-    selection_recovery::recover(&context.root, &repository, &mut context.workspace)?;
+    selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
     ensure_workspace_clean_locked(&context.root, &repository, &context.workspace)?;
 
     let label = context.workspace.followed_label(command)?.to_owned();
@@ -2325,6 +2332,7 @@ fn integrate_workspace(
         let tree = runtime.block_on(reader.view(view))?.tree;
         runtime.block_on(materialization::materialize_locked(
             &context.root,
+            &lock,
             &repository,
             &mut context.workspace,
             moved.head,
@@ -2406,6 +2414,7 @@ fn integrate_workspace(
     };
     let materialized = runtime.block_on(materialization::materialize_locked(
         &context.root,
+        &lock,
         &repository,
         &mut context.workspace,
         head,
@@ -3801,14 +3810,15 @@ fn move_label_for_publish(
     repository: &wheat_client::local::LocalRepository,
     force: bool,
 ) -> Result<label_service::MovedLabel> {
-    let _lock = materialization::WorkspaceLock::acquire(&context.root)?;
-    let mut workspace = WorkspaceMetadata::read(&context.root)?;
+    let lock = materialization::WorkspaceLock::acquire(&context.root)?;
+    let mut workspace = lock.read_metadata(&context.root)?;
     runtime()?.block_on(materialization::recover_locked(
         &context.root,
+        &lock,
         repository,
         &mut workspace,
     ))?;
-    selection_recovery::recover(&context.root, repository, &mut workspace)?;
+    selection_recovery::recover(&context.root, &lock, repository, &mut workspace)?;
     let label = workspace
         .followed_label("publish --force-label")?
         .to_owned();

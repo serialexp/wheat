@@ -99,11 +99,12 @@ pub fn scan(
     filter: &TreePathFilter,
     ids: ContentIds,
 ) -> Result<WorkspaceScan> {
-    let _lock = crate::materialization::WorkspaceLock::acquire(workspace_root)?;
+    let lock = crate::materialization::WorkspaceLock::acquire(workspace_root)?;
     let runtime = crate::local::runtime()?;
     let mut workspace = workspace.clone();
     runtime.block_on(crate::materialization::recover_locked(
         workspace_root,
+        &lock,
         repository,
         &mut workspace,
     ))?;
