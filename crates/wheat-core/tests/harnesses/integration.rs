@@ -47,3 +47,5 @@ mod store_records;
 mod test_binaries;
 #[path = "../workflow.rs"]
 mod workflow;
+#[path = "../workspace_path_io.rs"]
+mod workspace_path_io;

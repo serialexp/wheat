@@ -1,0 +1,808 @@
+//! Second macOS workspace review, class 1: path I/O must stay at an OS boundary.
+//!
+//! This is a source guard, not Rust type or macro resolution. Sensitive import
+//! aliases, glob imports, and reexports are rejected at their declaration, even
+//! if unused. Method names shared with safe APIs are checked conservatively and
+//! disambiguated in the inventory. Descriptor I/O is encouraged, not forbidden.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::{
+    Meta, Token,
+    parse::Parser as _,
+    punctuated::Punctuated,
+    spanned::Spanned as _,
+    visit::{self, Visit},
+};
+
+const CRATES: &[&str] = &["wheat-client", "wheat-ignore", "wheat-store"];
+const INVENTORY: &str = include_str!("workspace_path_io.tsv");
+const RAW_REEXPORT: &str = "raw path I/O reexport (export a boundary API instead)";
+const TEST_MODULE: &str = "wheat-store/src/packed/catalog_tests.rs";
+// Use the exact expression and enclosing scope as the key, and consume one
+// occurrence at a time. A neighboring call (even a duplicate) is not exempt.
+type Inventory<'a> = BTreeMap<&'a str, BTreeMap<&'a str, BTreeMap<&'a str, usize>>>;
+
+fn backend(file: &str) -> bool {
+    // Client syscall boundary (including the OS-specific descriptor-to-path shim).
+    // Store backend walks from an OS root/CWD with nofollow, then takes leaf names
+    // relative to held handles. durability.rs is deliberately *not* exempt: it
+    // also takes ordinary paths for trusted store/private-stage operations.
+    matches!(
+        file,
+        "wheat-client/src/sys.rs" | "wheat-store/src/directory_fs.rs"
+    ) || file.starts_with("wheat-client/src/sys/")
+}
+
+#[test]
+fn production_path_io_requires_an_explicit_boundary() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for krate in CRATES {
+        collect_sources(&crates.join(krate).join("src"), &mut files);
+        let build = crates.join(krate).join("build.rs");
+        if build.is_file() {
+            files.push(build);
+        }
+    }
+    files.sort();
+    assert!(files.len() > 100, "only found {} files", files.len());
+    // Do not silently keep skipping this file if its declaration becomes production.
+    let parent = fs::read_to_string(crates.join("wheat-store/src/packed/mod.rs")).unwrap();
+    let declaration = syn::parse_file(&parent).unwrap();
+    assert!(declaration.items.iter().any(|item| matches!(item, syn::Item::Mod(module)
+        if module.ident == "catalog_tests" && module.content.is_none() && test_only(&module.attrs))));
+
+    let mut allowed = Inventory::new();
+    let mut reason = None;
+    for line in INVENTORY.lines().filter(|line| !line.is_empty()) {
+        if let Some(comment) = line.strip_prefix("# ") {
+            reason = Some(comment);
+            continue;
+        }
+        let mut columns = line.splitn(3, '\t');
+        let (Some(file), Some(scope), Some(call)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            panic!("invalid path I/O inventory row: {line}");
+        };
+        assert!(
+            reason.is_some_and(|text| !text.trim().is_empty())
+                && CRATES.iter().any(|krate| file
+                    .split_once('/')
+                    .is_some_and(|(owner, _)| owner == *krate))
+                && !scope.is_empty()
+                && !call.is_empty(),
+            "invalid path I/O inventory row: {line}"
+        );
+        *allowed
+            .entry(file)
+            .or_insert_with(BTreeMap::new)
+            .entry(scope)
+            .or_insert_with(BTreeMap::new)
+            .entry(call)
+            .or_insert(0_usize) += 1;
+    }
+
+    let mut unexpected = String::new();
+    for path in files {
+        let file = path
+            .strip_prefix(&crates)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        if file == TEST_MODULE {
+            continue;
+        }
+        let in_backend = backend(&file);
+        let source = fs::read_to_string(&path).unwrap();
+        for hit in scan(&file, &source) {
+            // Backend implementations can use raw APIs, but cannot reexport
+            // them and thereby make a new raw path API available to callers.
+            if in_backend && hit.kind != RAW_REEXPORT {
+                continue;
+            }
+            if !consume_allowance(&mut allowed, &file, &hit) {
+                writeln!(
+                    unexpected,
+                    "crates/{file}:{}: {}\t{}\t{}\t{}",
+                    hit.line, hit.kind, file, hit.scope, hit.code
+                )
+                .unwrap();
+            }
+        }
+    }
+    for (file, scopes) in allowed {
+        for (scope, calls) in scopes {
+            for (call, count) in calls {
+                if count != 0 {
+                    writeln!(
+                        unexpected,
+                        "stale allowance ({count})\t{file}\t{scope}\t{call}"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "path I/O outside an approved OS boundary:\n{unexpected}"
+    );
+}
+
+fn consume_allowance(allowed: &mut Inventory<'_>, file: &str, hit: &Hit) -> bool {
+    let count = allowed
+        .get_mut(file)
+        .and_then(|scopes| scopes.get_mut(hit.scope.as_str()))
+        .and_then(|calls| calls.get_mut(hit.code.as_str()));
+    if let Some(count) = count.filter(|count| **count > 0) {
+        *count -= 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn collect_sources(directory: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_sources(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Hit {
+    scope: String,
+    line: usize,
+    code: String,
+    kind: &'static str,
+}
+
+fn scan(file: &str, source: &str) -> Vec<Hit> {
+    let ast = syn::parse_file(source).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let mut scanner = Scanner {
+        source,
+        scope: Vec::new(),
+        hits: Vec::new(),
+    };
+    if !test_only(&ast.attrs) {
+        scanner.visit_file(&ast);
+    }
+    scanner.hits
+}
+
+struct Scanner<'a> {
+    source: &'a str,
+    scope: Vec<String>,
+    hits: Vec<Hit>,
+}
+
+impl Scanner<'_> {
+    fn record(&mut self, span: Span, kind: &'static str) {
+        let snippet = &self.source[span.byte_range()];
+        // Ignore formatting-only changes to the inventory, preserving literal
+        // whitespace inside each line rather than normalizing all whitespace.
+        let code = snippet.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        self.hits.push(Hit {
+            scope: if self.scope.is_empty() {
+                "<module>".into()
+            } else {
+                self.scope.join("::")
+            },
+            line: span.start().line,
+            code,
+            kind,
+        });
+    }
+
+    fn in_scope(&mut self, name: String, f: impl FnOnce(&mut Self)) {
+        self.scope.push(name);
+        f(self);
+        self.scope.pop();
+    }
+
+    fn check_import(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, reexport: bool) {
+        use syn::UseTree::*;
+        match tree {
+            Path(part) => {
+                prefix.push(ident(&part.ident));
+                self.check_import(&part.tree, prefix, reexport);
+                prefix.pop();
+            }
+            Group(group) => {
+                for item in &group.items {
+                    self.check_import(item, prefix, reexport);
+                }
+            }
+            Name(name) => {
+                self.import_leaf(prefix, &ident(&name.ident), false, reexport, name.span())
+            }
+            Rename(rename) => {
+                self.import_leaf(prefix, &ident(&rename.ident), true, reexport, rename.span())
+            }
+            Glob(glob) => self.import_leaf(prefix, "*", true, reexport, glob.span()),
+        }
+    }
+
+    fn import_leaf(
+        &mut self,
+        prefix: &mut Vec<String>,
+        leaf: &str,
+        obscured: bool,
+        reexport: bool,
+        span: Span,
+    ) {
+        if leaf != "self" {
+            prefix.push(leaf.to_owned());
+        }
+        // Reject importing the operated-on function itself (even unaliased).
+        // For a module or type, permit transparent imports, e.g. `use std::fs`
+        // or `use tokio::fs::File`, whose operations remain visible below.
+        let parts = prefix.iter().map(String::as_str).collect::<Vec<_>>();
+        if path_operation(&parts).is_some() || ((obscured || reexport) && sensitive_import(&parts))
+        {
+            self.record(
+                span,
+                if reexport {
+                    RAW_REEXPORT
+                } else {
+                    "path I/O import (use the boundary, not an alias)"
+                },
+            );
+        }
+        if leaf != "self" {
+            prefix.pop();
+        }
+    }
+
+    fn check_macro_tokens(&mut self, tokens: TokenStream) {
+        // Standard macros usually contain expressions. Visit those normally;
+        // unknown macro grammars (including macro_rules definitions) still get a
+        // conservative lexical check instead of becoming an unchecked escape hatch.
+        if let Ok(args) =
+            Punctuated::<syn::Expr, Token![,]>::parse_terminated.parse2(tokens.clone())
+        {
+            for arg in &args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        let tokens = tokens.into_iter().collect::<Vec<_>>();
+        let mut cursor = 0;
+        while let Some(token) = tokens.get(cursor) {
+            if let TokenTree::Group(group) = token {
+                self.check_macro_tokens(group.stream());
+            } else if let TokenTree::Ident(first) = token {
+                if first == "use"
+                    && let Some(terminator) = tokens[cursor..].iter().position(
+                        |token| matches!(token, TokenTree::Punct(punct) if punct.as_char() == ';'),
+                    )
+                    && let Ok(import) = syn::parse2::<syn::ItemUse>(
+                        tokens[cursor..=cursor + terminator]
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    )
+                {
+                    self.visit_item_use(&import);
+                    cursor += terminator + 1;
+                    continue;
+                }
+                let mut end = cursor;
+                let mut names = vec![ident(first)];
+                while let [
+                    TokenTree::Punct(a),
+                    TokenTree::Punct(b),
+                    TokenTree::Ident(name),
+                    ..,
+                ] = &tokens[end + 1..]
+                {
+                    if a.as_char() != ':' || b.as_char() != ':' {
+                        break;
+                    }
+                    names.push(ident(name));
+                    end += 3;
+                }
+                let parts = names.iter().map(String::as_str).collect::<Vec<_>>();
+                if let Some(kind) = path_operation(&parts) {
+                    self.record(
+                        token
+                            .span()
+                            .join(tokens[end].span())
+                            .unwrap_or(token.span()),
+                        kind,
+                    );
+                }
+                if cursor > 0
+                    && matches!(&tokens[cursor - 1], TokenTree::Punct(dot) if dot.as_char() == '.')
+                    && matches!(tokens.get(cursor + 1), Some(TokenTree::Group(args)) if args.delimiter() == proc_macro2::Delimiter::Parenthesis && method_operation(&names[0], if args.stream().is_empty() { 0 } else { 1 }))
+                {
+                    self.record(token.span(), "possible path I/O method in macro");
+                }
+                cursor = end;
+            }
+            cursor += 1;
+        }
+    }
+}
+
+fn ident(value: &proc_macro2::Ident) -> String {
+    let value = value.to_string();
+    value.strip_prefix("r#").unwrap_or(&value).to_owned()
+}
+
+fn path_method(name: &str) -> bool {
+    matches!(
+        name,
+        "exists"
+            | "try_exists"
+            | "metadata"
+            | "symlink_metadata"
+            | "canonicalize"
+            | "is_dir"
+            | "is_file"
+            | "is_symlink"
+            | "read_dir"
+            | "read_link"
+    )
+}
+
+fn method_operation(name: &str, argc: usize) -> bool {
+    (argc == 0 && path_method(name))
+        || (argc == 1 && matches!(name, "open" | "create"))
+        || matches!(name, "backup" | "restore")
+}
+
+fn sensitive_import(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        [
+            "std" | "tokio" | "rusqlite" | "libsqlite3_sys" | "os" | "unix" | "windows",
+            "*"
+        ] | ["std" | "tokio" | "rusqlite" | "libsqlite3_sys"]
+            | [.., "os" | "unix" | "windows" | "fs" | "path" | "ffi"]
+            | [.., "os" | "unix" | "windows" | "fs" | "path" | "ffi", "*"]
+            | [
+                ..,
+                "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"
+            ]
+    )
+}
+
+fn path_operation(parts: &[&str]) -> Option<&'static str> {
+    let last = *parts.last()?;
+    // When an operation can be obscured, its import is rejected at the source.
+    // These prefixes cover transparent std/tokio imports and qualified paths.
+    if matches!(parts, [.., "fs", _]) && last.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+        return Some("filesystem path API");
+    }
+    let [.., owner, _] = parts else { return None };
+    if (owner == &"File" && (last.starts_with("open") || last.starts_with("create")))
+        || (owner == &"OpenOptions" && last == "open")
+        || (owner == &"DirBuilder" && last == "create")
+        || (matches!(*owner, "Path" | "PathBuf") && path_method(last))
+    {
+        return Some("filesystem path API");
+    }
+    if (owner == &"Connection"
+        && matches!(
+            last,
+            "open" | "open_with_flags" | "open_with_flags_and_vfs" | "backup" | "restore"
+        ))
+        || (matches!(parts, [.., "ffi" | "rusqlite" | "libsqlite3_sys", _])
+            && matches!(last, "sqlite3_open" | "sqlite3_open_v2" | "sqlite3_open16"))
+    {
+        return Some("SQLite pathname boundary");
+    }
+    None
+}
+
+// Evaluates only what is knowable with test=false. In particular `any(test,
+// macos)` is not test-only, and `not(test)` must be checked in production.
+fn cfg_without_test(meta: &Meta) -> Option<bool> {
+    match meta {
+        Meta::Path(path) if path.is_ident("test") => Some(false),
+        Meta::List(list) => {
+            let args = list
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()?;
+            if list.path.is_ident("not") && args.len() == 1 {
+                return Some(!cfg_without_test(args.first()?)?);
+            }
+            let all = list.path.is_ident("all");
+            if all || list.path.is_ident("any") {
+                let mut unknown = false;
+                for arg in &args {
+                    match cfg_without_test(arg) {
+                        Some(value) if value != all => return Some(value),
+                        None => unknown = true,
+                        _ => (),
+                    }
+                }
+                return (!unknown).then_some(all);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("test")
+            || (attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<Meta>()
+                    .ok()
+                    .and_then(|m| cfg_without_test(&m))
+                    == Some(false))
+    })
+}
+
+impl<'ast> Visit<'ast> for Scanner<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.ident.to_string(), |s| visit::visit_item_mod(s, item));
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            let label = match item.self_ty.as_ref() {
+                syn::Type::Path(ty) => ty.path.segments.last().unwrap().ident.to_string(),
+                _ => "<impl>".to_owned(),
+            };
+            self.in_scope(label, |s| visit::visit_item_impl(s, item));
+        }
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.ident.to_string(), |s| visit::visit_item_trait(s, item));
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.sig.ident.to_string(), |s| {
+                visit::visit_item_fn(s, item)
+            });
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.sig.ident.to_string(), |s| {
+                visit::visit_impl_item_fn(s, item)
+            });
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.sig.ident.to_string(), |s| {
+                visit::visit_trait_item_fn(s, item)
+            });
+        }
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.ident.to_string(), |s| visit::visit_item_const(s, item));
+        }
+    }
+
+    fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+        if !test_only(&item.attrs) {
+            self.in_scope(item.ident.to_string(), |s| {
+                visit::visit_item_static(s, item)
+            });
+        }
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if !test_only(&item.attrs) {
+            self.check_import(
+                &item.tree,
+                &mut Vec::new(),
+                !matches!(item.vis, syn::Visibility::Inherited),
+            );
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        if !test_only(&item.attrs)
+            && item.rename.is_some()
+            && sensitive_import(&[&ident(&item.ident)])
+        {
+            self.record(item.span(), "path I/O crate alias");
+        }
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if !test_only(&item.attrs)
+            && let syn::Type::Path(ty) = &*item.ty
+        {
+            let names = ty
+                .path
+                .segments
+                .iter()
+                .map(|part| ident(&part.ident))
+                .collect::<Vec<_>>();
+            let parts = names.iter().map(String::as_str).collect::<Vec<_>>();
+            if matches!(
+                parts.last(),
+                Some(&("File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"))
+            ) && sensitive_import(&parts)
+            {
+                self.record(item.span(), "path I/O type alias");
+            }
+        }
+    }
+
+    fn visit_local(&mut self, item: &'ast syn::Local) {
+        if !test_only(&item.attrs) {
+            visit::visit_local(self, item);
+        }
+    }
+
+    fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
+        if !test_only(&item.attrs) {
+            visit::visit_stmt_macro(self, item);
+        }
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_macro(self, item);
+        }
+    }
+
+    fn visit_expr_block(&mut self, expr: &'ast syn::ExprBlock) {
+        if !test_only(&expr.attrs) {
+            visit::visit_expr_block(self, expr);
+        }
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        if !test_only(&expr.attrs) {
+            visit::visit_expr_if(self, expr);
+        }
+    }
+
+    fn visit_expr_call(&mut self, expr: &'ast syn::ExprCall) {
+        if !test_only(&expr.attrs) {
+            if let Some(kind) = callee_operation(&expr.func) {
+                self.record(expr.span(), kind);
+                for arg in &expr.args {
+                    self.visit_expr(arg);
+                }
+            } else {
+                visit::visit_expr_call(self, expr);
+            }
+        }
+    }
+
+    fn visit_expr_macro(&mut self, expr: &'ast syn::ExprMacro) {
+        if !test_only(&expr.attrs) {
+            visit::visit_expr_macro(self, expr);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if !test_only(&call.attrs) {
+            if method_operation(&ident(&call.method), call.args.len())
+                && !(call.method == "create"
+                    && matches!(
+                        call.args.first(),
+                        Some(syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Bool(_),
+                            ..
+                        }))
+                    ))
+            {
+                self.record(call.span(), "possible path I/O method");
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if !test_only(&expr.attrs)
+            && let Some(kind) = expr_path_operation(expr)
+        {
+            self.record(expr.span(), kind);
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.check_macro_tokens(mac.tokens.clone());
+    }
+}
+fn expr_path_operation(expr: &syn::ExprPath) -> Option<&'static str> {
+    let mut names = Vec::new();
+    if let Some(qself) = &expr.qself
+        && let syn::Type::Path(ty) = qself.ty.as_ref()
+    {
+        names.extend(ty.path.segments.iter().map(|segment| ident(&segment.ident)));
+    }
+    names.extend(
+        expr.path
+            .segments
+            .iter()
+            .skip(expr.qself.as_ref().map_or(0, |q| q.position))
+            .map(|segment| ident(&segment.ident)),
+    );
+    path_operation(&names.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn callee_operation(expr: &syn::Expr) -> Option<&'static str> {
+    match expr {
+        syn::Expr::Path(path) => expr_path_operation(path),
+        syn::Expr::Paren(paren) => callee_operation(&paren.expr),
+        syn::Expr::Group(group) => callee_operation(&group.expr),
+        _ => None,
+    }
+}
+
+#[test]
+fn recognizes_qualified_free_functions_builders_and_path_methods() {
+    let cases = [
+        "::std::fs::copy(from, to)?",
+        "tokio::fs::remove_file(path).await?",
+        "std::os::unix::fs::symlink(from, to)?",
+        "fs::File::create_new(path)?",
+        "<fs::File>::open(path)?",
+        "(fs::File::open)(path)?",
+        "File::open(path)?",
+        "OpenOptions::new().read(true).open(path)?",
+        "File::options().write(true).open(path)?",
+        "options.open(path)?",
+        "OpenOptions::open(&options, path)?",
+        "std::fs::DirBuilder::new().recursive(true).create(path)?",
+        "std::fs::DirBuilder::create(&builder, path)?",
+        "assert!(path.exists())",
+        "assert!(path.try_exists()?)",
+        "path.metadata()?",
+        "path.symlink_metadata()?",
+        "path.canonicalize()?",
+        "path.is_dir()",
+        "path.is_file()",
+        "path.is_symlink()",
+        "path.read_dir()?",
+        "path.read_link()?",
+        "std::path::Path::exists(path)",
+        "PathBuf::read_dir(path)",
+        "Path::exists",
+        "Connection::open_with_flags(path, flags)?",
+        "rusqlite::Connection::open_with_flags_and_vfs(path, flags, vfs)?",
+        "rusqlite::ffi::sqlite3_open_v2(path, out, flags, vfs)",
+    ];
+    for case in cases {
+        let hits = scan("fixture.rs", &format!("fn example() {{ {case}; }}"));
+        assert_eq!(hits.len(), 1, "{case}: {hits:?}");
+    }
+    let hits = scan(
+        "fixture.rs",
+        "fn example() { let _ = \"🦀\"; std::fs::read(p)?; }",
+    );
+    assert_eq!(hits[0].code, "std::fs::read(p)");
+}
+
+#[test]
+fn rejects_aliases_at_their_declaration_even_before_calls() {
+    for (case, hit) in [
+        (
+            "use ::std::{fs::{self as disk, File as Handle, OpenOptions as Build}};",
+            3,
+        ),
+        (
+            "use tokio::{self as runtime, fs::{read as slurp, File as AsyncFile}};",
+            3,
+        ),
+        ("use std::fs::{self, read}; use fs::rename as mv;", 2),
+        ("use std::fs::*;", 1),
+        ("use std::{self as platform, fs::{self as f}};", 2),
+        ("use self::File as Local;", 1),
+        ("use self::fs as disk;", 1),
+        ("use super::fs::{read as get, *};", 2),
+        ("use crate::ffi::sqlite3_open_v2 as raw_open;", 1),
+        ("use os::unix::fs as unix_fs;", 1),
+        (
+            "macro_rules! alias { () => {{ use std::fs as data; data::read(path); }}; }",
+            1,
+        ),
+        ("use std::{path as p, path::PathBuf as Location};", 2),
+        ("use std::os::unix::{self as u, fs as unix_fs};", 2),
+        ("pub(crate) use std::fs::File;", 1),
+        ("extern crate std as platform;", 1),
+        ("type Build = std::fs::OpenOptions;", 1),
+        ("use rusqlite::{Connection as Db, ffi as c};", 2),
+        ("type Db = rusqlite::Connection;", 1),
+        ("use libsqlite3_sys::sqlite3_open as raw_open;", 1),
+        (
+            "mod platform { pub use std::fs as disk; } use platform::disk as other;",
+            1,
+        ),
+        (
+            "fn example() { use tokio::fs::File as AsyncFile; AsyncFile::open(path); }",
+            1,
+        ),
+    ] {
+        assert_eq!(scan("fixture.rs", case).len(), hit, "{case}");
+    }
+}
+
+#[test]
+fn keeps_platform_production_and_ignores_test_code_and_safe_calls() {
+    let source = r#"
+        use std::{fs::{self, File, OpenOptions}, os::unix::fs::MetadataExt as _};
+        use rusqlite::Connection;
+        #[cfg(all(test, unix))] mod helper { fn temp() { std::fs::create_dir(path); } }
+        #[cfg(test)] use std::fs::read;
+        #[cfg(not(test))] fn production() { fs::read(path)?; }
+        #[cfg(any(test, target_os = "macos"))] fn also_production() { path.exists(); }
+        fn safe() {
+            #[cfg(test)] let bytes = fs::read(path)?;
+            #[cfg(test)] { fs::write(path, bytes)?; }
+            #[cfg(test)] assert!(path.exists());
+            let _ = File::from(fd);
+            let _ = options.create(true).truncate(true);
+            let _ = fs::File::metadata(&file);
+            let _ = fd.sync_all();
+            let _ = Path::new("literal").join("name");
+            let _ = Connection::open_in_memory();
+            let _ = statement.exists(params![key]);
+            let _ = std::io::Read::read(&mut fd, &mut bytes);
+        }
+    "#;
+    let hits = scan("fixture.rs", source);
+    assert_eq!(
+        hits.iter().map(|h| h.scope.as_str()).collect::<Vec<_>>(),
+        ["production", "also_production"],
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn looks_inside_macro_bodies_and_argument_tokens() {
+    let hits = scan(
+        "fixture.rs",
+        r#"
+        macro_rules! some_io {
+            ($path:expr) => {{ std::fs::read($path)?; $path.exists(); }};
+        }
+        fn example() { assert_eq!(File::open(path)?.metadata()?.len(), 0); }
+    "#,
+    );
+    assert_eq!(hits.len(), 4, "{hits:?}");
+}
+#[test]
+fn exact_allowance_does_not_cover_duplicates_other_paths_or_scopes() {
+    let mut allowed = Inventory::from([(
+        "fixture.rs",
+        BTreeMap::from([("approved", BTreeMap::from([("fs::read(trusted)", 1)]))]),
+    )]);
+    let source = r#"
+        fn approved() { fs::read(other); fs::read(trusted); fs::read(trusted); }
+        fn unapproved() { fs::read(trusted); }
+    "#;
+    let hits = scan("fixture.rs", source);
+    let decisions: Vec<_> = hits
+        .iter()
+        .map(|hit| consume_allowance(&mut allowed, "fixture.rs", hit))
+        .collect();
+    assert_eq!(decisions, [false, true, false, false]);
+}
