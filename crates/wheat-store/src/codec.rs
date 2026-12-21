@@ -608,6 +608,14 @@ pub(crate) fn read_envelope_file_raw(
             return Err(CodecError::HardLimit.into());
         }
     }
+    Ok((header, read_envelope_stored_payload(reader, header)?))
+}
+
+/// Reads exactly the stored payload after the caller has checked the header's bounds.
+pub(crate) fn read_envelope_stored_payload(
+    reader: &mut impl Read,
+    header: EnvelopeHeader,
+) -> Result<Vec<u8>, EnvelopeFileError> {
     let stored_length = usize::try_from(header.stored_length)
         .map_err(|_| CodecError::Format("stored length does not fit this platform"))?;
     let mut stored = vec![0_u8; stored_length];
@@ -622,7 +630,7 @@ pub(crate) fn read_envelope_file_raw(
     if reader.read(&mut extra)? != 0 {
         return Err(EnvelopeFileError::Changed);
     }
-    Ok((header, stored))
+    Ok(stored)
 }
 
 /// Reads an envelope without allocating for its payload until the fixed header,
@@ -645,20 +653,7 @@ pub(crate) fn read_envelope_file(
     })?;
     let header = parse_envelope_header(&header_bytes)?;
     header.validate(physical_length, max)?;
-    let stored_length = usize::try_from(header.stored_length)
-        .map_err(|_| CodecError::Format("stored length does not fit this platform"))?;
-    let mut stored = vec![0_u8; stored_length];
-    reader.read_exact(&mut stored).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            EnvelopeFileError::Changed
-        } else {
-            EnvelopeFileError::Io(error)
-        }
-    })?;
-    let mut extra = [0_u8; 1];
-    if reader.read(&mut extra)? != 0 {
-        return Err(EnvelopeFileError::Changed);
-    }
+    let stored = read_envelope_stored_payload(reader, header)?;
     Ok(decode_envelope_payload(header, stored, max)?)
 }
 

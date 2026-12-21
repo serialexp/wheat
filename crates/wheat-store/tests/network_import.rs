@@ -2,7 +2,12 @@
 
 use crate::network_support;
 
-use std::{fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use network_support::{Built, Fixture, built, names as listing, publish_change};
 use uuid::Uuid;
@@ -69,6 +74,7 @@ async fn assert_holds(target: &Fixture, built: &Built, names: &[(Uuid, String)])
 async fn an_imported_network_keeps_its_ids_heads_and_content() {
     let (built, bundle, names) = exported().await;
     let target = Fixture::new();
+    let before = snapshot(&bundle);
 
     let imported = target
         .repositories
@@ -90,8 +96,9 @@ async fn an_imported_network_keeps_its_ids_heads_and_content() {
             .collect::<Vec<_>>()
     );
     assert_holds(&target, &built, &names).await;
-    // The bundle is read, not consumed, and the target holds nothing else.
-    assert!(bundle.join("bundle.manifest").is_file());
+    // Even on writable media, import must not create locks, update indexes,
+    // rewrite authority, or remove source entries.
+    assert_eq!(before, snapshot(&bundle));
     assert_eq!(names_of(&target), ["carol", "dave"]);
     assert_eq!(
         fs::read_dir(target.repositories.root().join("networks"))
@@ -136,10 +143,10 @@ async fn a_long_blob_moves_through_a_bundle_as_chunks() {
         .unwrap();
     assert_eq!(manifest.content_count, 1);
     assert_eq!(manifest.content_bytes, long.len() as u64);
-    let held = wheat_store::PackedObjectStore::open(wheat_store::bundle_content_directory(&bundle))
-        .unwrap();
-    assert!(held.content_store().chunk_manifest(id).unwrap().is_some());
-    held.close().unwrap();
+    let loose = wheat_store::bundle_content_directory(&bundle).join("loose-content");
+    let hex = id.to_string();
+    assert!(loose.join(&hex[..2]).join(&hex[2..]).is_file());
+    let before = snapshot(&bundle);
 
     let target = Fixture::new();
     let names = [(placed.location.repository, "carol/long".to_owned())];
@@ -151,6 +158,90 @@ async fn a_long_blob_moves_through_a_bundle_as_chunks() {
     let content = target.content.content_store();
     assert!(content.chunk_manifest(id).unwrap().is_some());
     assert!(content.get(id).unwrap() == long);
+    assert_eq!(before, snapshot(&bundle));
+}
+
+#[tokio::test]
+async fn a_bundle_can_mix_compressed_packed_and_loose_records() {
+    let mut source = Fixture::new();
+    let placed = source
+        .repositories
+        .create_empty("alice/mixed", "main")
+        .await
+        .unwrap();
+    let network = source.repositories.network(placed.location.network);
+    let packed = vec![b'p'; 32 << 10];
+    let loose = vec![b'l'; 256 << 10];
+    let base = source.base;
+    let view = source
+        .add(
+            &network,
+            placed.location.repository,
+            base,
+            "packed",
+            &packed,
+        )
+        .await;
+    source
+        .add(&network, placed.location.repository, view, "loose", &loose)
+        .await;
+    let bundle = source.root().join("bundle");
+    source
+        .repositories
+        .export_network(placed.location.network, &bundle)
+        .unwrap()
+        .finish(&source.content.content_store())
+        .await
+        .unwrap();
+    let before = snapshot(&bundle);
+    let target = Fixture::new();
+    let content = target.content.content_store();
+    let names = [(placed.location.repository, "carol/mixed".to_owned())];
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+    assert_eq!(content.get(ContentId::of(&packed)).unwrap(), packed);
+    assert_eq!(content.get(ContentId::of(&loose)).unwrap(), loose);
+    assert_eq!(before, snapshot(&bundle));
+}
+
+// Include directory entries and modification times as well as leaf bytes. Read
+// access times are intentionally omitted, since the filesystem may advance them.
+#[derive(Debug, Eq, PartialEq)]
+enum SourceEntry {
+    Directory(SystemTime),
+    File(SystemTime, [u8; 32]),
+    Symlink(PathBuf),
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, SourceEntry> {
+    fn walk(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, SourceEntry>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let metadata = entry.metadata().unwrap();
+            let kind = if metadata.is_symlink() {
+                SourceEntry::Symlink(fs::read_link(&path).unwrap())
+            } else if metadata.is_dir() {
+                walk(root, &path, entries);
+                SourceEntry::Directory(metadata.modified().unwrap())
+            } else {
+                SourceEntry::File(
+                    metadata.modified().unwrap(),
+                    *blake3::hash(&fs::read(&path).unwrap()).as_bytes(),
+                )
+            };
+            entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), kind);
+        }
+    }
+    let mut entries = BTreeMap::from([(
+        PathBuf::new(),
+        SourceEntry::Directory(root.metadata().unwrap().modified().unwrap()),
+    )]);
+    walk(root, root, &mut entries);
+    entries
 }
 
 fn names_of(target: &Fixture) -> Vec<String> {
@@ -296,7 +387,12 @@ async fn import_rejects_names_whose_lock_paths_alias() {
         .import_network(&bundle, &names, &target.content.content_store())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("aliases"), "{error}");
+    assert!(
+        matches!(&error, ImportError::AliasedName(name) if name == &names[0].1),
+        "{error:?}"
+    );
+    assert!(first.is_file());
+    assert!(second.is_file());
     assert!(
         !target
             .repositories
@@ -616,8 +712,10 @@ async fn a_damaged_bundle_is_refused_and_leaves_nothing() {
     .unwrap();
     assert!(!placed());
 
-    // Content the bundle lacks.
+    // The content store lacks its authority. Never initialize an empty one in
+    // place of the missing store and never publish the network.
     fs::remove_dir_all(bundle.join("content")).unwrap();
+    let before = snapshot(&bundle);
     let error = target
         .repositories
         .import_network(&bundle, &names, &content)
@@ -627,11 +725,196 @@ async fn a_damaged_bundle_is_refused_and_leaves_nothing() {
         matches!(error, ImportError::Bundle(BundleError::MissingContent(id)) if built.contents.contains(&id)),
         "{error:?}"
     );
+    assert_eq!(before, snapshot(&bundle));
     assert!(!placed());
     assert_eq!(
         listing(&target.repositories.root().join("names/carol")),
         Vec::<String>::new()
     );
+}
+
+#[tokio::test]
+async fn refuses_corrupt_or_unfinished_bundle_content_authority_without_recovery() {
+    use std::io::Write as _;
+
+    let (built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let content = target.content.content_store();
+    let packed = wheat_store::bundle_content_directory(&bundle).join("packed");
+    let active = packed.join("active.segment");
+    let head = packed.join("catalog.head");
+    let snapshot_path = fs::read_dir(packed.join("catalog"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let segment = fs::read_dir(packed.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for (path, append, remove) in [
+        (&active, true, false),
+        (&head, false, true),
+        (&snapshot_path, true, false),
+        (&segment, false, false),
+    ] {
+        let original = fs::read(path).unwrap();
+        if remove {
+            fs::remove_file(path).unwrap();
+        } else if append {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(b"interrupted")
+                .unwrap();
+        } else {
+            let mut corrupt = original.clone();
+            corrupt[16] ^= 1;
+            fs::write(path, corrupt).unwrap();
+        }
+        let before = snapshot(&bundle);
+        let error = target
+            .repositories
+            .import_network(&bundle, &names, &content)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ImportError::Objects(_)),
+            "{}: {error:?}",
+            path.display()
+        );
+        assert_eq!(before, snapshot(&bundle));
+        assert!(
+            !target
+                .repositories
+                .network(built.network_id)
+                .root()
+                .exists()
+        );
+        for (_, name) in &names {
+            assert!(target.repositories.locate(name).unwrap().is_none());
+        }
+        fs::write(path, original).unwrap();
+    }
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_bundle_symlinks_even_to_unchanged_source_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let (built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let manifest = read_bundle_manifest(&bundle).unwrap();
+    let content = wheat_store::bundle_content_directory(&bundle);
+    let packed = content.join("packed");
+    let segment = fs::read_dir(packed.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let moved = built.fixture.root().join("moved");
+    for entry in [
+        bundle.clone(),
+        bundle.join("bundle.manifest"),
+        bundle.join("content.list"),
+        bundle.join("content.list/000000"),
+        bundle_structure_directory(&bundle).join(&manifest.files[0].path),
+        content,
+        packed.join("active.segment"),
+        packed.join("catalog.head"),
+        packed.join("segments"),
+        segment,
+    ] {
+        fs::rename(&entry, &moved).unwrap();
+        symlink(&moved, &entry).unwrap();
+        // Snapshot both trees when the displaced entry is a directory; a leaf
+        // symlink's target is separately compared as bytes.
+        let before = snapshot(built.fixture.root());
+        let result = target
+            .repositories
+            .import_network(&bundle, &names, &target.content.content_store())
+            .await;
+        assert!(result.is_err(), "followed {}", entry.display());
+        assert_eq!(before, snapshot(built.fixture.root()));
+        assert!(
+            !target
+                .repositories
+                .network(built.network_id)
+                .root()
+                .exists()
+        );
+        fs::remove_file(&entry).unwrap();
+        fs::rename(&moved, &entry).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_bundle_fifos_and_oversized_metadata() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _},
+    };
+
+    let (_built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let content = target.content.content_store();
+    let pack = wheat_store::bundle_content_directory(&bundle).join("packed");
+    for leaf in [
+        pack.join("catalog.head"),
+        bundle.join("content.list/000000"),
+        bundle.join("bundle.manifest"),
+    ] {
+        let original = fs::read(&leaf).unwrap();
+        fs::remove_file(&leaf).unwrap();
+        let name = CString::new(leaf.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is NUL-terminated and lives throughout the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let result = target
+            .repositories
+            .import_network(&bundle, &names, &content)
+            .await;
+        assert!(result.is_err(), "opened FIFO {}", leaf.display());
+        assert!(fs::symlink_metadata(&leaf).unwrap().file_type().is_fifo());
+        fs::remove_file(&leaf).unwrap();
+
+        let sparse = fs::File::create_new(&leaf).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let error = target
+            .repositories
+            .import_network(&bundle, &names, &content)
+            .await
+            .unwrap_err();
+        let inner = match error {
+            ImportError::Objects(wheat_store::ObjectStoreError::Io(error))
+            | ImportError::Bundle(BundleError::Io(error)) => error,
+            error => panic!("unexpected error for {}: {error:?}", leaf.display()),
+        };
+        assert_eq!(inner.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            inner.to_string().contains("size limit") || inner.to_string().contains("too large"),
+            "{}: {inner:?}",
+            leaf.display()
+        );
+        assert_eq!(sparse.metadata().unwrap().len(), 1 << 30);
+        fs::write(leaf, original).unwrap();
+    }
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

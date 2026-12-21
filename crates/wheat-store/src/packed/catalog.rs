@@ -52,13 +52,13 @@ const LOOKUP: &str = include_str!("catalog_sql/lookup.sql");
 const SCHEMA_VERSION: i64 = 7;
 const SEGMENT_SUFFIX: &str = ".segment";
 const CATALOG_SUFFIX: &str = ".catalog";
-const CATALOG_HEAD_FILE: &str = "catalog.head";
+pub(super) const CATALOG_HEAD_FILE: &str = "catalog.head";
 pub(super) const CATALOG_LOCK_FILE: &str = "catalog.lock";
 /// The locator index, with its `-wal` and `-shm` beside it.
 pub(super) const LOCATOR_FILE: &str = "catalog-locator.sqlite3";
 pub(super) const SEGMENTS_DIRECTORY: &str = "segments";
 pub(super) const CATALOGS_DIRECTORY: &str = "catalog";
-const ACTIVE_FILE: &str = "active.segment";
+pub(super) const ACTIVE_FILE: &str = "active.segment";
 /// Present while a catalog is open, under its lock: an open that finds it knows the
 /// last one did not end cleanly. It is never synced, so a power loss may take it
 /// with it; a process that crashed or was killed leaves it.
@@ -66,7 +66,7 @@ pub(crate) const SESSION_FILE: &str = "catalog.session";
 /// The fresh active segment `retire_active` builds before renaming it into place.
 pub(super) const NEXT_ACTIVE_FILE: &str = "active.segment.next";
 pub(super) const BULK_FILE_PREFIX: &str = "bulk-";
-const REPACK_INTENT_FILE: &str = "repack.intent";
+pub(super) const REPACK_INTENT_FILE: &str = "repack.intent";
 const DEFAULT_ACTIVE_TARGET_BYTES: u64 = super::active::ACTIVE_SEGMENT_TARGET_BYTES;
 
 #[derive(Debug, Error)]
@@ -1310,12 +1310,7 @@ impl PackedCatalog {
             .generation
             .map_or(Some(0), |value| value.checked_add(1))
             .ok_or(CatalogError::Corrupt("generation overflow"))?;
-        let segment_name = format!(
-            "{}-0-{}{}",
-            generation,
-            hex(&finalized.id.0),
-            SEGMENT_SUFFIX
-        );
+        let segment_name = sealed_segment_name(generation, 0, &finalized.id.0);
         let segment_path = self.segments.join(&segment_name);
         fs::rename(&finalized.path, &segment_path)?;
         let superseded = self.generation.zip(self.head);
@@ -3165,7 +3160,7 @@ fn publish_catalog_bytes(
     durability: Durability,
 ) -> Result<[u8; 32], CatalogError> {
     let digest = *blake3::hash(encoded).as_bytes();
-    let path = catalogs.join(format!("{}-{}.catalog", generation, hex(&digest)));
+    let path = catalogs.join(catalog_snapshot_name(generation, &digest));
     let mut temporary = NamedTempFile::new_in(root)?;
     temporary.write_all(encoded)?;
     durability.sync_file(temporary.as_file())?;
@@ -3223,10 +3218,16 @@ fn read_catalog_authority(
 
 /// A published segment's path relative to the store root.
 fn segment_source_path(generation: u64, sequence: u64, segment: &[u8; 32]) -> String {
-    format!(
-        "segments/{generation}-{sequence}-{}{SEGMENT_SUFFIX}",
-        hex(segment)
-    )
+    let name = sealed_segment_name(generation, sequence, segment);
+    format!("{SEGMENTS_DIRECTORY}/{name}")
+}
+
+pub(super) fn sealed_segment_name(generation: u64, sequence: u64, segment: &[u8; 32]) -> String {
+    format!("{generation}-{sequence}-{}{SEGMENT_SUFFIX}", hex(segment))
+}
+
+pub(super) fn catalog_snapshot_name(generation: u64, digest: &[u8; 32]) -> String {
+    format!("{generation}-{}{CATALOG_SUFFIX}", hex(digest))
 }
 
 fn authority_sources(snapshot: &PhysicalCatalogSnapshot) -> Vec<SealedSource> {
@@ -3257,7 +3258,7 @@ fn read_catalog_bytes(
     generation: u64,
     digest: [u8; 32],
 ) -> Result<Vec<u8>, CatalogError> {
-    let path = directory.join(format!("{}-{}{}", generation, hex(&digest), CATALOG_SUFFIX));
+    let path = directory.join(catalog_snapshot_name(generation, &digest));
     let encoded = fs::read(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             CatalogError::Corrupt("catalog head references missing record")

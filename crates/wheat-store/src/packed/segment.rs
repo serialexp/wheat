@@ -806,6 +806,10 @@ impl SegmentReader {
         })
     }
 
+    pub(super) fn into_file(self) -> File {
+        self.file
+    }
+
     pub(crate) fn id(&self) -> SegmentId {
         self.id
     }

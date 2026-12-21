@@ -557,20 +557,24 @@ wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	director
 wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	fs::create_dir_all(parent)
 # Creates the content listing directory only inside the owned private output stage.
 wheat-store/src/network_bundle.rs	copy_content	fs::create_dir(stage.join(CONTENT_LIST))
-# Read-only caller-supplied bundle input; the manifest is decoded and validated after reading. This is external input, not held-workspace I/O: this read does not promise containment against replacement of the supplied bundle tree.
+# Standalone read-only bundle inspection; the manifest is decoded after reading. Import uses held descriptors instead.
 wheat-store/src/network_bundle.rs	read_bundle_manifest	fs::read(bundle.join(MANIFEST))
-# Read-only bundle content chunk from the caller-supplied bundle; manifest/digest validation is separate. This is external input, not held-workspace I/O: this read does not promise containment against replacement of the supplied bundle tree.
+# Standalone read-only bundle inspection; the chunk digest is verified. Import uses held descriptors instead.
 wheat-store/src/network_bundle.rs	read_bundle_content_chunk	fs::read(&path)
-# Read-only payload read from a quiesced repository or a caller-supplied bundle; length and digest are checked by the caller. This is external input, not held-workspace I/O: this read does not promise containment against replacement of the supplied bundle tree.
+# Metadata on an already-open, no-follow bundle record descriptor; does not resolve a path.
+wheat-store/src/network_bundle.rs	read_bundle_record	file.metadata()
+# Read-only payload read from a quiesced repository; bundle import instead passes an already-open descriptor.
 wheat-store/src/network_bundle.rs	copy_hashed	File::open(source)
 # Payload create only inside the owned output or import stage; it cannot replace an existing file.
-wheat-store/src/network_bundle.rs	copy_hashed	File::create_new(target)
+wheat-store/src/network_bundle.rs	copy_opened_hashed	File::create_new(target)
 # Rehashes payload inside the owned stage after validation and before install.
 wheat-store/src/network_bundle.rs	hash_file	File::open(path)
 # Writes payload metadata only inside the owned stage; it cannot replace an existing file.
 wheat-store/src/network_bundle.rs	write_new	File::create_new(path)
 # Creates payload parents only inside the owned import stage, from already depth-checked relative paths.
 wheat-store/src/network_import.rs	copy_incoming	fs::create_dir_all(parent)
+# Metadata on an already-open, no-follow structure file descriptor; does not resolve a path.
+wheat-store/src/network_import.rs	copy_incoming	opened.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/active.rs	ActiveSegment::recover	file.metadata()
@@ -581,6 +585,13 @@ wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	file.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
 # Private bulk-segment temporary under the configured packed-store root.
 wheat-store/src/packed/bulk.rs	BulkSegment::create	OpenOptions::new() .read(true) .write(true) .create_new(true) .open(&path)
+# One operation-private scratch SQLite file with a generated name outside the source bundle.
+wheat-store/src/packed/bundle_source.rs	Scratch::new	Connection::open(file.path())
+# Metadata on already-open, authenticated readers or no-follow file descriptors; does not resolve a path.
+wheat-store/src/packed/bundle_source.rs	BundleSource::index	reader.metadata()
+wheat-store/src/packed/bundle_source.rs	BundleSource::loose_header	file.metadata()
+wheat-store/src/packed/bundle_source.rs	open_segment	file.metadata()
+wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	directory.try_exists()
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	fs::create_dir_all(directory)

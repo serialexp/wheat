@@ -33,7 +33,7 @@ use wheat_core::{
     RepositoryStateId, VerifiedContent,
 };
 
-use crate::directory_fs::Directory;
+use crate::directory_fs::{Directory, PrivateFileMultipleLinks};
 
 use crate::{
     BundleError, CollectionError, ContentSetStore, ContentStore, ContentStoreError,
@@ -41,8 +41,12 @@ use crate::{
     PublicationError, PublicationStore, RepositoriesDirectory, RepositoriesDirectoryError,
     RepositoryDirectory, RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError,
     RepositoryReader, bundle_content_directory, bundle_structure_directory,
-    network_bundle::{COPY_BUFFER_BYTES, MANIFEST, Merged, copy_hashed, put_batch, remove_skipped},
-    read_bundle_content_chunk, read_bundle_manifest,
+    network_bundle::{
+        CONTENT, CONTENT_LIST, COPY_BUFFER_BYTES, MANIFEST, Merged, STRUCTURE, copy_hashed,
+        copy_opened_hashed, put_batch, read_bundle_content_chunk_at, read_bundle_manifest_at,
+        remove_skipped,
+    },
+    packed::bundle_source::BundleSource,
     repositories_directory::{
         HEAD_FILE, HEADS, NAMES, NETWORKS, network_has_head, optional_child, read_location_at,
         write_location,
@@ -144,6 +148,7 @@ enum Feed<'a> {
     /// The bundle's content list, and the packed store beside it.
     Bundle {
         bundle: &'a Path,
+        directory: &'a Directory,
         manifest: &'a BundleManifestRecord,
     },
     /// What the repository's head reaches, in its own store.
@@ -166,7 +171,8 @@ impl RepositoriesDirectory {
     /// Every repository needs a name. Importing a network that is here is refused,
     /// unless an earlier import of it stopped before writing the names, or already
     /// wrote the same ones. Reads and writes are blocking: call it from a thread that
-    /// may block. The bundle's content store is opened, which writes its lock.
+    /// may block. The finalized bundle is opened read-only and must not change
+    /// during import. No lock or derived index is written to the bundle.
     pub async fn import_network(
         &self,
         bundle: &Path,
@@ -193,7 +199,8 @@ impl RepositoriesDirectory {
             limits.batch_bytes != 0 && limits.batch_blobs != 0,
             "import limits must be nonzero"
         );
-        let manifest = read_bundle_manifest(bundle)?;
+        let source = Directory::open(bundle)?;
+        let manifest = read_bundle_manifest_at(&source)?;
         let incoming = incoming_bundle(bundle, &manifest)?;
         self.place(
             incoming,
@@ -202,6 +209,7 @@ impl RepositoriesDirectory {
             limits,
             Feed::Bundle {
                 bundle,
+                directory: &source,
                 manifest: &manifest,
             },
         )
@@ -316,7 +324,12 @@ impl RepositoriesDirectory {
                 Some(networks),
             )?;
             let stage = NetworkDirectory::new(staged.verified_directory()?.root());
-            copy_incoming(&incoming.files, stage.root())?;
+            let structure = match &feed {
+                Feed::Bundle { directory, .. } => Some(directory.child(OsStr::new(STRUCTURE))?),
+                Feed::Directory(_) => None,
+            };
+            copy_incoming(&incoming.files, stage.root(), structure.as_ref())?;
+            drop(structure);
             for repository in &incoming.repositories {
                 if !network_has_head(staged.stage_handle(), *repository)? {
                     return Err(BundleError::Mismatch(stage.head(*repository)).into());
@@ -395,7 +408,17 @@ impl RepositoriesDirectory {
                 self.open_name_parent(root, &target.parent, false)?,
                 &target.parent,
                 target.repo,
-            )?;
+            )
+            .map_err(|error| match error {
+                RepositoryDirectoryError::Io(ref io)
+                    if io
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<PrivateFileMultipleLinks>()) =>
+                {
+                    ImportError::AliasedName(target.name.to_owned())
+                }
+                error => error.into(),
+            })?;
             #[cfg(unix)]
             if !identities.insert(lock.identity()?) {
                 return Err(ImportError::AliasedName(target.name.to_owned()));
@@ -598,14 +621,38 @@ fn network_path(path: &str, heads: &BTreeMap<PathBuf, Uuid>) -> Option<PathBuf> 
     (in_store || heads.contains_key(&relative)).then_some(relative)
 }
 
-fn copy_incoming(files: &[IncomingFile], stage: &Path) -> Result<(), ImportError> {
+fn copy_incoming(
+    files: &[IncomingFile],
+    stage: &Path,
+    structure: Option<&Directory>,
+) -> Result<(), ImportError> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
     for file in files {
         let target = stage.join(&file.to);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let digest = copy_hashed(&file.from, file.length, &target, &mut buffer)?;
+        let digest = if let Some(structure) = structure {
+            let leaf = file
+                .to
+                .file_name()
+                .expect("bundle structure path has a leaf");
+            let parents = file
+                .to
+                .parent()
+                .expect("bundle structure file has a parent");
+            let mut current = None;
+            for part in parents {
+                current = Some(current.as_ref().unwrap_or(structure).child(part)?);
+            }
+            let opened = current.as_ref().unwrap_or(structure).read_file(leaf)?;
+            if opened.metadata()?.len() != file.length {
+                return Err(BundleError::Mismatch(file.from.clone()).into());
+            }
+            copy_opened_hashed(opened, &file.from, file.length, &target, &mut buffer)?
+        } else {
+            copy_hashed(&file.from, file.length, &target, &mut buffer)?
+        };
         if file.digest.is_some_and(|expected| expected != digest) {
             return Err(BundleError::Mismatch(file.from.clone()).into());
         }
@@ -621,21 +668,59 @@ async fn add_content(
     limits: ImportLimits,
 ) -> Result<(), ImportError> {
     match feed {
-        Feed::Bundle { bundle, manifest } => {
-            let store = PackedObjectStore::open(bundle_content_directory(bundle))?;
-            let source = store.content_store();
+        Feed::Bundle {
+            bundle,
+            directory,
+            manifest,
+        } => {
+            let list = directory.child(OsStr::new(CONTENT_LIST))?;
+            let mut buffer = Vec::new();
+            let opened = match directory.child(OsStr::new(CONTENT)) {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // Keep reporting the missing content when the whole store
+                    // is absent; never initialize anything in its place.
+                    for index in 0..manifest.content_chunks.len() {
+                        if let Some(entry) = read_bundle_content_chunk_at(
+                            &list,
+                            bundle,
+                            manifest,
+                            index,
+                            &mut buffer,
+                        )?
+                        .first()
+                        {
+                            return Err(BundleError::MissingContent(ContentId::from_digest(
+                                entry.id,
+                            ))
+                            .into());
+                        }
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let source = BundleSource::open(&opened, bundle_content_directory(bundle))?;
+            drop(opened);
             let mut adder = Adder::new(target, &source, limits);
             let (mut count, mut bytes) = (0_u64, 0_u64);
+            let mut previous = None;
             for index in 0..manifest.content_chunks.len() {
-                for entry in read_bundle_content_chunk(bundle, manifest, index)? {
+                for entry in
+                    read_bundle_content_chunk_at(&list, bundle, manifest, index, &mut buffer)?
+                {
+                    let id = ContentId::from_digest(entry.id);
+                    if previous.replace(id).is_some_and(|last| last >= id) {
+                        return Err(BundleError::ContentOrder(id).into());
+                    }
                     count += 1;
-                    bytes += entry.bytes;
-                    adder.offer(ContentId::from_digest(entry.id), Some(entry.bytes))?;
+                    bytes = bytes
+                        .checked_add(entry.bytes)
+                        .ok_or_else(|| BundleError::Mismatch(bundle.join(MANIFEST)))?;
+                    adder.offer(id, Some(entry.bytes))?;
                 }
             }
             adder.finish()?;
-            drop(source);
-            store.close()?;
             if (count, bytes) != (manifest.content_count, manifest.content_bytes) {
                 return Err(BundleError::Mismatch(bundle.join(MANIFEST)).into());
             }
@@ -712,10 +797,10 @@ impl<'a> Adder<'a> {
             // stored length refuses a listing that disagrees before anything is copied;
             // the copy's own length is the one checked against the bytes.
             let stored = self.source.logical_length(id).map_err(missing)?;
+            if length.is_some_and(|length| length != stored) {
+                return Err(mismatch());
+            }
             if stored > CHUNKED_CONTENT_THRESHOLD {
-                if length.is_some_and(|length| length != stored) {
-                    return Err(mismatch());
-                }
                 let copied = self.source.copy_to(id, self.target).map_err(missing)?;
                 if length.is_some_and(|length| length != copied) {
                     return Err(mismatch());

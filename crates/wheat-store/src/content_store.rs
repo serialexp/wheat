@@ -101,7 +101,10 @@ pub(crate) fn codec_error(
     }
 }
 
-fn envelope_file_error(id: ContentId, error: codec::EnvelopeFileError) -> ContentStoreError {
+pub(crate) fn envelope_file_error(
+    id: ContentId,
+    error: codec::EnvelopeFileError,
+) -> ContentStoreError {
     match error {
         codec::EnvelopeFileError::Codec(error) => codec_error(id, usize::MAX, error),
         codec::EnvelopeFileError::Changed => ContentStoreError::Changed { id },

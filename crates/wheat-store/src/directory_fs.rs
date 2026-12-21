@@ -5,6 +5,10 @@
 
 use std::{ffi::OsStr, fs::File, io, path::Path};
 
+#[derive(Debug, thiserror::Error)]
+#[error("private store file has multiple links")]
+pub(crate) struct PrivateFileMultipleLinks;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use super::*;
@@ -187,7 +191,7 @@ mod platform {
             if file.metadata()?.nlink() != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "private store file has multiple links",
+                    PrivateFileMultipleLinks,
                 ));
             }
             Ok(file)

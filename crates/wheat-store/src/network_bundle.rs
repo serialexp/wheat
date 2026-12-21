@@ -41,14 +41,20 @@ use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, PendingRepository,
     PublicationError, PublicationStore, RepositoriesDirectory, RepositoryDirectory,
     RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError, RepositoryReader,
+    directory_fs::Directory,
     packed::files::{StoreFile, classify},
 };
 
 pub(crate) const MANIFEST: &str = "bundle.manifest";
-const STRUCTURE: &str = "structure";
-const CONTENT_LIST: &str = "content.list";
-const CONTENT: &str = "content";
+pub(crate) const STRUCTURE: &str = "structure";
+pub(crate) const CONTENT_LIST: &str = "content.list";
+pub(crate) const CONTENT: &str = "content";
 pub(crate) const COPY_BUFFER_BYTES: usize = 1 << 20;
+// V1 decoders materialize these records. Keep the producer and the import
+// boundary on the same hard limits; normal list chunks are much smaller.
+const MAX_CHUNK_ENTRIES: usize = 1_000_000;
+const MAX_CHUNK_BYTES: u64 = 4 + 2 + 4 + MAX_CHUNK_ENTRIES as u64 * (32 + 8);
+const MAX_MANIFEST_BYTES: u64 = 256 << 20;
 /// Writers for a batch of content.
 pub(crate) const WRITE_CONCURRENCY: usize = 8;
 
@@ -229,7 +235,9 @@ impl StructureExport {
             content_chunks: listing.chunks,
         };
         pending.verified_directory()?;
-        write_new(&stage.join(MANIFEST), &encode_bundle_manifest(&manifest)?)?;
+        let encoded = encode_bundle_manifest(&manifest)?;
+        check_bundle_record_size(encoded.len(), MAX_MANIFEST_BYTES)?;
+        write_new(&stage.join(MANIFEST), &encoded)?;
         pending.sync_stage()?;
         pending.install()?;
         pending.sync_parent()?;
@@ -278,7 +286,8 @@ async fn copy_content(
         bytes: 0,
         chunks: Vec::new(),
     };
-    let mut chunk = Vec::with_capacity(limits.chunk_entries);
+    let chunk_entries = limits.chunk_entries.min(MAX_CHUNK_ENTRIES);
+    let mut chunk = Vec::with_capacity(chunk_entries);
     let mut batch: Vec<VerifiedContent> = Vec::new();
     let mut batch_bytes = 0;
     while let Some(id) = merged.next().await? {
@@ -306,7 +315,7 @@ async fn copy_content(
         });
         listing.count += 1;
         listing.bytes += length;
-        if chunk.len() == limits.chunk_entries {
+        if chunk.len() == chunk_entries {
             listing
                 .chunks
                 .push(write_chunk(stage, listing.chunks.len(), &chunk)?);
@@ -431,6 +440,45 @@ pub fn read_bundle_manifest(bundle: &Path) -> Result<BundleManifestRecord, Bundl
     Ok(decode_bundle_manifest(&fs::read(bundle.join(MANIFEST))?)?)
 }
 
+pub(crate) fn read_bundle_manifest_at(
+    bundle: &Directory,
+) -> Result<BundleManifestRecord, BundleError> {
+    let mut bytes = Vec::new();
+    read_bundle_record(bundle, MANIFEST, MAX_MANIFEST_BYTES, &mut bytes)?;
+    Ok(decode_bundle_manifest(&bytes)?)
+}
+
+fn read_bundle_record(
+    directory: &Directory,
+    name: &str,
+    max: u64,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    bytes.clear();
+    let file = directory.read_file(OsStr::new(name))?;
+    // Refuse a known oversized file before allocating, and bound the actual
+    // read too in case its size changes after opening.
+    if file.metadata()?.len() > max {
+        return Err(oversized_bundle_record());
+    }
+    file.take(max + 1).read_to_end(bytes)?;
+    check_bundle_record_size(bytes.len(), max)
+}
+
+fn check_bundle_record_size(length: usize, max: u64) -> io::Result<()> {
+    if length as u64 > max {
+        return Err(oversized_bundle_record());
+    }
+    Ok(())
+}
+
+fn oversized_bundle_record() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "bundle record exceeds its size limit",
+    )
+}
+
 /// Chunk `index` of the content list of the bundle at `bundle`, which `manifest`
 /// describes: its bytes must be the digest the manifest names.
 pub fn read_bundle_content_chunk(
@@ -440,10 +488,33 @@ pub fn read_bundle_content_chunk(
 ) -> Result<Vec<InventoryRecord>, BundleError> {
     let path = bundle.join(CONTENT_LIST).join(format!("{index:06}"));
     let bytes = fs::read(&path)?;
-    if manifest.content_chunks.get(index) != Some(blake3::hash(&bytes).as_bytes()) {
-        return Err(BundleError::Mismatch(path));
+    decode_content_chunk(&bytes, manifest, index, || path)
+}
+
+pub(crate) fn read_bundle_content_chunk_at(
+    list: &Directory,
+    bundle: &Path,
+    manifest: &BundleManifestRecord,
+    index: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<Vec<InventoryRecord>, BundleError> {
+    let name = format!("{index:06}");
+    read_bundle_record(list, &name, MAX_CHUNK_BYTES, bytes)?;
+    decode_content_chunk(bytes, manifest, index, || {
+        bundle.join(CONTENT_LIST).join(name)
+    })
+}
+
+fn decode_content_chunk(
+    bytes: &[u8],
+    manifest: &BundleManifestRecord,
+    index: usize,
+    path: impl FnOnce() -> PathBuf,
+) -> Result<Vec<InventoryRecord>, BundleError> {
+    if manifest.content_chunks.get(index) != Some(blake3::hash(bytes).as_bytes()) {
+        return Err(BundleError::Mismatch(path()));
     }
-    Ok(decode_bundle_content_chunk(&bytes)?)
+    Ok(decode_bundle_content_chunk(bytes)?)
 }
 
 /// The bundle's packed content store, to be opened by whoever reads the content.
@@ -478,7 +549,18 @@ pub(crate) fn copy_hashed(
     target: &Path,
     buffer: &mut [u8],
 ) -> Result<[u8; 32], BundleError> {
-    let mut reader = File::open(source)?.take(len);
+    let file = File::open(source)?;
+    copy_opened_hashed(file, source, len, target, buffer)
+}
+
+pub(crate) fn copy_opened_hashed(
+    file: File,
+    source: &Path,
+    len: u64,
+    target: &Path,
+    buffer: &mut [u8],
+) -> Result<[u8; 32], BundleError> {
+    let mut reader = file.take(len);
     let mut writer = File::create_new(target)?;
     let mut hasher = blake3::Hasher::new();
     let mut copied = 0_u64;
