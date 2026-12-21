@@ -22,6 +22,14 @@ body{margin:0;background:#f5f0e4;color:#2b2519;-webkit-font-smoothing:antialiase
 a{color:#8a5e14;text-decoration:underline;text-underline-offset:3px}
 a:hover{color:#2b2519}
 *{box-sizing:border-box}
+.downloads{border-top:1px solid #64563e;margin-top:8px;padding-top:22px;max-width:660px}
+.downloads h3{margin:0;font-size:25px;font-weight:500}
+.downloads p{margin:8px 0 16px}
+.downloads a{color:#eed6a7}
+.downloads a:hover,.downloads a:focus-visible{color:#fff4db}
+.downloads ul{margin:0;padding:0;list-style:none}
+.downloads li{display:flex;justify-content:space-between;align-items:baseline;gap:6px 16px;flex-wrap:wrap;padding:10px 0;border-top:1px solid #4a4232}
+.downloads li span,.downloads small{font:13px 'IBM Plex Mono',monospace;color:#d0c2a1}
 </style>
 </head>
 <body>
@@ -324,6 +332,20 @@ a:hover{color:#2b2519}
         <button id="copy-install" type="button" style="font:500 13px 'IBM Plex Mono',monospace;background:#c08a2e;color:#2b2519;border:0;padding:8px 14px;border-radius:2px;cursor:pointer">copy</button>
       </div>
       <div style="font:13px 'IBM Plex Mono',monospace;color:#b5a888">Linux · x86_64 and aarch64</div>
+      <section class="downloads" aria-labelledby="downloads-heading">
+        <h3 id="downloads-heading">Download archives</h3>
+        <p><a href="https://gothab.io/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a">Wheat v0.3.16</a> · <a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/8ce0801a-5520-4a00-b3da-ab15c50a667a">SHA256SUMS</a></p>
+        <!-- This is the v0.3.16 asset list. Update the links and capabilities together when a new release is published. -->
+        <ul>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/20dd62a1-811f-4f97-a5dd-e96c8dddaf0d">Linux · x86-64 · glibc 2.39+ <small>(.tar.gz)</small></a><span>CLI + server</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/9642274b-ceb7-4be2-adab-2c772a349cff">Linux · ARM64 · glibc 2.39+ <small>(.tar.gz)</small></a><span>CLI + server</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/eaa3c07b-4b41-44c4-a92a-b12ffff1fb2c">Linux · x86-64 · static musl <small>(.tar.gz)</small></a><span>CLI + server</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/8df8ec05-dd35-4cf3-9638-fb61ba2e89cc">Linux · ARM64 · static musl <small>(.tar.gz)</small></a><span>CLI + server</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/daf8a13b-2d9e-4ea1-bb04-825127f8828d">macOS · Apple silicon <small>(.tar.gz)</small></a><span>Server only</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/d822593b-7b9b-4b25-b505-21063eb717ea">macOS · Intel <small>(.tar.gz)</small></a><span>Server only</span></li>
+          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/eadfda78-a647-4b87-b16f-5c98d4087897">Windows · x86-64 <small>(.zip)</small></a><span>Server only</span></li>
+        </ul>
+      </section>
     </div>
   </section>
 
