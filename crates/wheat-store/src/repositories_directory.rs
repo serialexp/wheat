@@ -47,9 +47,9 @@ use wheat_core::{
 
 use crate::directory_fs::Directory;
 use crate::repository_directory::{
-    HIDDEN_SUFFIX, NameLock, PendingRepository, TOMBSTONE_INFIX, copy_files, hidden_unique,
-    initialize_empty, install_child, is_repository_leftover, list_store_files, lock_closed_store,
-    sweep, sync_rename, write_marker,
+    HIDDEN_SUFFIX, MARKER_NAME, NameLock, PendingRepository, TOMBSTONE_INFIX, copy_files,
+    hidden_unique, initialize_empty, install_child, is_repository_leftover, list_store_files,
+    lock_closed_store, sweep, sync_rename, write_marker,
 };
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, PublicationError, PublicationStore,
@@ -367,7 +367,7 @@ impl RepositoriesDirectory {
                     .sync()
                     .map_err(|e| deleting("syncing name removal", e))?;
                 owner
-                    .remove_child(&tombstone, doomed)
+                    .remove_marked_child(&tombstone, doomed, OsStr::new(MARKER_NAME), &marker)
                     .map_err(|e| deleting("removing tombstone", e))?;
                 removed_head = true;
             }

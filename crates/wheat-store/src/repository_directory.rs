@@ -208,7 +208,7 @@ impl RepositoryDirectory {
         install_child(parent, name, &repository, parent, &tombstone)?;
         sync_rename(parent, None, &marker)?;
         drop(store_lock);
-        parent.remove_child(&tombstone, &repository)?;
+        parent.remove_marked_child(&tombstone, &repository, OsStr::new(MARKER_NAME), &marker)?;
         parent.sync()?;
         Ok(())
     }
@@ -463,7 +463,12 @@ impl Drop for PendingRepository {
         if !self.installed {
             let parent = self.lock.parent();
             if parent
-                .remove_child(&self.stage_name, &self.stage_handle)
+                .remove_marked_child(
+                    &self.stage_name,
+                    &self.stage_handle,
+                    OsStr::new(MARKER_NAME),
+                    &self.marker,
+                )
                 .is_ok()
             {
                 let _ = parent.sync();
@@ -559,7 +564,7 @@ pub(crate) fn sweep(parent: &Directory, name: &OsStr) -> io::Result<()> {
         if let Ok(mut marker) = child.read_file(OsStr::new(MARKER_NAME))
             && has_exact_marker(&mut marker)
         {
-            parent.remove_child(name, &child)?;
+            parent.remove_marked_child(name, &child, OsStr::new(MARKER_NAME), &marker)?;
             removed = true;
         }
         Ok(())

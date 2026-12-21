@@ -356,6 +356,27 @@ mod platform {
         }
 
         pub(crate) fn remove_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+            self.remove_child_inner(name, child, None)
+        }
+
+        /// Removes private payload before dropping the marker that lets a future
+        /// sweep recognize a partial removal. The caller holds the name lock.
+        pub(crate) fn remove_marked_child(
+            &self,
+            name: &OsStr,
+            child: &Self,
+            marker_name: &OsStr,
+            marker: &File,
+        ) -> io::Result<()> {
+            self.remove_child_inner(name, child, Some((marker_name, marker)))
+        }
+
+        fn remove_child_inner(
+            &self,
+            name: &OsStr,
+            child: &Self,
+            marker: Option<(&OsStr, &File)>,
+        ) -> io::Result<()> {
             // Never remove from a replacement directory. Only a hidden stage or
             // already-committed tombstone reaches here, not an authoritative name.
             if !self.matches(name, child)? {
@@ -364,16 +385,42 @@ mod platform {
             // Check depth before unlinking anything so an unsupported tree stays
             // intact, with its marker, for manual recovery. Symlinks are never followed.
             child.walk_entries(0, true, |_, _| Ok(()))?;
-            child.walk_entries(0, true, |_, entry| match entry {
+            child.walk_entries(0, true, |path, entry| match entry {
+                // Only the marker at the root is special.
+                _ if marker.is_some_and(|(name, _)| path == Path::new(name)) => Ok(()),
                 WalkEntry::Directory {
                     parent: Some((parent, name)),
                     ..
                 } => Ok(fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?),
                 WalkEntry::File { parent, name } | WalkEntry::Other { parent, name } => {
-                    Ok(fs::unlinkat(parent, name, AtFlags::empty())?)
+                    fs::unlinkat(parent, name, AtFlags::empty())?;
+                    #[cfg(test)]
+                    tests::after_unlink(path)?;
+                    Ok(())
                 }
                 WalkEntry::Directory { parent: None, .. } => Ok(()),
             })?;
+            if let Some((marker_name, _marker)) = marker {
+                // Verify the live root is empty except for the marker: do not
+                // discard ownership if directory iteration missed an entry.
+                child.names(|name, _, _| {
+                    if name == marker_name {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::DirectoryNotEmpty.into())
+                    }
+                })?;
+                // Persist the removal of the links from the root to the payload
+                // before unlinking its marker. No per-payload-entry sync is needed.
+                child.sync()?;
+                #[cfg(target_os = "macos")]
+                _marker.sync_all()?;
+                child.unlink(marker_name)?;
+                #[cfg(test)]
+                tests::after_unlink(Path::new(marker_name))?;
+                // A crash here can leave an empty, unmarked directory. Sweep
+                // deliberately leaves it alone rather than claiming ownership.
+            }
             self.rmdir(name, child)
         }
 
@@ -391,6 +438,97 @@ mod platform {
         #[cfg(target_os = "linux")]
         pub(crate) fn file(&self) -> &File {
             &self.0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::repository_directory::{MARKER_NAME, sweep, write_marker};
+        use std::cell::Cell;
+
+        thread_local! {
+            static INTERRUPT_AFTER_UNLINK: Cell<Option<&'static str>> = const { Cell::new(None) };
+        }
+
+        pub(super) fn after_unlink(path: &Path) -> io::Result<()> {
+            INTERRUPT_AFTER_UNLINK.with(|trigger| {
+                if trigger
+                    .get()
+                    .is_some_and(|trigger| path == Path::new(trigger))
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn interrupted_repository_sweep_keeps_marker_until_payload_is_gone() {
+            use std::fs;
+
+            for candidate in [".repo.wheat-stage-1.tmp", ".repo.wheat-deleted-1.tmp"] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join(candidate);
+                fs::create_dir(&path).unwrap();
+                let parent = Directory::open(temp.path()).unwrap();
+                let child = parent.child(OsStr::new(candidate)).unwrap();
+                write_marker(&child).unwrap();
+                fs::create_dir(path.join("storage")).unwrap();
+                fs::write(path.join("storage/stage.marker"), b"ordinary payload").unwrap();
+                fs::write(path.join("repository.head"), b"ordinary payload").unwrap();
+
+                let repo = OsStr::new("repo");
+                let interrupted_sweep = |at| {
+                    INTERRUPT_AFTER_UNLINK.set(Some(at));
+                    let error = sweep(&parent, repo).unwrap_err();
+                    INTERRUPT_AFTER_UNLINK.set(None);
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                };
+                interrupted_sweep("storage/stage.marker");
+                assert!(
+                    path.join(MARKER_NAME).is_file(),
+                    "partly swept payload lost its marker"
+                );
+                assert!(!path.join("storage/stage.marker").exists());
+                sweep(&parent, repo).unwrap();
+                assert!(
+                    !path.exists(),
+                    "the next sweep must finish the interrupted removal"
+                );
+            }
+        }
+
+        #[test]
+        fn interrupted_repository_sweep_after_marker_unlink_leaves_only_empty_shell() {
+            use std::fs;
+
+            let temp = tempfile::tempdir().unwrap();
+            let candidate = ".repo.wheat-deleted-1.tmp";
+            let path = temp.path().join(candidate);
+            fs::create_dir(&path).unwrap();
+            let parent = Directory::open(temp.path()).unwrap();
+            let child = parent.child(OsStr::new(candidate)).unwrap();
+            write_marker(&child).unwrap();
+            fs::create_dir(path.join("storage")).unwrap();
+            fs::write(path.join("storage/payload"), b"ordinary payload").unwrap();
+            // Directory iteration order is unspecified. Use a wide fixture so
+            // a marker that is not explicitly deferred can precede payload.
+            for i in 0..64 {
+                fs::write(path.join(format!("payload-{i:02}")), b"ordinary payload").unwrap();
+            }
+
+            let repo = OsStr::new("repo");
+            INTERRUPT_AFTER_UNLINK.set(Some(MARKER_NAME));
+            let error = sweep(&parent, repo).unwrap_err();
+            INTERRUPT_AFTER_UNLINK.set(None);
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert!(
+                fs::read_dir(&path).unwrap().next().is_none(),
+                "payload outlived marker"
+            );
+            sweep(&parent, repo).unwrap();
+            assert!(path.is_dir(), "an unmarked directory must not be swept");
         }
     }
 }
@@ -477,6 +615,15 @@ mod platform {
             unsupported()
         }
         pub(crate) fn remove_child(&self, _: &OsStr, _: &Self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn remove_marked_child(
+            &self,
+            _: &OsStr,
+            _: &Self,
+            _: &OsStr,
+            _: &File,
+        ) -> io::Result<()> {
             unsupported()
         }
         pub(crate) fn sync(&self) -> io::Result<()> {
