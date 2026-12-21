@@ -248,12 +248,8 @@ wheat-client/src/remote_config.rs	RemoteConfig::write	File::open(store_root)
 # Read trusted store head before/after repack to verify repository authority was preserved.
 wheat-client/src/repack.rs	PackedRepackBackend::execute_repack	std::fs::read(&head_path)
 wheat-client/src/repack.rs	PackedRepackBackend::execute_repack	std::fs::read(&head_path)
-# Trusted store transaction-marker existence check and canonicalization of directly registered workspace roots for identity comparison.
-wheat-client/src/rewrite_transaction.rs	stage_with_guard	transaction_path(store_root).exists()
+# Canonicalization of directly registered workspace roots for identity comparison.
 wheat-client/src/rewrite_transaction.rs	stage_with_guard	item.root.canonicalize()
-# Remove and sync the rewrite transaction marker inside the trusted store root.
-wheat-client/src/rewrite_transaction.rs	apply_side	fs::remove_file(transaction_path(store_root))
-wheat-client/src/rewrite_transaction.rs	apply_side	File::open(store_root)
 # Discovery boundary: preflight the directly registered workspace root itself; control metadata authentication uses held handles.
 wheat-client/src/rewrite_transaction.rs	authenticated_registry	fs::symlink_metadata(&pin.workspace_path)
 # Tests existing Metadata/FileType (not a Path query).
@@ -262,8 +258,6 @@ wheat-client/src/rewrite_transaction.rs	authenticated_registry	metadata.is_dir()
 # Canonicalize the trusted store root for identity comparison.
 wheat-client/src/rewrite_transaction.rs	authenticate	store_root.canonicalize()
 wheat-client/src/rewrite_transaction.rs	authenticate_pair	store_root.canonicalize()
-# Sync the trusted store directory after its transaction marker is persisted.
-wheat-client/src/rewrite_transaction.rs	write_transaction	File::open(store_root)
 # Metadata from an already-open file handle; no fresh Path resolution.
 wheat-client/src/rewrite_transaction.rs	read_transaction	file.metadata()
 # Tests existing Metadata/FileType (not a Path query).
