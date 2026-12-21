@@ -5,7 +5,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -25,6 +25,8 @@ const REGISTRY_DIRECTORY: &str = "workspaces";
 /// A pin's file name is its workspace ID with this extension.
 const PIN_EXTENSION: &str = ".pin";
 const REGISTRY_LOCK: &str = "workspace-registry.lock";
+const PIN_TEMP_PREFIX: &str = ".workspace-pin-";
+const PIN_TEMP_SUFFIX: &str = ".tmp";
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 const MAX_REGISTRY_ENTRIES: usize = 4096;
 const MAX_ROOTS_PER_KIND: usize = 64;
@@ -312,11 +314,20 @@ impl WorkspaceRegistry {
     /// Atomically creates or replaces one workspace's pin while holding the store-local lock.
     pub fn publish(&self, pin: &WorkspacePin) -> Result<()> {
         pin.validate(self.store_id, pin.workspace_id)?;
-        let _lock = self.lock()?;
-        let directory = self.ensure_registry_directory()?;
-        let destination = directory.join(document_name(pin.workspace_id));
-        if destination.exists() {
-            let existing = self.read_path(&destination, pin.workspace_id)?;
+        let lock = self.lock()?;
+        let directory = self.ensure_registry_directory(&lock.store)?;
+        self.publish_pin(&directory, pin)
+    }
+
+    fn publish_pin(&self, directory: &File, pin: &WorkspacePin) -> Result<()> {
+        let name = document_name(pin.workspace_id);
+        let previous = match self.open_pin(directory, &name) {
+            Ok(file) => Some(file),
+            Err(error) if is_not_found(&error) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(file) = &previous {
+            let existing = self.read_pin(file, &name, pin.workspace_id)?;
             ensure!(
                 existing.registration_token == pin.registration_token,
                 "workspace registration token does not match the existing pin"
@@ -334,7 +345,7 @@ impl WorkspaceRegistry {
             if existing == *pin {
                 // Most commands publish the pin they read. Syncing the directory
                 // still makes an earlier rename durable if its sync was cut off.
-                crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
+                sys::sync_directory(directory)?;
                 return Ok(());
             }
         }
@@ -344,31 +355,27 @@ impl WorkspaceRegistry {
             "workspace pin is too large"
         );
 
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".workspace-pin-")
-            .suffix(".tmp")
-            .tempfile_in(&directory)
-            .with_context(|| {
-                format!(
-                    "create workspace pin temporary file in {}",
-                    directory.display()
-                )
-            })?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
+        let mut temporary = TemporaryPin::create(directory).with_context(|| {
+            format!(
+                "create workspace pin temporary file in {}",
+                self.store_root.join(REGISTRY_DIRECTORY).display()
+            )
+        })?;
+        temporary.file.write_all(&bytes)?;
+        temporary.file.sync_all()?;
         temporary
-            .persist(&destination)
-            .map_err(|error| error.error)
-            .with_context(|| format!("publish workspace pin {}", destination.display()))?;
-        crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
+            .persist(&name, previous.as_ref())
+            .with_context(|| format!("publish workspace pin {}", self.pin_path(&name).display()))?;
+        sys::sync_directory(directory)?;
         Ok(())
     }
 
     pub fn read(&self, workspace_id: Uuid) -> Result<WorkspacePin> {
         ensure!(!workspace_id.is_nil(), "workspace identity must not be nil");
-        let _lock = self.lock()?;
-        let directory = self.registry_directory()?;
-        self.read_path(&directory.join(document_name(workspace_id)), workspace_id)
+        let lock = self.lock()?;
+        let directory = self.registry_directory(&lock.store)?;
+        let name = document_name(workspace_id);
+        self.read_pin(&self.open_pin(&directory, &name)?, &name, workspace_id)
     }
 
     pub fn remove(&self, workspace_id: Uuid, registration_token: Uuid) -> Result<()> {
@@ -377,30 +384,47 @@ impl WorkspaceRegistry {
             !registration_token.is_nil(),
             "registration token must not be nil"
         );
-        let _lock = self.lock()?;
-        let directory = self.registry_directory()?;
-        let path = directory.join(document_name(workspace_id));
-        let pin = self.read_path(&path, workspace_id)?;
-        pin.validate(self.store_id, workspace_id)?;
+        let lock = self.lock()?;
+        let directory = self.registry_directory(&lock.store)?;
+        self.remove_pin(&directory, workspace_id, registration_token)
+    }
+
+    fn remove_pin(
+        &self,
+        directory: &File,
+        workspace_id: Uuid,
+        registration_token: Uuid,
+    ) -> Result<()> {
+        let name = document_name(workspace_id);
+        let file = self.open_pin(directory, &name)?;
+        let pin = self.read_pin(&file, &name, workspace_id)?;
         ensure!(
             pin.registration_token == registration_token,
             "workspace registration changed before pin removal"
         );
-        fs::remove_file(&path)
-            .with_context(|| format!("remove workspace pin {}", path.display()))?;
-        crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
+        ensure!(
+            named_file_is_current(directory, &name, &file)?,
+            "workspace pin changed before removal: {}",
+            self.pin_path(&name).display()
+        );
+        sys::remove_file_at(directory, &name)
+            .with_context(|| format!("remove workspace pin {}", self.pin_path(&name).display()))?;
+        sys::sync_directory(directory)?;
         Ok(())
     }
 
     /// Returns validated pins in workspace-id order, failing closed on unknown registry entries.
     pub fn enumerate(&self) -> Result<Vec<WorkspacePin>> {
-        let _lock = self.lock()?;
-        let directory = self.registry_directory()?;
+        let lock = self.lock()?;
+        let directory = self.registry_directory(&lock.store)?;
         let mut entries = Vec::new();
         let mut scanned_entries = 0_usize;
-        for entry in fs::read_dir(&directory)
-            .with_context(|| format!("enumerate workspace registry {}", directory.display()))?
-        {
+        for entry in sys::read_open_directory(&directory).with_context(|| {
+            format!(
+                "enumerate workspace registry {}",
+                self.store_root.join(REGISTRY_DIRECTORY).display()
+            )
+        })? {
             scanned_entries = scanned_entries
                 .checked_add(1)
                 .context("workspace registry entry count overflowed")?;
@@ -408,21 +432,23 @@ impl WorkspaceRegistry {
                 scanned_entries <= MAX_REGISTRY_ENTRIES,
                 "workspace registry exceeds the {MAX_REGISTRY_ENTRIES}-entry limit"
             );
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name
+            let name = entry?;
+            let leaf = name
                 .to_str()
                 .context("workspace registry contains a non-UTF-8 filename")?;
-            if name.starts_with(".workspace-pin-") && name.ends_with(".tmp") {
+            if leaf.starts_with(PIN_TEMP_PREFIX) && leaf.ends_with(PIN_TEMP_SUFFIX) {
                 continue;
             }
-            let workspace_id = workspace_id_from_name(name)?;
-            entries.push((workspace_id, entry.path()));
+            let workspace_id = workspace_id_from_name(leaf)?;
+            entries.push((workspace_id, name));
         }
         entries.sort_unstable_by_key(|(workspace_id, _)| *workspace_id);
         entries
             .into_iter()
-            .map(|(workspace_id, path)| self.read_path(&path, workspace_id))
+            .map(|(workspace_id, name)| {
+                let name = name.to_str().expect("validated registry filename");
+                self.read_pin(&self.open_pin(&directory, name)?, name, workspace_id)
+            })
             .collect()
     }
 
@@ -436,83 +462,184 @@ impl WorkspaceRegistry {
         Ok(roots)
     }
 
-    fn read_path(&self, path: &Path, workspace_id: Uuid) -> Result<WorkspacePin> {
-        let file = open_read_no_follow(path)
-            .with_context(|| format!("open workspace pin {}", path.display()))?;
+    // Diagnostic only. All registry leaf operations use the held directory.
+    fn pin_path(&self, name: &str) -> PathBuf {
+        self.store_root.join(REGISTRY_DIRECTORY).join(name)
+    }
+
+    fn open_pin(&self, directory: &File, name: &str) -> Result<File> {
+        sys::open_file_at(directory, name, sys::OpenFile::READ)
+            .with_context(|| format!("open workspace pin {}", self.pin_path(name).display()))
+    }
+
+    fn read_pin(&self, file: &File, name: &str, workspace_id: Uuid) -> Result<WorkspacePin> {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file(),
             "workspace pin is not a regular file: {}",
-            path.display()
+            self.pin_path(name).display()
         );
         ensure!(
             metadata.len() <= MAX_DOCUMENT_BYTES,
             "workspace pin exceeds the {MAX_DOCUMENT_BYTES}-byte limit: {}",
-            path.display()
+            self.pin_path(name).display()
         );
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 <= MAX_DOCUMENT_BYTES,
             "workspace pin exceeds the {MAX_DOCUMENT_BYTES}-byte limit: {}",
-            path.display()
+            self.pin_path(name).display()
         );
         let pin = WorkspacePin::decode(&bytes)
-            .with_context(|| format!("decode workspace pin {}", path.display()))?;
+            .with_context(|| format!("decode workspace pin {}", self.pin_path(name).display()))?;
         pin.validate(self.store_id, workspace_id)?;
         Ok(pin)
     }
 
     fn lock(&self) -> Result<RegistryLock> {
+        let store = sys::open_directory(&self.store_root)
+            .with_context(|| format!("open store directory {}", self.store_root.display()))?;
         let path = self.store_root.join(REGISTRY_LOCK);
-        let file = open_lock_no_follow(&path)
+        let file = sys::open_file_at(&store, REGISTRY_LOCK, sys::OpenFile::LOCK)
             .with_context(|| format!("open workspace registry lock {}", path.display()))?;
+        ensure!(
+            sys::verified_path::single_link(&file)?,
+            "workspace registry lock must be a regular file with one link: {}",
+            path.display()
+        );
         file.lock()
             .with_context(|| format!("lock workspace registry {}", path.display()))?;
-        Ok(RegistryLock(file))
+        ensure!(
+            named_file_is_current(&store, REGISTRY_LOCK, &file)?,
+            "workspace registry lock changed while acquiring it: {}",
+            path.display()
+        );
+        Ok(RegistryLock { file, store })
     }
 
-    fn ensure_registry_directory(&self) -> Result<PathBuf> {
-        let path = self.store_root.join(REGISTRY_DIRECTORY);
-        match fs::create_dir(&path) {
-            Ok(()) => crate::sys::sync_directory(&open_directory_no_follow(&self.store_root)?)?,
+    fn ensure_registry_directory(&self, store: &File) -> Result<File> {
+        match sys::make_directory_at(store, REGISTRY_DIRECTORY, 0o777) {
+            Ok(()) => sys::sync_directory(store)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("create workspace registry {}", path.display()));
+                return Err(error).with_context(|| {
+                    format!(
+                        "create workspace registry {}",
+                        self.store_root.join(REGISTRY_DIRECTORY).display()
+                    )
+                });
             }
         }
-        open_directory_no_follow(&path)
-            .with_context(|| format!("validate workspace registry directory {}", path.display()))?;
-        Ok(path)
+        self.registry_directory(store)
     }
 
-    fn registry_directory(&self) -> Result<PathBuf> {
-        let path = self.store_root.join(REGISTRY_DIRECTORY);
-        open_directory_no_follow(&path)
-            .with_context(|| format!("open workspace registry directory {}", path.display()))?;
-        Ok(path)
+    fn registry_directory(&self, store: &File) -> Result<File> {
+        sys::open_directory_at(store, REGISTRY_DIRECTORY).with_context(|| {
+            format!(
+                "open workspace registry directory {}",
+                self.store_root.join(REGISTRY_DIRECTORY).display()
+            )
+        })
     }
 }
 
-struct RegistryLock(File);
+struct RegistryLock {
+    file: File,
+    store: File,
+}
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
+}
+
+struct TemporaryPin<'a> {
+    directory: &'a File,
+    name: String,
+    file: File,
+    pending: bool,
+}
+
+impl<'a> TemporaryPin<'a> {
+    fn create(directory: &'a File) -> io::Result<Self> {
+        let name = format!("{PIN_TEMP_PREFIX}{}{PIN_TEMP_SUFFIX}", Uuid::new_v4());
+        let file = sys::open_file_at(
+            directory,
+            &name,
+            sys::OpenFile {
+                read: false,
+                write: true,
+                append: false,
+                creation: sys::Creation::New,
+                mode: 0o600,
+            },
+        )?;
+        Ok(Self {
+            directory,
+            name,
+            file,
+            pending: true,
+        })
+    }
+
+    fn persist(mut self, destination: &str, previous: Option<&File>) -> io::Result<()> {
+        let mode = if let Some(previous) = previous {
+            if !named_file_is_current(self.directory, destination, previous)? {
+                return Err(io::Error::other("workspace pin changed before publication"));
+            }
+            sys::Rename::Replace
+        } else {
+            sys::Rename::NoReplace
+        };
+        if !named_file_is_current(self.directory, &self.name, &self.file)? {
+            return Err(io::Error::other("workspace pin temporary file changed"));
+        }
+        sys::rename_at(
+            self.directory,
+            &self.name,
+            self.directory,
+            destination,
+            mode,
+        )?;
+        self.pending = false;
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryPin<'_> {
+    fn drop(&mut self) {
+        if self.pending
+            && named_file_is_current(self.directory, &self.name, &self.file).unwrap_or(false)
+        {
+            let _ = sys::remove_file_at(self.directory, &self.name);
+        }
+    }
+}
+
+// POSIX cannot condition rename or unlink on the entry's inode. Reject visible
+// substitutions; even a concurrent name change cannot redirect the operation
+// outside the held directory. The registry lock serializes cooperating writers.
+fn named_file_is_current(directory: &File, name: &str, file: &File) -> io::Result<bool> {
+    let current = match sys::open_file_at(directory, name, sys::OpenFile::READ) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    sys::matches_file_identity(&current, &file.metadata()?)
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn workspace_identity_matches(path: &Path, expected: &WorkspacePin) -> Result<bool> {
     let workspace = match WorkspaceMetadata::read(path) {
         Ok(workspace) => workspace,
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(false);
-        }
+        Err(error) if is_not_found(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     Ok(workspace.workspace_id == expected.workspace_id
@@ -540,20 +667,10 @@ fn workspace_id_from_name(name: &str) -> Result<Uuid> {
     Ok(workspace_id)
 }
 
-fn open_lock_no_follow(path: &Path) -> io::Result<File> {
-    sys::open_file(path, sys::OpenFile::LOCK)
-}
-
-fn open_read_no_follow(path: &Path) -> io::Result<File> {
-    sys::open_file(path, sys::OpenFile::READ)
-}
-
-fn open_directory_no_follow(path: &Path) -> io::Result<File> {
-    sys::open_directory(path)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn digest(byte: u8) -> [u8; 32] {
@@ -705,6 +822,154 @@ mod tests {
         fs::remove_dir_all(root.path().join(REGISTRY_DIRECTORY)).unwrap();
         symlink(root.path(), root.path().join(REGISTRY_DIRECTORY)).unwrap();
         assert!(registry.enumerate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_symlink_store_root_without_creating_registry_entries() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_store = root.path().join("store");
+        let alias = root.path().join("alias");
+        fs::create_dir(&real_store).unwrap();
+        symlink(&real_store, &alias).unwrap();
+        let store_id = Uuid::now_v7();
+        let registry = WorkspaceRegistry::new(alias, store_id).unwrap();
+
+        assert!(registry.publish(&pin(store_id, Uuid::now_v7(), 1)).is_err());
+        assert_eq!(fs::read_dir(real_store).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_hard_linked_lock_before_provisioning() {
+        let (root, registry, store_id) = registry();
+        let unrelated = root.path().join("unrelated");
+        fs::write(&unrelated, b"untouched").unwrap();
+        fs::hard_link(&unrelated, root.path().join(REGISTRY_LOCK)).unwrap();
+
+        let error = registry
+            .publish(&pin(store_id, Uuid::now_v7(), 1))
+            .unwrap_err();
+        assert!(error.to_string().contains("regular file with one link"));
+        assert!(!root.path().join(REGISTRY_DIRECTORY).exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_to_replace_a_dangling_pin_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (root, registry, store_id) = registry();
+        let directory = root.path().join(REGISTRY_DIRECTORY);
+        fs::create_dir(&directory).unwrap();
+        let workspace_id = Uuid::now_v7();
+        let path = directory.join(document_name(workspace_id));
+        symlink("missing", &path).unwrap();
+
+        assert!(registry.publish(&pin(store_id, workspace_id, 1)).is_err());
+        assert_eq!(fs::read_link(path).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn registry_provisioning_uses_the_store_that_owns_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let moved = root.path().join("moved");
+        fs::create_dir(&store).unwrap();
+        let registry = WorkspaceRegistry::new(&store, Uuid::now_v7()).unwrap();
+        let lock = registry.lock().unwrap();
+        fs::rename(&store, &moved).unwrap();
+        fs::create_dir(&store).unwrap();
+
+        registry.ensure_registry_directory(&lock.store).unwrap();
+        assert!(moved.join(REGISTRY_LOCK).is_file());
+        assert!(moved.join(REGISTRY_DIRECTORY).is_dir());
+        assert_eq!(fs::read_dir(store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn publishing_and_removing_pins_stay_in_the_held_registry() {
+        let (root, registry, store_id) = registry();
+        let first = pin(store_id, Uuid::now_v7(), 1);
+        registry.publish(&first).unwrap();
+        let lock = registry.lock().unwrap();
+        let directory = registry.registry_directory(&lock.store).unwrap();
+        let path = root.path().join(REGISTRY_DIRECTORY);
+        let moved = root.path().join("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::create_dir(&path).unwrap();
+        let name = document_name(first.workspace_id);
+        fs::write(path.join(&name), b"replacement directory").unwrap();
+
+        let mut changed = first.clone();
+        changed.stable.basis = view(9);
+        registry.publish_pin(&directory, &changed).unwrap();
+        assert_eq!(
+            fs::read(moved.join(&name)).unwrap(),
+            changed.encode().unwrap()
+        );
+        assert!(
+            registry
+                .remove_pin(&directory, first.workspace_id, Uuid::now_v7())
+                .is_err()
+        );
+        assert!(moved.join(&name).is_file());
+        registry
+            .remove_pin(&directory, first.workspace_id, first.registration_token)
+            .unwrap();
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(path.join(&name)).unwrap(),
+            b"replacement directory"
+        );
+    }
+
+    #[test]
+    fn failed_pin_persist_cleans_only_the_temporary_in_its_held_registry() {
+        let (root, registry, _) = registry();
+        let lock = registry.lock().unwrap();
+        let directory = registry.ensure_registry_directory(&lock.store).unwrap();
+        let temporary = TemporaryPin::create(&directory).unwrap();
+        let path = root.path().join(REGISTRY_DIRECTORY);
+        let moved = root.path().join("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::create_dir(&path).unwrap();
+        let name = temporary.name.clone();
+        fs::write(path.join(&name), b"replacement temporary").unwrap();
+        let destination = document_name(Uuid::now_v7());
+        fs::write(moved.join(&destination), b"already published").unwrap();
+
+        assert_eq!(
+            temporary.persist(&destination, None).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!moved.join(&name).exists());
+        assert_eq!(
+            fs::read(moved.join(destination)).unwrap(),
+            b"already published"
+        );
+        assert_eq!(fs::read(path.join(name)).unwrap(), b"replacement temporary");
+    }
+
+    #[test]
+    fn pin_persist_refuses_a_replaced_temporary_without_removing_it() {
+        let (root, registry, _) = registry();
+        let lock = registry.lock().unwrap();
+        let directory = registry.ensure_registry_directory(&lock.store).unwrap();
+        let temporary = TemporaryPin::create(&directory).unwrap();
+        let path = root.path().join(REGISTRY_DIRECTORY);
+        let name = path.join(&temporary.name);
+        fs::remove_file(&name).unwrap();
+        fs::write(&name, b"replacement temporary").unwrap();
+        let destination = document_name(Uuid::now_v7());
+
+        let error = temporary.persist(&destination, None).unwrap_err();
+        assert!(error.to_string().contains("temporary file changed"));
+        assert!(!path.join(destination).exists());
+        assert_eq!(fs::read(name).unwrap(), b"replacement temporary");
     }
 
     #[test]

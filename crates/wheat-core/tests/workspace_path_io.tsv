@@ -422,19 +422,13 @@ wheat-client/src/workspace_metadata.rs	read_bounded	File::open(path)
 wheat-client/src/workspace_metadata.rs	write_new	OpenOptions::new() .write(true) .create_new(true) .open(path)
 # Sync the trusted parent of the store identity record after exclusive creation.
 wheat-client/src/workspace_metadata.rs	sync_parent	fs::File::open(parent)
-# Trusted store registry record check; the other exists check concerns the directly registered workspace root itself, before descriptor identity verification.
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::publish	destination.exists()
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::publish	existing.workspace_path.exists()
-# Unlink the registry record within the trusted store, not the workspace.
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::remove	fs::remove_file(&path)
-# Enumerate registry records inside the trusted store, not workspace entries.
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::enumerate	fs::read_dir(&directory)
-# Metadata from an already-open file handle; no fresh Path resolution.
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::read_path	file.metadata()
+# Check the directly registered workspace root before verifying its workspace identity.
+wheat-client/src/workspace_registry.rs	WorkspaceRegistry::publish_pin	existing.workspace_path.exists()
+# Metadata from already-open file handles; no fresh Path resolution.
+wheat-client/src/workspace_registry.rs	WorkspaceRegistry::read_pin	file.metadata()
+wheat-client/src/workspace_registry.rs	named_file_is_current	file.metadata()
 # Tests existing Metadata/FileType (not a Path query).
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::read_path	metadata.is_file()
-# Provision the registry directory inside the trusted store root.
-wheat-client/src/workspace_registry.rs	WorkspaceRegistry::ensure_registry_directory	fs::create_dir(&path)
+wheat-client/src/workspace_registry.rs	WorkspaceRegistry::read_pin	metadata.is_file()
 # Canonicalize the directly selected workspace and store roots for the registry identity record; no access below either root.
 wheat-client/src/workspace_registry_service.rs	pin_for	workspace_root .canonicalize()
 wheat-client/src/workspace_registry_service.rs	pin_for	store_root .canonicalize()
