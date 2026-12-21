@@ -14,7 +14,9 @@ use std::{
     process::{Command, Output},
 };
 
-use wheat_client::{local, workspace_metadata::WorkspaceMetadata};
+use wheat_client::{
+    local, workspace_metadata::WorkspaceMetadata, workspace_registry::WorkspaceRegistry,
+};
 use wheat_core::{
     ChangeId, ChangeProposal, EditOperation, EditRecord, EditTransition, FileKind, FileValue,
     RevisionEdits, ViewId,
@@ -25,6 +27,7 @@ use wheat_store::{
 };
 
 const CASE: [&str; 2] = ["Report", "report"];
+const CASE_DIRECTORIES: [&str; 2] = ["dir", "DIR"];
 const NORMALIZATION: [&str; 2] = ["caf\u{e9}", "cafe\u{301}"];
 const PREFLIGHT: &str = "preflight-complete";
 
@@ -204,9 +207,12 @@ enum Shape {
     LeafRespellingWithEdit,
     UntrackedParent,
     UntrackedLeaf,
+    RetainedParents,
+    RetainedParentAndFile,
+    MixedBoundaries,
 }
 
-const SHAPES: [Shape; 8] = [
+const SHAPES: [Shape; 11] = [
     Shape::Distinct,
     Shape::Leaves,
     Shape::Parents,
@@ -215,6 +221,9 @@ const SHAPES: [Shape; 8] = [
     Shape::LeafRespellingWithEdit,
     Shape::UntrackedParent,
     Shape::UntrackedLeaf,
+    Shape::RetainedParents,
+    Shape::RetainedParentAndFile,
+    Shape::MixedBoundaries,
 ];
 
 // Explicit wrapping keeps the deterministic stream identical in every profile.
@@ -233,6 +242,10 @@ impl Dice {
 
 fn generate(seed: u64, shape: Shape, mut pair: [&str; 2]) -> Scenario {
     let mut dice = Dice(seed);
+    let other = if pair == CASE { NORMALIZATION } else { CASE };
+    if pair == CASE && matches!(shape, Shape::RetainedParents | Shape::RetainedParentAndFile) {
+        pair = CASE_DIRECTORIES;
+    }
     if dice.next() & 1 != 0 {
         pair.swap(0, 1);
     }
@@ -299,6 +312,34 @@ fn generate(seed: u64, shape: Shape, mut pair: [&str; 2]) -> Scenario {
         Shape::UntrackedLeaf => {
             untracked.insert(left, dice.bytes());
             target.insert(right, dice.bytes());
+        }
+        Shape::RetainedParents => {
+            let keep = child(&left, "kept/deep");
+            let bytes = dice.bytes();
+            source.insert(keep.clone(), bytes.clone());
+            target.insert(keep, bytes);
+            // The only delta under the retained ancestor is a removal. Its
+            // unchanged descendant still reserves the ancestor's spelling.
+            source.insert(child(&left, "removed/deep"), dice.bytes());
+            target.insert(child(&right, "added/deep"), dice.bytes());
+        }
+        Shape::RetainedParentAndFile => {
+            let keep = child(&left, "kept/deep");
+            let bytes = dice.bytes();
+            source.insert(keep.clone(), bytes.clone());
+            target.insert(keep, bytes);
+            // Nothing below the directory is in the delta this time.
+            target.insert(right, dice.bytes());
+        }
+        Shape::MixedBoundaries => {
+            // At the shallower boundary a directory collides with a directory;
+            // deeper in a separate namespace a leaf collides with a directory.
+            // The input pair picks which policy governs the shallower boundary.
+            target.insert(child(&left, "first"), dice.bytes());
+            target.insert(child(&right, "second"), dice.bytes());
+            let [file, directory] = other.map(|name| format!("zz-mixed/{parent}deep/{name}"));
+            target.insert(file, dice.bytes());
+            target.insert(child(&directory, "leaf"), dice.bytes());
         }
     }
     Scenario {
@@ -475,13 +516,18 @@ fn check_native(seed: u64, shape: Shape, pair: [&str; 2]) {
     let control = workspace.join(".wheat");
     let metadata = control.join("workspace.meta");
     let prior = fs::read(&metadata).unwrap();
-    let prior_view = WorkspaceMetadata::decode(&prior)
-        .unwrap()
-        .materialized
-        .unwrap()
-        .view;
-    assert_eq!(prior_view, source_view);
-    assert_ne!(prior_view, target_view);
+    let prior_metadata = WorkspaceMetadata::decode(&prior).unwrap();
+    assert_eq!(prior_metadata.materialized.unwrap().view, source_view);
+    assert_ne!(source_view, target_view);
+    // Read the store's durable pin directly; a subsequent CLI call could
+    // reconcile it with workspace.meta and mask a preflight side effect.
+    let registry =
+        WorkspaceRegistry::new(&prior_metadata.store.path, prior_metadata.store.store_id).unwrap();
+    let read_pin = || registry.read(prior_metadata.workspace_id).unwrap();
+    let prior_pin = read_pin();
+    assert_eq!(prior_pin.stable.materialized.unwrap().view, source_view);
+    assert!(prior_pin.pending_materialization.is_none());
+    assert!(prior_pin.pending_repository_cas.is_none());
     let mut switch = wheat(&["switch", "--view", &target_view.to_string()]);
     if expected.is_err() {
         switch.env("WHEAT_TEST_MATERIALIZATION_FAIL_AFTER", PREFLIGHT);
@@ -501,6 +547,10 @@ fn check_native(seed: u64, shape: Shape, pair: [&str; 2]) {
                 target_view,
                 "materialized pin"
             );
+            let pin = read_pin();
+            assert_eq!(pin.stable.materialized.unwrap().view, target_view);
+            assert!(pin.pending_materialization.is_none());
+            assert!(pin.pending_repository_cas.is_none());
         }
         Err(reason) => {
             assert!(!output.status.success(), "accepted {reason:?}");
@@ -519,7 +569,16 @@ fn check_native(seed: u64, shape: Shape, pair: [&str; 2]) {
                 "wrong refusal for {reason:?}: {stderr}"
             );
             assert_eq!(snapshot(&workspace), before, "preflight changed files");
-            assert_eq!(fs::read(metadata).unwrap(), prior, "preflight changed pin");
+            assert_eq!(
+                fs::read(metadata).unwrap(),
+                prior,
+                "preflight changed metadata"
+            );
+            assert_eq!(
+                read_pin(),
+                prior_pin,
+                "preflight changed durable registry pin"
+            );
         }
     }
     assert!(!control.join("materialization.json").exists());
@@ -530,8 +589,8 @@ fn check_native(seed: u64, shape: Shape, pair: [&str; 2]) {
     }
 }
 
-const SEEDS: [u64; 8] = [
-    0x178c, 0xd03f, 0x3d51, 0x7f44, 0x67a4, 0xe917, 0x354b, 0x1001,
+const SEEDS: [u64; SHAPES.len()] = [
+    0x178c, 0xd03f, 0x3d51, 0x7f44, 0x67a4, 0xe917, 0x354b, 0x1001, 0x1289, 0xda71, 0x5a2a,
 ];
 
 #[test]
@@ -546,10 +605,15 @@ fn seeded_model_exercises_independent_equivalence_policies() {
                         normalization,
                     };
                     let aliases = if pair == CASE { case } else { normalization };
+                    let refuses = match shape {
+                        Shape::Distinct => false,
+                        Shape::MixedBoundaries => case || normalization,
+                        _ => aliases,
+                    };
                     let result = scenario.model(eq);
                     assert_eq!(
                         result.is_err(),
-                        aliases && !matches!(shape, Shape::Distinct),
+                        refuses,
                         "seed {seed:#x}, {shape:?}, {pair:?}, {eq:?}: {result:?}"
                     );
                 }
