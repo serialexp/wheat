@@ -158,6 +158,225 @@ fn names_of(target: &Fixture) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn import_publication_excludes_name_mutations_but_not_lookups() {
+    let (built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let repositories = &target.repositories;
+    let content = target.content.content_store();
+    repositories
+        .create_empty("existing/root", "main")
+        .await
+        .unwrap();
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(repositories.root().join(".wheat-name-mutations.lock"))
+        .unwrap();
+
+    gate.try_lock_shared().unwrap();
+    repositories
+        .create_empty("existing/other", "main")
+        .await
+        .unwrap();
+    let error = repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("retry the import"), "{error}");
+    for id in built.contents {
+        assert!(
+            content.get(id).is_ok(),
+            "content must be transferred before acquiring the gate"
+        );
+    }
+    assert!(repositories.locate(&names[0].1).unwrap().is_none());
+    assert!(!repositories.network(built.network_id).root().exists());
+    drop(gate);
+    repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(repositories.root().join(".wheat-name-mutations.lock"))
+        .unwrap();
+    gate.try_lock().unwrap();
+    assert!(repositories.locate("existing/root").unwrap().is_some());
+    for error in [
+        repositories
+            .create_empty("new/root", "main")
+            .await
+            .unwrap_err(),
+        repositories.fork("existing/root", "new/root").unwrap_err(),
+        repositories.delete("existing/root").unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("import in progress"), "{error}");
+    }
+    drop(gate);
+    repositories.delete("existing/root").unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn import_reclaims_only_marked_stages_of_its_network() {
+    let (built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let stages = target
+        .repositories
+        .root()
+        .join(".wheat-imports")
+        .join(built.network_id.simple().to_string());
+    let crashed = stages.join(format!(
+        ".{}.wheat-stage-crashed.tmp",
+        built.network_id.simple()
+    ));
+    let unknown = stages.join(format!(
+        ".{}.wheat-stage-unknown.tmp",
+        built.network_id.simple()
+    ));
+    let other = stages.join(format!(
+        ".{}.wheat-stage-other.tmp",
+        Uuid::new_v4().simple()
+    ));
+    for path in [&crashed, &unknown, &other] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for path in [&crashed, &other] {
+        fs::write(path.join("stage.marker"), b"wheat-repository-stage-v1\n").unwrap();
+    }
+    let lock_path = stages.join(format!(".{}.wheat.lock", built.network_id.simple()));
+    let lock = fs::File::create(&lock_path).unwrap();
+    lock.try_lock().unwrap();
+    let content = target.content.content_store();
+    let error = target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("import in progress"), "{error}");
+    assert!(crashed.is_dir());
+    drop(lock);
+
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+    assert!(!crashed.exists());
+    assert!(unknown.is_dir());
+    assert!(other.is_dir());
+    assert_holds(&target, &built, &names).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn import_rejects_names_whose_lock_paths_alias() {
+    let (built, bundle, names) = exported().await;
+    let target = Fixture::new();
+    let first = target
+        .repositories
+        .root()
+        .join("names/carol/.one.wheat.lock");
+    let second = target
+        .repositories
+        .root()
+        .join("names/dave/.two.wheat.lock");
+    // Aliased inodes model a case-insensitive filesystem even on Linux.
+    for lock in [&first, &second] {
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    }
+    fs::File::create(&first).unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let error = target
+        .repositories
+        .import_network(&bundle, &names, &target.content.content_store())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("aliases"), "{error}");
+    assert!(
+        !target
+            .repositories
+            .network(built.network_id)
+            .root()
+            .exists()
+    );
+    for (_, name) in &names {
+        assert!(target.repositories.locate(name).unwrap().is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn many_import_targets_fit_under_a_low_descriptor_limit() {
+    let source = Fixture::new();
+    let first = source
+        .repositories
+        .create_empty("alice/root", "main")
+        .await
+        .unwrap();
+    let mut names = vec![(first.location.repository, "target/root".to_owned())];
+    for index in 0..128 {
+        let fork = source
+            .repositories
+            .fork("alice/root", &format!("alice/fork-{index:03}"))
+            .unwrap();
+        names.push((fork.location.repository, format!("target/fork-{index:03}")));
+    }
+    let bundle = source.root().join("bundle");
+    source
+        .repositories
+        .export_network(first.location.network, &bundle)
+        .unwrap()
+        .finish(&source.content.content_store())
+        .await
+        .unwrap();
+    let target = Fixture::new();
+    let content = target.content.content_store();
+
+    // Nextest runs this test alone in its process. Lower just the soft limit;
+    // the hard limit is unchanged and is used to restore it after the import.
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: Both pointers refer to live rlimit values.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+        0
+    );
+    let low = libc::rlimit {
+        rlim_cur: 64,
+        ..original
+    };
+    // SAFETY: `low` is valid for the duration of the call.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    let imported = target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await;
+    // SAFETY: `original` is valid and still has the unchanged hard limit.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+        0
+    );
+
+    assert_eq!(imported.unwrap().repositories.len(), names.len());
+    for (repository, name) in names {
+        assert_eq!(
+            target.repositories.locate(&name).unwrap(),
+            Some(RepositoryLocationRecord {
+                network: first.location.network,
+                repository,
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn small_batches_and_content_already_there_import_the_same() {
     let (built, bundle, names) = exported().await;
     let target = Fixture::new();
@@ -303,6 +522,32 @@ async fn names_that_do_not_fit_the_bundle_are_refused_before_anything_is_written
         listing(&target.repositories.root().join("names/carol")),
         Vec::<String>::new()
     );
+}
+
+#[tokio::test]
+async fn a_bundle_with_no_repositories_is_refused() {
+    let (_built, bundle, _) = exported().await;
+    let target = Fixture::new();
+    let mut manifest = read_bundle_manifest(&bundle).unwrap();
+    manifest.repositories.clear();
+    manifest
+        .files
+        .retain(|file| !file.path.starts_with("heads/"));
+    fs::write(
+        bundle.join("bundle.manifest"),
+        encode_bundle_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let error = target
+        .repositories
+        .import_network(&bundle, &[], &target.content.content_store())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no repositories to import"),
+        "{error}"
+    );
+    assert!(!target.repositories.root().join("networks").exists());
 }
 
 #[tokio::test]

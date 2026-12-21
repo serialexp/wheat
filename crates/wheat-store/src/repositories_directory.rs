@@ -17,7 +17,7 @@
 //! (`names/<owner>/<repo>`, a `RepositoryLocationV1` record) says which network and
 //! which head are the repository's.
 //!
-//! Creating, forking and deleting hold the name's lock
+//! Creating, forking and deleting take the shared name-mutation gate, then hold the name's lock
 //! (`names/<owner>/.<repo>.wheat.lock`). A new network is built in a hidden stage
 //! beside its name and renamed into `networks/` once complete, and a deleted network
 //! or head is renamed to a hidden tombstone beside its name first, so the sweep a
@@ -26,10 +26,14 @@
 //! crash leaves at worst a network or head no name refers to (for network GC, not
 //! yet written) or a name whose head is gone, which counts as no repository and is
 //! replaced by the next create or fork of that name.
+//!
+//! Import takes the gate exclusively only for publication, excluding even disjoint
+//! mutations in that window. Exact per-name reservations could avoid that tradeoff
+//! if the publication window becomes a bottleneck. Lookups never take the gate.
 
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -54,6 +58,7 @@ use crate::{
 };
 
 const CONTENT: &str = "content";
+const NAME_MUTATION_LOCK: &str = ".wheat-name-mutations.lock";
 pub(crate) const NAMES: &str = "names";
 pub(crate) const NETWORKS: &str = "networks";
 pub(crate) const HEADS: &str = "heads";
@@ -69,6 +74,10 @@ pub enum RepositoriesDirectoryError {
     Missing(String),
     #[error("repository {0} already exists")]
     Exists(String),
+    #[error("a network import in progress is publishing repository names; retry the name mutation")]
+    ImportInProgress,
+    #[error("a repository name mutation or another import is in progress; retry the import")]
+    NameMutationsInProgress,
     #[error("repository location {} is invalid", .0.display())]
     Location(PathBuf, #[source] StoreRecordError),
     #[error("reading the parent repository's head failed")]
@@ -144,6 +153,8 @@ impl RepositoriesDirectory {
     ) -> Result<PlacedRepository, RepositoriesDirectoryError> {
         let (parent, repo) = self.name_path(name)?;
         let networks = self.root.join(NETWORKS);
+        create_dir_all_durable(&self.root)?;
+        let _gate = self.name_mutation_gate(false)?;
         create_dir_all_durable(&parent)?;
         create_dir_all_durable(&networks)?;
         let lock = NameLock::of(&parent, repo)?;
@@ -189,6 +200,14 @@ impl RepositoriesDirectory {
         if parent == name {
             return Err(RepositoriesDirectoryError::Exists(name.to_owned()));
         }
+        let _gate = self
+            .name_mutation_gate(false)
+            .map_err(|error| match error {
+                RepositoriesDirectoryError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
+                    RepositoriesDirectoryError::Missing(parent.to_owned())
+                }
+                error => error,
+            })?;
         // Held so `parent` is not deleted, taking its network with it, meanwhile.
         let _source_lock = NameLock::of(&source_parent, source_repo)
             .map_err(|error| missing_parent(error, parent))?;
@@ -223,6 +242,14 @@ impl RepositoriesDirectory {
     pub fn delete(&self, name: &str) -> Result<(), RepositoriesDirectoryError> {
         let (parent, repo) = self.name_path(name)?;
         let missing = || RepositoriesDirectoryError::Missing(name.to_owned());
+        let _gate = self
+            .name_mutation_gate(false)
+            .map_err(|error| match error {
+                RepositoriesDirectoryError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
+                    missing()
+                }
+                error => error,
+            })?;
         if !parent.is_dir() {
             return Err(missing());
         }
@@ -265,6 +292,35 @@ impl RepositoriesDirectory {
         }
         sync_directory(&parent)?;
         Ok(())
+    }
+
+    /// A stable lock file: never unlink it. Closing the handle (including on
+    /// process exit) releases the gate. Ordinary name mutations take it shared;
+    /// import publication takes it exclusively instead of retaining a set of
+    /// per-name locks.
+    pub(crate) fn name_mutation_gate(
+        &self,
+        exclusive: bool,
+    ) -> Result<File, RepositoriesDirectoryError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(NAME_MUTATION_LOCK))?;
+        let lock = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match lock {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) if exclusive => {
+                Err(RepositoriesDirectoryError::NameMutationsInProgress)
+            }
+            Err(fs::TryLockError::WouldBlock) => Err(RepositoriesDirectoryError::ImportInProgress),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// `names/<owner>` and `<repo>` for `owner/repo`.
@@ -428,7 +484,7 @@ pub(crate) fn read_location(
 }
 
 /// Writes the name record `<repo>` in `parent`, replacing one whose head is gone.
-/// The caller holds the name's lock.
+/// The caller holds the name's lock or the exclusive name-mutation gate.
 pub(crate) fn write_location(
     parent: &Path,
     repo: &OsStr,

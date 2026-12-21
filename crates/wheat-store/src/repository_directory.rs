@@ -528,6 +528,14 @@ impl NameLock {
         Self::acquire(parent.join(hidden_name(name, ".wheat.lock")))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = self._file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     fn acquire(path: PathBuf) -> Result<Self, RepositoryDirectoryError> {
         let file = OpenOptions::new()
             .create(true)
@@ -551,20 +559,80 @@ fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        Ok((parent, name))
+    }
 
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    let (source_parent, source_name) = split(source)?;
+    let (destination_parent, destination_name) = split(destination)?;
+    // Opening the parents still trusts the path's ancestors, as do staging,
+    // syncing and cleanup. Once opened, publication does not resolve them again.
+    let source = open_rename_parent(source_parent)?;
+    let other_parent = if destination_parent == source_parent {
+        None
+    } else {
+        Some(open_rename_parent(destination_parent)?)
+    };
+    rename_noreplace_at(
+        &source,
+        source_name,
+        other_parent.as_ref().unwrap_or(&source),
+        destination_name,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_rename_parent(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace_at(
+    source_parent: &File,
+    source_name: &OsStr,
+    destination_parent: &File,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    };
+
+    let source = CString::new(source_name.as_bytes())?;
+    let destination = CString::new(destination_name.as_bytes())?;
+    // SAFETY: both parent descriptors and NUL-terminated names live through the call.
+    #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            source_parent.as_raw_fd(),
             source.as_ptr(),
-            libc::AT_FDCWD,
+            destination_parent.as_raw_fd(),
             destination.as_ptr(),
             libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above, with the macOS no-replace flag.
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            source_parent.as_raw_fd(),
+            source.as_ptr(),
+            destination_parent.as_raw_fd(),
+            destination.as_ptr(),
+            libc::RENAME_EXCL,
         )
     };
     if result == 0 {
@@ -573,17 +641,44 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
 
-#[cfg(target_os = "macos")]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    #[test]
+    fn no_replace_rename_uses_the_opened_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::create_dir(source.join("stage")).unwrap();
+        fs::write(source.join("stage/real"), []).unwrap();
+        fs::create_dir(destination.join("repo")).unwrap();
+        let source_parent = open_rename_parent(&source).unwrap();
+        let destination_parent = open_rename_parent(&destination).unwrap();
 
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // SAFETY: both C strings are NUL-terminated and live through the call.
-    if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        let moved_source = root.path().join("moved-source");
+        let moved_destination = root.path().join("moved-destination");
+        fs::rename(&source, &moved_source).unwrap();
+        fs::rename(&destination, &moved_destination).unwrap();
+        fs::create_dir_all(source.join("stage")).unwrap();
+        fs::create_dir(&destination).unwrap();
+
+        let publish = || {
+            rename_noreplace_at(
+                &source_parent,
+                OsStr::new("stage"),
+                &destination_parent,
+                OsStr::new("repo"),
+            )
+        };
+        assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(moved_source.join("stage/real").is_file());
+        fs::remove_dir(moved_destination.join("repo")).unwrap();
+        publish().unwrap();
+        assert!(moved_destination.join("repo/real").is_file());
+        assert!(source.join("stage").is_dir());
+        assert!(!destination.join("repo").exists());
     }
 }

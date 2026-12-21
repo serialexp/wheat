@@ -12,13 +12,16 @@
 //! A bundle keeps its network and repository IDs; an adopted repository gets new ones.
 //! The network's appearance in `networks/` is the commit point: it is renamed in whole,
 //! never over another network, so an installed network is complete and valid. The
-//! names follow it, under locks taken first and held to the end. A crash between the
-//! two leaves a network no name refers to; running the same import again finds it,
+//! names follow it under the exclusive name-mutation gate, acquired after staging.
+//! A per-network lock serializes imports of the same network and protects its
+//! staging area. A crash after install can leave a network with some or all names
+//! missing; running the same import again finds it,
 //! checks no name outside the request points into it, and writes the names. Content
 //! is only ever added, so what a failed import added is harmless.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -31,6 +34,7 @@ use wheat_core::{
 };
 
 use crate::durability::create_dir_all_durable;
+
 use crate::{
     BundleError, CollectionError, ContentSetStore, ContentStore, ContentStoreError,
     NetworkDirectory, ObjectStoreError, PackedObjectStore, PendingRepository, PlacedRepository,
@@ -43,6 +47,8 @@ use crate::{
     repository_directory::{NameLock, sweep},
     sync_directory, sync_staged_directory,
 };
+
+const IMPORTS: &str = ".wheat-imports";
 
 /// How an import batches the content it adds, which bounds its memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +90,8 @@ pub enum ImportError {
     Collection(#[from] CollectionError),
     #[error("a head or state is invalid")]
     Repository(#[from] RepositoryPublicationError),
+    #[error("the network contains no repositories to import")]
+    EmptyNetwork,
     #[error("the bundle holds repository {0}, which has no name")]
     Unnamed(Uuid),
     #[error("a name is given for repository {0}, which the bundle does not hold")]
@@ -92,6 +100,12 @@ pub enum ImportError {
     DuplicateName(String),
     #[error("the network is already here, and {0} names one of its repositories")]
     NamedElsewhere(String),
+    #[error("a network import in progress already holds network {0}; retry the import")]
+    NetworkImportInProgress(Uuid),
+    #[error("network {0} was removed before publication; retry the import")]
+    NetworkRemoved(Uuid),
+    #[error("target name {0:?} aliases another target on this filesystem")]
+    AliasedName(String),
     #[error("the manifest lists {0:?}, which is not a file of a network")]
     InvalidPath(String),
 }
@@ -138,7 +152,7 @@ enum Feed<'a> {
 struct Target<'a> {
     name: &'a str,
     parent: PathBuf,
-    repo: &'a std::ffi::OsStr,
+    repo: &'a OsStr,
     location: RepositoryLocationRecord,
 }
 
@@ -262,49 +276,38 @@ impl RepositoriesDirectory {
         limits: ImportLimits,
         feed: Feed<'_>,
     ) -> Result<ImportedNetwork, ImportError> {
-        let mut targets = self.targets(&incoming, names)?;
-        let networks = self.root().join(NETWORKS);
-        create_dir_all_durable(&networks)?;
-        // Every lock first, held to the end, so nothing else creates, forks or
-        // deletes these names meanwhile.
-        let mut locks = Vec::with_capacity(targets.len());
+        let targets = self.targets(&incoming, names)?;
+        // Empty owner directories are not names. Provision them outside the
+        // publication window; no ordinary mutation removes these directories.
         let mut previous_parent = None;
         for target in &targets {
             if previous_parent != Some(&target.parent) {
                 create_dir_all_durable(&target.parent)?;
                 previous_parent = Some(&target.parent);
             }
-            locks.push(NameLock::of(&target.parent, target.repo)?);
         }
-        for target in &targets {
-            crate::repositories_directory::sweep_name_records(&target.parent, target.repo)?;
-            sweep(&target.parent, target.repo)?;
-            if let Some(existing) = self.live_location(&target.parent, target.repo)?
-                && existing != target.location
-            {
-                return Err(RepositoriesDirectoryError::Exists(target.name.to_owned()).into());
+        let networks = self.root().join(NETWORKS);
+        let id = incoming.network.simple().to_string();
+        let imports = self.root().join(IMPORTS).join(&id);
+        create_dir_all_durable(&networks)?;
+        create_dir_all_durable(&imports)?;
+        let stage_name = OsStr::new(&id);
+        let lock = NameLock::of(&imports, stage_name).map_err(|error| match error {
+            RepositoryDirectoryError::Locked(_) => {
+                ImportError::NetworkImportInProgress(incoming.network)
             }
-        }
-
+            error => error.into(),
+        })?;
         let directory = self.network(incoming.network);
         let resumed = directory.root().is_dir();
-        // Held until the names are written.
-        let mut pending: Option<PendingRepository> = None;
-        if resumed {
-            self.check_resume(&directory, &incoming, &targets)?;
-            // A prior attempt may have stopped between install and parent sync.
-            sync_directory(&networks)?;
-            #[cfg(target_os = "macos")]
-            {
-                let first = targets.first().expect("an import names a repository");
-                fs::File::open(directory.head(first.location.repository))?.sync_all()?;
-            }
+        let (mut staged, _resume_lock) = if resumed {
+            sweep(&imports, stage_name)?;
+            (None, Some(lock))
         } else {
-            let first = targets.first().expect("an import names a repository");
-            let mut staged = PendingRepository::stage(
-                locks.remove(0),
-                &first.parent,
-                first.repo,
+            let staged = PendingRepository::stage(
+                lock,
+                &imports,
+                stage_name,
                 directory.root().to_path_buf(),
             )?;
             let stage = NetworkDirectory::new(staged.directory().root());
@@ -318,13 +321,32 @@ impl RepositoriesDirectory {
             validate_stage(&stage, &incoming.repositories, content).await?;
             remove_skipped(&stage.storage(), Path::new("storage"))?;
             sync_staged_directory(stage.root())?;
+            (Some(staged), None)
+        };
+
+        // All ordinary mutations take a shared gate, so the exclusive guard
+        // protects the complete set from check to publication with one handle.
+        let _gate = self.name_mutation_gate(true)?;
+        self.check_targets(&targets)?;
+        if let Some(staged) = &mut staged {
             staged.install()?;
             staged.sync_parent()?;
-            pending = Some(staged);
+        } else {
+            if !directory.root().is_dir() {
+                return Err(ImportError::NetworkRemoved(incoming.network));
+            }
+            self.check_resume(&directory, &incoming, &targets)?;
+            // A prior attempt may have stopped between install and parent sync.
+            sync_directory(&networks)?;
+            #[cfg(target_os = "macos")]
+            {
+                let first = targets.first().expect("an import names a repository");
+                fs::File::open(directory.head(first.location.repository))?.sync_all()?;
+            }
         }
 
         let mut placed = Vec::with_capacity(targets.len());
-        for target in targets.drain(..) {
+        for target in targets {
             if self.live_location(&target.parent, target.repo)? != Some(target.location) {
                 write_location(&target.parent, target.repo, target.location)?;
             }
@@ -336,12 +358,37 @@ impl RepositoriesDirectory {
                 },
             ));
         }
-        drop((pending, locks));
         Ok(ImportedNetwork {
             network: incoming.network,
             repositories: placed,
             resumed,
         })
+    }
+
+    /// Check all names before committing a network or writing a name. Import
+    /// stages are swept under their network lock, not beside each name. Ordinary
+    /// mutations still sweep their own abandoned stages and name-record temps;
+    /// such hidden entries cannot interfere with an import's publication.
+    fn check_targets(&self, targets: &[Target<'_>]) -> Result<(), ImportError> {
+        #[cfg(unix)]
+        let mut identities = std::collections::HashSet::with_capacity(targets.len());
+        for target in targets {
+            // Looking at the lock file's identity preserves the old lock-set
+            // rejection of aliases, including filesystem-specific case folding.
+            // Keep only one per-name handle open at a time.
+            let lock = NameLock::of(&target.parent, target.repo)?;
+            #[cfg(unix)]
+            if !identities.insert(lock.identity()?) {
+                return Err(ImportError::AliasedName(target.name.to_owned()));
+            }
+            drop(lock);
+            if let Some(existing) = self.live_location(&target.parent, target.repo)?
+                && existing != target.location
+            {
+                return Err(RepositoriesDirectoryError::Exists(target.name.to_owned()).into());
+            }
+        }
+        Ok(())
     }
 
     /// Where each name goes, sorted by name. Every repository has exactly one name.
@@ -350,6 +397,9 @@ impl RepositoriesDirectory {
         incoming: &Incoming,
         names: &'a [(Uuid, String)],
     ) -> Result<Vec<Target<'a>>, ImportError> {
+        if incoming.repositories.is_empty() {
+            return Err(ImportError::EmptyNetwork);
+        }
         let held = incoming
             .repositories
             .iter()
