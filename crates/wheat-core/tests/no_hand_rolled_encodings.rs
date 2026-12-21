@@ -29,6 +29,11 @@ const SKIPPED_CRATES: &[&str] = &["wheat-bench", "wheat-trace"];
 /// `(file relative to crates/, enclosing function, why nothing is persisted)`.
 const NOT_PERSISTED: &[(&str, &str, &str)] = &[
     (
+        "wheat-client/src/sys.rs",
+        "directory_name_policy",
+        "compares Darwin kernel filesystem IDs in memory; never writes this value",
+    ),
+    (
         "wheat-core/src/guarded/matcher.rs",
         "reverse_part_matches",
         "compares words of two in-memory buffers",
