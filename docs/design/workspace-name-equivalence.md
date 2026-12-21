@@ -14,9 +14,10 @@ Last updated: 2026-12-21
 - [x] **Retained siblings and manual leaves.** Include retained ancestors in collision checks even when their only delta is a removal; authenticate manual unchanged-leaf respelling on restart.
 - [x] **Cleanup ordering.** Verify process interruption and terminal-orphan restart after the journal-unlink barrier on APFS.
 
+- [x] **Differential coverage.** Fixed and extended seeded namespace transitions verified against simulated policies and real Linux and both APFS variants.
+
 ### Outstanding
 
-- [ ] **Differential coverage.** Run seeded namespace transitions against a simulated policy and native Linux and both APFS variants.
 - [ ] **Linux casefold and Windows.** Exercise the supported native policies on a casefold-enabled Linux volume and validate the Windows backend before enabling it.
 
 ## Why this exists

@@ -822,3 +822,47 @@ Windows implementation paused. Design decisions are recorded in local
   `01a299c6-c711-7b02-9d0d-eedc8be8d1ea`. Reuse Ruth scratch, don't copy a
   half-edited Linux worktree over the coherent native baselines. The case-
   sensitive image is still mounted; detach before scratch cleanup.
+- Follow-up: namespace repair committed locally as `2621f57`. The direct
+  canonical Wheat generator passed both tests on both APFS variants
+  (`80e12233b19f`); rerun warning-clean snapshot and Linux, then run the larger
+  ignored corpus. The separate Git-fixture diagnostic is stopped: the model
+  delegate ran disallowed Git commands in `/tmp/wheat-case-tree.z0hQVzLM`;
+  scratch left untouched, and disposition requested in steering #15260.
+- Unregister failing-first `b2f0a982ea27` exposed refusal after a normal status
+  because `stat.clock` was classified unknown. Owned cache entries now use
+  descriptor-relative removal; detach verifies the final control entry in
+  the held root and syncs that root. Cache + registry tests `746f7a8efc84`:
+  18/18 on each APFS variant. Uncommitted pending Linux and bundled scan/sys
+  integration (no partial-file commits).
+- Steering resolved #15260: leave the one disposable scratch directory alone
+  until second-review repairs are complete; its owner may then remove only that
+  directory via the file tool. Git fixtures must run inside test-suite fixture
+  code, including delegated work. Warning-clean native model job
+  `8bdcb09a30fa`, integrated native workspace/cache/ignore job `27d98cac6552`,
+  and retried Linux job `4cebe365ce97` have been started. Earlier Linux job
+  `97ff5a8b5bee` reached a concurrent store API compile error, since addressed
+  by the store worker; it produced no test results.
+- Integrated workspace/cache/ignore run `27d98cac6552` passed 39/39 on each APFS variant, including redirected control detach, cache alias, held-root walk, tracked scan/sample, and submodule tests. Wait for Linux/scale and commit the bundled unit by whole files.
+- Warning-clean canonical namespace model, fixed and extended ignored seeds,
+  passed 3/3 on each APFS variant (`8bdcb09a30fa`); Linux nextest pending.
+- Boundary audit found two more client calls. Failed-init recursive cleanup
+  deleted a replaced real directory in baseline `e43ac7df401d`; the fixed
+  NewStore holds the original parent/store/control and uses the shared bounded
+  store cleanup. NewStore regression passed in `a9030f8a93f4`. Squash ignored
+  a dangling journal symlink in another registered workspace (baseline
+  `752ec0ce3fdb`); now check journal and authenticated metadata on the same
+  opened control descriptor without retaining one per workspace. Native
+  combined job `2fbfaf6fb63d` also retries the two store failures from
+  `a9030f8a93f4` (native fixture descriptor limit and concurrent last-network
+  deletion) after the store worker repaired them. No changes to either CLI
+  platform gate, release files, refs or remotes.
+- Native combined `2fbfaf6fb63d`: 66/67; squash, lifecycle, deep descriptor limit all passed, but concurrent last-two network deletion still returns ENOENT on APFS. Store worker notified; final held-stage snapshot run `42764432d5d1` underway. Linux `4cebe365ce97` remains queued or in progress.
+- Final held-stage native store `42764432d5d1`: 50/51, only last-two deletion fails. Targeted `15bad83d671a` narrowed it to ENOENT opening the network membership lock during concurrent deletion; store worker has the precise diagnostic. Native broad CLI/client/ignore `45bb601b8d2e` launched.
+- Store targeted APFS diagnostic traced concurrent last-two deletion to opening a membership-lock file inside a just-retired directory. Latest fix locks the held network directory itself and revalidates network identity after acquisition. Native full focused rerun `ea5353355084` pending; broad native client `45bb601b8d2e` and Linux `4cebe365ce97` also pending.
+- Held-network-directory lock and identity recheck passed the final focused native store run `ea5353355084`: 51/51, including concurrent last-two deletion, deep export/import, shifted-parent cleanup, publication and durability. Linux store results/scoped commit pending.
+- Broader CLI/client/ignore on default APFS `45bb601b8d2e`: 545 passed, one ignored model test (run separately above). This snapshot predates the final store membership lock and any unused ignore-loader cleanup.
+- Store and Git workers are waiting for Linux build slots or runs. The filesystem guard inventory is under `crates/wheat-core/tests/workspace_path_io.tsv`; lint owner is validating it against the final snapshots. Finish Linux, review scoped commits and run native Git verification before reporting the second review complete.
+- Canonical fixed and extended model passed Linux too (`f34dea3898f4`, 3/3, including 128-case ignored run). Model worker authorized to commit its standalone unit; other repairs still in verification.
+- Model coverage committed locally as `b23315a`, verified fixed and extended on Linux and both APFS variants. Linux wheat-git suite `c82295a5b260` passed 137/137; exact vendored same-index and native rechecks are still with the Git worker.
+- Native Git suite on the current worker snapshot started as `436585c82117`. Capture final Linux/cache/guard/store and native Git job outcomes before closing the macOS review; no Windows implementation while this hold remains.
+- Git finding 3 committed locally as `9d43e81`; vendored regressions failed first and passed 7/7 on Linux, and wheat-git passed 137/137. Native vendored nextest job `06edde2602af` and wheat-git `436585c82117` pending.
