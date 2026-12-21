@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context as _;
 use wheat_ignore::stack::{IgnoreMatch, IgnoreStack};
 
 /// Configuration bounds for the workspace walk.
@@ -139,30 +140,36 @@ pub fn walk_below(
     let mut prefix = String::new();
     let mut depth = 0;
     let mut ignored = false;
-    for component in directory.split('/').filter(|part| !part.is_empty()) {
-        if !prefix.is_empty() {
-            prefix.push('/');
+    let walked = (|| -> anyhow::Result<()> {
+        for component in directory.split('/').filter(|part| !part.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            path.push(component);
+            if (!state.tracked_dirs.contains(&prefix)
+                && (is_git_control(component)
+                    || ignore_stack.is_ignored(&prefix, true).is_ignored()))
+                || state.submodules.contains(&prefix)
+                || is_nested_repository(&path)?
+            {
+                ignored = true;
+                break;
+            }
+            ignore_stack.push_directory(&path);
+            entered += 1;
+            depth += 1;
         }
-        prefix.push_str(component);
-        path.push(component);
-        if (!state.tracked_dirs.contains(&prefix)
-            && (is_git_control(component) || ignore_stack.is_ignored(&prefix, true).is_ignored()))
-            || state.submodules.contains(&prefix)
-            || is_nested_repository(&path)
-        {
-            ignored = true;
-            break;
+        if !ignored {
+            let entries = read_dir_sorted(&path)?;
+            walk_directory(&prefix, depth, entries, ignore_stack, &mut state)?;
         }
-        ignore_stack.push_directory(&path);
-        entered += 1;
-        depth += 1;
-    }
-    if !ignored && let Ok(entries) = read_dir_sorted(&path) {
-        walk_directory(&prefix, depth, entries, ignore_stack, &mut state);
-    }
+        Ok(())
+    })();
     for _ in 0..entered {
         ignore_stack.pop_directory();
     }
+    walked?;
     if ignored {
         return Ok(None);
     }
@@ -186,13 +193,14 @@ fn is_git_control(name: &str) -> bool {
 
 /// Whether the directory at `path` is the checkout of another Git repository: it
 /// holds a `.git` directory, or the `.git` file a submodule or worktree has instead.
-/// One that cannot be inspected is treated as one, so the walk stays out of it.
+/// Inspection failures are reported rather than presented as a nested checkout.
 ///
 /// Only for the directories [`walk_below`] passes through on its way down; the walk
 /// itself tells a nested repository from its own listing ([`lists_git_control`]), so
 /// it costs no stat per directory.
-fn is_nested_repository(path: &Path) -> bool {
-    wheat_git::submodule::has_git_control(path).unwrap_or(true)
+fn is_nested_repository(path: &Path) -> anyhow::Result<bool> {
+    wheat_git::submodule::has_git_control(path)
+        .with_context(|| format!("inspect Git control entry in {}", path.display()))
 }
 
 /// Whether a directory listing holds a `.git` entry, which makes the directory another
@@ -232,15 +240,15 @@ fn walk_directory(
     entries: Vec<std::fs::DirEntry>,
     ignore_stack: &mut IgnoreStack,
     state: &mut WalkState<'_>,
-) {
+) -> anyhow::Result<()> {
     if state.truncated {
-        return;
+        return Ok(());
     }
 
     state.directories_visited += 1;
     if state.directories_visited > state.limits.max_directories {
         state.truncated = true;
-        return;
+        return Ok(());
     }
 
     // Collect subdirectories to recurse into after processing all entries.
@@ -273,10 +281,9 @@ fn walk_directory(
         // here, whatever it points at: like Git, the walk lists it as one entry,
         // matches it against ignore rules as a file (`dir/` rules do not apply), and
         // does not descend through it.
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
-        };
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect workspace entry {relative_path:?}"))?;
 
         if file_type.is_dir() {
             if state.submodules.contains(&relative_path) {
@@ -340,9 +347,7 @@ fn walk_directory(
             state.truncated = true;
             break;
         }
-        let Ok(entries) = read_dir_sorted(&subdir.path) else {
-            continue;
-        };
+        let entries = read_dir_sorted(&subdir.path)?;
         if lists_git_control(&entries) {
             // Another repository's checkout: listed as one entry, never entered.
             let nested = UntrackedEntry {
@@ -357,7 +362,7 @@ fn walk_directory(
             continue;
         }
         ignore_stack.push_directory(&subdir.path);
-        walk_directory(
+        let walked = walk_directory(
             &subdir.relative_path,
             child_depth,
             entries,
@@ -365,13 +370,18 @@ fn walk_directory(
             state,
         );
         ignore_stack.pop_directory();
+        walked?;
     }
+    Ok(())
 }
 
 /// Read a directory and return its entries sorted by name.
-fn read_dir_sorted(path: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
-    let mut entries: Vec<std::fs::DirEntry> =
-        std::fs::read_dir(path)?.filter_map(|e| e.ok()).collect();
+fn read_dir_sorted(path: &Path) -> anyhow::Result<Vec<std::fs::DirEntry>> {
+    let context = || format!("list workspace directory {}", path.display());
+    let mut entries = std::fs::read_dir(path)
+        .with_context(context)?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(context)?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     Ok(entries)
 }
@@ -393,6 +403,37 @@ mod tests {
         assert!(dirs.contains("src/lib"));
         assert!(!dirs.contains("src/lib/foo.rs"));
         assert!(!dirs.contains("README.md"));
+    }
+
+    #[test]
+    fn a_directory_open_failure_is_not_an_empty_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, b"file").unwrap();
+        let tracked = BTreeSet::new();
+        let mut ignore = IgnoreStack::new(None, &[]);
+        let error = walk_workspace(
+            &file,
+            &tracked,
+            &tracked,
+            &mut ignore,
+            WalkLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert!(
+            walk_workspace(
+                root.path(),
+                &tracked,
+                &tracked,
+                &mut ignore,
+                WalkLimits::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
