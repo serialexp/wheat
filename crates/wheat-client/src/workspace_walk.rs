@@ -25,7 +25,11 @@ use crate::sys::{self, EntryKind, OpenFile};
 /// Configuration bounds for the workspace walk.
 #[derive(Clone, Debug)]
 pub struct WalkLimits {
+    /// Physical directory entries the walk can consume, plus one lookahead
+    /// across the whole walk to distinguish truncation from reaching EOF.
     pub max_entries: usize,
+    /// Directories examined at and below the walk's starting directory,
+    /// including those pruned after probing for a Git marker.
     pub max_directories: usize,
     pub max_depth: usize,
 }
@@ -157,7 +161,7 @@ pub(crate) fn walk_below_in(
         submodules,
         tracked_dirs: &tracked_dirs,
         limits: &limits,
-        entries_visited: 0,
+        entries_remaining: limits.max_entries,
         directories_visited: 0,
         untracked: Vec::new(),
         truncated: false,
@@ -200,7 +204,11 @@ pub(crate) fn walk_below_in(
         }
         if !ignored {
             let dir = current.as_ref().unwrap_or(root);
-            walk_directory(dir, &prefix, depth, ignore_stack, &mut state, None)?;
+            if state.reserve_directory()
+                && let Some(entries) = state.read_directory(dir, &prefix)?
+            {
+                walk_directory(dir, &prefix, depth, ignore_stack, &mut state, entries)?;
+            }
         }
         Ok(())
     })();
@@ -234,10 +242,27 @@ fn open_child(parent: &File, name: &str, relative_path: &str) -> anyhow::Result<
         .with_context(|| format!("open workspace directory {relative_path:?}"))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static GIT_MARKER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn has_git_control(directory: &File, relative_path: &str) -> anyhow::Result<bool> {
-    sys::entry_kind_at(directory, ".git")
-        .map(|kind| kind.is_some())
-        .with_context(|| format!("inspect Git control entry in {relative_path:?}"))
+    // Probe all ASCII case spellings without enumerating the checkout. A
+    // marker of any kind is a boundary, including a dangling symlink.
+    for name in [
+        ".git", ".Git", ".gIt", ".giT", ".GIt", ".GiT", ".gIT", ".GIT",
+    ] {
+        #[cfg(test)]
+        GIT_MARKER_PROBES.set(GIT_MARKER_PROBES.get() + 1);
+        if sys::entry_kind_at(directory, name)
+            .with_context(|| format!("inspect Git control entry in {relative_path:?}"))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn push_rules(
@@ -291,10 +316,41 @@ struct WalkState<'a> {
     submodules: &'a BTreeSet<String>,
     tracked_dirs: &'a BTreeSet<String>,
     limits: &'a WalkLimits,
-    entries_visited: usize,
+    entries_remaining: usize,
     directories_visited: usize,
     untracked: Vec<UntrackedEntry>,
     truncated: bool,
+}
+
+impl WalkState<'_> {
+    fn reserve_directory(&mut self) -> bool {
+        if self.directories_visited == self.limits.max_directories {
+            self.truncated = true;
+            return false;
+        }
+        self.directories_visited += 1;
+        true
+    }
+
+    fn read_directory(
+        &mut self,
+        directory: &File,
+        prefix: &str,
+    ) -> anyhow::Result<Option<DirectoryListing>> {
+        let mut entries = Vec::new();
+        let complete = sys::visit_workspace_directory(
+            directory,
+            &mut self.entries_remaining,
+            |name, is_directory| entries.push((name.to_owned(), is_directory)),
+        )
+        .with_context(|| format!("list workspace directory {prefix:?}"))?;
+        if !complete {
+            self.truncated = true;
+            return Ok(None);
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(Some(entries))
+    }
 }
 
 /// A subdirectory [`walk_directory`] enters once it has listed its own directory.
@@ -314,34 +370,8 @@ fn walk_directory(
     depth: usize,
     ignore_stack: &mut IgnoreStack,
     state: &mut WalkState<'_>,
-    entries: Option<DirectoryListing>,
+    entries: DirectoryListing,
 ) -> anyhow::Result<()> {
-    if state.truncated {
-        return Ok(());
-    }
-
-    state.directories_visited += 1;
-    if state.directories_visited > state.limits.max_directories {
-        state.truncated = true;
-        return Ok(());
-    }
-
-    let entries = match entries {
-        Some(entries) => entries,
-        None => {
-            let (entries, truncated) = read_dir_sorted(
-                directory,
-                prefix,
-                state.limits.max_entries - state.entries_visited,
-            )?;
-            if truncated {
-                state.truncated = true;
-                return Ok(());
-            }
-            entries
-        }
-    };
-    state.entries_visited += entries.len();
     let mut subdirs = Vec::new();
     for (name, is_directory) in entries {
         let git_control = is_git_control(&name);
@@ -406,9 +436,7 @@ fn walk_directory(
             break;
         }
         let child_depth = depth + 1;
-        if child_depth > state.limits.max_depth
-            || state.directories_visited == state.limits.max_directories
-        {
+        if child_depth > state.limits.max_depth || !state.reserve_directory() {
             state.truncated = true;
             break;
         }
@@ -418,12 +446,7 @@ fn walk_directory(
             .next()
             .expect("nonempty path");
         let child = open_child(directory, name, &subdir.relative_path)?;
-        let (entries, truncated) = read_dir_sorted(
-            &child,
-            &subdir.relative_path,
-            state.limits.max_entries - state.entries_visited,
-        )?;
-        if entries.iter().any(|(name, _)| is_git_control(name)) {
+        if has_git_control(&child, &subdir.relative_path)? {
             // Another repository's checkout: listed as one entry, never entered.
             let nested = UntrackedEntry {
                 path: subdir.relative_path,
@@ -436,11 +459,9 @@ fn walk_directory(
             }
             continue;
         }
-        // A partial listing cannot tell whether this is a nested checkout.
-        if truncated {
-            state.truncated = true;
+        let Some(entries) = state.read_directory(&child, &subdir.relative_path)? else {
             break;
-        }
+        };
         push_rules(
             ignore_stack,
             &child,
@@ -453,33 +474,12 @@ fn walk_directory(
             child_depth,
             ignore_stack,
             state,
-            Some(entries),
+            entries,
         );
         ignore_stack.pop_directory();
         walked?;
     }
     Ok(())
-}
-
-/// Read a bounded directory listing in name order.
-fn read_dir_sorted(
-    directory: &File,
-    prefix: &str,
-    remaining: usize,
-) -> anyhow::Result<(DirectoryListing, bool)> {
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    sys::visit_workspace_directory(directory, |name, is_directory| {
-        if entries.len() == remaining {
-            truncated = true;
-            return false;
-        }
-        entries.push((name.to_owned(), is_directory));
-        true
-    })
-    .with_context(|| format!("list workspace directory {prefix:?}"))?;
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok((entries, truncated))
 }
 
 #[cfg(test)]
@@ -633,14 +633,16 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_wide_listing_respects_the_walk_limit() {
         let root = tempfile::tempdir().unwrap();
-        for i in 0..10 {
+        for i in 0..256 {
             std::fs::write(root.path().join(i.to_string()), "file").unwrap();
         }
         let tracked = BTreeSet::new();
         let mut ignore = IgnoreStack::new(None, &[]);
+        sys::DIRECTORY_ENTRY_READS.set(0);
         let result = walk_workspace(
             root.path(),
             &tracked,
@@ -654,6 +656,121 @@ mod tests {
         .unwrap();
         assert!(result.truncated);
         assert!(result.untracked.len() <= 3);
+        assert_eq!(sys::DIRECTORY_ENTRY_READS.get(), 4);
+    }
+
+    // APFS rejects malformed UTF-8 fixture names; the wide UTF-8 test above
+    // still checks the physical read bound there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_entries_count_toward_the_physical_read_limit() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..256 {
+            let name = OsString::from_vec(format!("{i:03}").bytes().chain([0xff]).collect());
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let tracked = BTreeSet::new();
+        let mut ignore = IgnoreStack::new(None, &[]);
+        sys::DIRECTORY_ENTRY_READS.set(0);
+        let result = walk_workspace(
+            root.path(),
+            &tracked,
+            &tracked,
+            &mut ignore,
+            WalkLimits {
+                max_entries: 3,
+                ..WalkLimits::default()
+            },
+        )
+        .unwrap();
+        // One lookahead establishes that this is truncation rather than EOF.
+        assert_eq!(sys::DIRECTORY_ENTRY_READS.get(), 4);
+        assert!(result.truncated);
+        assert!(result.untracked.is_empty());
+
+        sys::DIRECTORY_ENTRY_READS.set(0);
+        let result = walk_workspace(
+            root.path(),
+            &tracked,
+            &tracked,
+            &mut ignore,
+            WalkLimits {
+                max_entries: 256,
+                ..WalkLimits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sys::DIRECTORY_ENTRY_READS.get(), 256);
+        assert!(!result.truncated);
+        assert!(result.untracked.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_marker_probes_do_not_list_nested_repositories_and_use_directory_budget() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            let child = root.path().join(name);
+            std::fs::create_dir(&child).unwrap();
+            std::os::unix::fs::symlink("absent", child.join(".GIT")).unwrap();
+            // The nested checkout is also opaque to ignore-rule loading.
+            std::fs::write(child.join(".wheatignore"), b"\xff").unwrap();
+            for i in 0..256 {
+                std::fs::write(child.join(i.to_string()), b"").unwrap();
+            }
+        }
+        let tracked = BTreeSet::new();
+        let mut ignore = IgnoreStack::new(None, &[]);
+        for max_directories in [2, 3] {
+            sys::DIRECTORY_ENTRY_READS.set(0);
+            GIT_MARKER_PROBES.set(0);
+            let result = walk_workspace(
+                root.path(),
+                &tracked,
+                &tracked,
+                &mut ignore,
+                WalkLimits {
+                    max_entries: 2,
+                    max_directories,
+                    ..WalkLimits::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(sys::DIRECTORY_ENTRY_READS.get(), 2);
+            assert!((1..=8 * (max_directories - 1)).contains(&GIT_MARKER_PROBES.get()));
+            assert_eq!(result.truncated, max_directories == 2);
+            assert_eq!(result.untracked.len(), 2);
+            assert_eq!(result.untracked[0].path, "a");
+            assert_eq!(
+                result.untracked[0].classification,
+                UntrackedClassification::NestedRepository
+            );
+            assert_eq!(result.untracked[1].path, "b");
+            assert_eq!(
+                result.untracked[1].classification,
+                if max_directories == 2 {
+                    UntrackedClassification::Untracked
+                } else {
+                    UntrackedClassification::NestedRepository
+                },
+            );
+        }
+        sys::DIRECTORY_ENTRY_READS.set(0);
+        assert!(
+            walk_below(
+                root.path(),
+                &tracked,
+                &tracked,
+                &mut ignore,
+                WalkLimits::default(),
+                "a"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(sys::DIRECTORY_ENTRY_READS.get(), 0);
     }
 
     #[test]

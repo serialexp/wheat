@@ -670,14 +670,21 @@ mod posix {
         Ok(())
     }
 
-    /// Visits UTF-8 names and their no-follow directory bit. Only filesystems
-    /// that omit d_type need a second (descriptor-relative) lookup.
+    /// Spends one unit of `remaining` per physical entry, even if the name
+    /// cannot be represented or the entry disappeared after enumeration.
+    /// Returns `false` on truncation, after at most one lookahead entry.
+    /// Only filesystems without d_type need a descriptor-relative lookup.
     pub(crate) fn visit_workspace_directory(
         directory: &File,
-        mut visit: impl FnMut(&str, bool) -> bool,
-    ) -> io::Result<()> {
+        remaining: &mut usize,
+        mut visit: impl FnMut(&str, bool),
+    ) -> io::Result<bool> {
         let mut cursor = DirectoryNames::open(directory)?;
         while let Some((name, kind)) = cursor.next_entry()? {
+            if *remaining == 0 {
+                return Ok(false);
+            }
+            *remaining -= 1;
             let Some(name) = name.to_str() else { continue };
             let is_directory = match kind {
                 libc::DT_DIR => true,
@@ -687,11 +694,14 @@ mod posix {
                 },
                 _ => false,
             };
-            if !visit(name, is_directory) {
-                break;
-            }
+            visit(name, is_directory);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        pub(crate) static DIRECTORY_ENTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     struct DirectoryNames(std::ptr::NonNull<libc::DIR>);
@@ -732,6 +742,8 @@ mod posix {
                 }
                 let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                 if name != b"." && name != b".." {
+                    #[cfg(test)]
+                    DIRECTORY_ENTRY_READS.set(DIRECTORY_ENTRY_READS.get() + 1);
                     return Ok(Some((OsStr::from_bytes(name), unsafe { (*entry).d_type })));
                 }
             }
@@ -902,8 +914,9 @@ mod unsupported {
 
     pub(crate) fn visit_workspace_directory(
         _directory: &File,
-        _visit: impl FnMut(&str, bool) -> bool,
-    ) -> io::Result<()> {
+        _remaining: &mut usize,
+        _visit: impl FnMut(&str, bool),
+    ) -> io::Result<bool> {
         unsupported()
     }
 
