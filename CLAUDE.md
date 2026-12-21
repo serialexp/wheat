@@ -24,8 +24,10 @@ revision pinned in the scripts).
 
 - `just check`, `just clippy`, `just fmt-check`, `just test` (nextest plus doctests).
 - `just check-windows`: everything must build for Windows, though workspace file
-  operations only run on Linux. New operating-system calls in wheat-client go through
-  `crates/wheat-client/src/sys.rs`, not `libc` or `cfg` at the call site.
+  operations on `main` support Linux and macOS, not Windows. The published v0.3.16
+  macOS and Windows archives are still server-only. New operating-system calls in
+  wheat-client go through `crates/wheat-client/src/sys.rs`, not `libc` or `cfg` at
+  the call site.
 - Use `cargo nextest`, not plain `cargo test`: several suites rely on each test having
   its own process.
 - Each crate builds its integration tests as one binary, `integration`
