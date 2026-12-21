@@ -99,12 +99,21 @@ Wheat locks coordinate Wheat writers, not unrelated OS processes.
   directory. Verify the store layout and SQLite index entries before handing
   paths to the packed store, publication and index backends. Internals of an
   initialized store remain trusted private state; do not recursively scan the
-  store at open.
+  store at open. Repository and catalog locks, session markers, and writable
+  active logs use no-follow opens relative to held directories on Linux and
+  macOS. SQLite still resolves sidecars by pathname and requires cooperative
+  writers for the entire connection lifetime.
 - **Git projection:** check the private projection directory components before
   handing the path to Git. The bare repo's contents/configuration and the local
   Git environment remain trusted; this is not a tracked-workspace write API.
   Submodule checkout instead runs with the open private stage as the child's
-  working directory and publishes with handle-relative rename.
+  working directory and publishes with handle-relative rename. The checkout
+  is confirmed at the selected workspace path before reporting it. A rename
+  can succeed into a moved parent; Wheat reports that mismatch without trying
+  to undo the rename. Cross-filesystem publication fails with `EXDEV`; there
+  is no copy fallback. Empty-directory exchange has no process-death journal.
+  A displaced entry can remain in the private stage after interruption, and
+  cleanup can retain an overdeep stage for manual inspection.
 - **Store stages:** publication and cleanup use the held directory; APIs that
   take a pathname must check that it still names the held private stage before
   writing. Repository creation and copy, network import/export, and atomic Git
@@ -120,7 +129,14 @@ Wheat locks coordinate Wheat writers, not unrelated OS processes.
 
 ## Verification boundary
 
+Each model fixture samples one native `Equivalence` policy per run. The
+workspace walker charges physical entries before classification and uses
+up to eight no-follow `.git` marker stats per directory. Git pathname probes
+check the held directory before and after the handoff, not against hostile
+concurrent substitution.
+
 Native tests on APFS case-sensitive and case-insensitive variants settle which spellings are preserved by the native rename, including composed/decomposed Unicode. Native tests on NTFS and Linux casefold are required when those backends are enabled. Unsupported filesystem behavior must not be disguised as a successful materialization.
+
 ## Review
 
 Codex and Antigravity independently reviewed the draft. Both identified that a
