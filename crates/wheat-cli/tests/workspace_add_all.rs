@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Integration tests for `wheat add --all` workspace-wide capture, and for adding a
 //! directory.

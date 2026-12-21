@@ -2,7 +2,7 @@
 //! allowed with `--allow-dot-git`, and a refused clone can be finished later.
 //! The test process has no terminal, so every command here is non-interactive.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};

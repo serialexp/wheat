@@ -188,7 +188,7 @@ fn import_one(root: &Path, gitignore: &str) -> Result<Result<String, &'static st
         }
         return Err(error).with_context(|| format!("cannot write {wheatignore}"));
     }
-    directory.sync_all()?;
+    sys::sync_directory(&directory)?;
     Ok(Ok(wheatignore))
 }
 

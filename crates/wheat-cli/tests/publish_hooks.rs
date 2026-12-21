@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! An embedder's publish hooks, around real publishes: the check sees what the sender
 //! asks for before it joins the head and can refuse it, and the durable batch is

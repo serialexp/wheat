@@ -41,7 +41,7 @@ use crate::{
     PublicationError, PublicationStore, RepositoriesDirectory, RepositoryDirectory,
     RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError, RepositoryReader,
     packed::files::{StoreFile, classify},
-    sync_filesystem,
+    sync_staged_directory,
 };
 
 pub(crate) const MANIFEST: &str = "bundle.manifest";
@@ -226,7 +226,7 @@ impl StructureExport {
             content_chunks: listing.chunks,
         };
         write_new(&stage.join(MANIFEST), &encode_bundle_manifest(&manifest)?)?;
-        sync_filesystem(&stage)?;
+        sync_staged_directory(&stage)?;
         pending.install()?;
         pending.sync_parent()?;
         Ok(manifest)

@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Status and the workspace's stat cache: an unchanged file is not read again, a
 //! changed stat is, and a long binary file found modified by its samples is not read

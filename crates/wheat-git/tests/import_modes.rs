@@ -27,6 +27,20 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
+fn git_status(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     git(root.path(), &["init", "-b", "main"]);
@@ -461,7 +475,23 @@ async fn atomic_import_handles_repeated_file_edits_beyond_delta_depth() {
 
     let head = atomic_import(git.path(), &destination, "refs/heads/main")
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let object = match &error {
+                AtomicImportError::Stage(StagedImportError::Git(message)) => message
+                    .split_ascii_whitespace()
+                    .find(|word| word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())),
+                _ => None,
+            };
+            let count = git_status(git.path(), &["count-objects", "-v"]);
+            let fsck = git_status(git.path(), &["fsck", "--connectivity-only", "--no-dangling"]);
+            let lookup = object.map(|oid| git_status(git.path(), &["cat-file", "-t", oid]));
+            let pack_files: Vec<_> = std::fs::read_dir(git.path().join(".git/objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            let gc_log = std::fs::read_to_string(git.path().join(".git/gc.log"));
+            panic!("{error:?}; count={count:?}; connectivity={fsck:?}; lookup={lookup:?}; packs={pack_files:?}; gc={gc_log:?}");
+        });
     let objects = PackedObjectStore::open(destination.join("storage")).unwrap();
     let content = objects.content_store();
     let reader = RepositoryReader::new(&objects, &content);

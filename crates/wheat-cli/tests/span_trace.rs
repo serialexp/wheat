@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! `WHEAT_TRACE` and `WHEAT_TRACE_SUMMARY` report where a command spent its time, and
 //! `WHEAT_STORE_STATS` what it read from its store.
 

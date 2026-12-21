@@ -334,7 +334,7 @@ impl WorkspaceRegistry {
             if existing == *pin {
                 // Most commands publish the pin they read. Syncing the directory
                 // still makes an earlier rename durable if its sync was cut off.
-                open_directory_no_follow(&directory)?.sync_all()?;
+                crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
                 return Ok(());
             }
         }
@@ -360,7 +360,7 @@ impl WorkspaceRegistry {
             .persist(&destination)
             .map_err(|error| error.error)
             .with_context(|| format!("publish workspace pin {}", destination.display()))?;
-        open_directory_no_follow(&directory)?.sync_all()?;
+        crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
         Ok(())
     }
 
@@ -388,7 +388,7 @@ impl WorkspaceRegistry {
         );
         fs::remove_file(&path)
             .with_context(|| format!("remove workspace pin {}", path.display()))?;
-        open_directory_no_follow(&directory)?.sync_all()?;
+        crate::sys::sync_directory(&open_directory_no_follow(&directory)?)?;
         Ok(())
     }
 
@@ -475,7 +475,7 @@ impl WorkspaceRegistry {
     fn ensure_registry_directory(&self) -> Result<PathBuf> {
         let path = self.store_root.join(REGISTRY_DIRECTORY);
         match fs::create_dir(&path) {
-            Ok(()) => open_directory_no_follow(&self.store_root)?.sync_all()?,
+            Ok(()) => crate::sys::sync_directory(&open_directory_no_follow(&self.store_root)?)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(error)

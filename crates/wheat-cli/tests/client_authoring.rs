@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! The desktop client's writes: adding files to a change, creating and selecting
 //! changes, and restoring files, called as a library against a workspace the `wheat`

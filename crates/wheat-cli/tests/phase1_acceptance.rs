@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
     fs,
@@ -317,7 +317,11 @@ fn phase_one_routine_single_target_workflow_across_processes() {
     );
     assert_eq!(imported["command"], "import");
     assert!(!harness.workspace.join("repository.head").exists());
-    assert!(harness.store().starts_with(&harness.stores));
+    assert!(
+        harness
+            .store()
+            .starts_with(harness.stores.canonicalize().unwrap())
+    );
     assert_workspace_entries(
         &harness.workspace,
         vec![

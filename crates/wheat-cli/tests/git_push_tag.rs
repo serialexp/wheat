@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! `wheat push --tag`: annotated tags whose object IDs never change.
 //!
 //! The point of these tests is that the same label gives the same tag object and the

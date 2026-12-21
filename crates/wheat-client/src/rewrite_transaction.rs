@@ -262,7 +262,7 @@ fn apply_side(
     }
     fs::remove_file(transaction_path(store_root))
         .context("remove completed rewrite transaction")?;
-    File::open(store_root)?.sync_all()?;
+    crate::sys::sync_directory(&File::open(store_root)?)?;
     Ok(())
 }
 
@@ -400,7 +400,7 @@ fn write_transaction(store_root: &Path, transaction: &Transaction) -> Result<()>
     temporary
         .persist(transaction_path(store_root))
         .map_err(|error| error.error)?;
-    File::open(store_root)?.sync_all()?;
+    crate::sys::sync_directory(&File::open(store_root)?)?;
     Ok(())
 }
 

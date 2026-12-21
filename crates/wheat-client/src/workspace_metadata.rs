@@ -393,7 +393,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::File::open(parent)?.sync_all()
+    crate::sys::sync_directory(&fs::File::open(parent)?)
 }
 
 #[cfg(test)]

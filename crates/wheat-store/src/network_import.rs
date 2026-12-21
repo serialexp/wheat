@@ -30,6 +30,7 @@ use wheat_core::{
     RepositoryStateId, VerifiedContent,
 };
 
+use crate::durability::create_dir_all_durable;
 use crate::{
     BundleError, CollectionError, ContentSetStore, ContentStore, ContentStoreError,
     NetworkDirectory, ObjectStoreError, PackedObjectStore, PendingRepository, PlacedRepository,
@@ -40,7 +41,7 @@ use crate::{
     read_bundle_content_chunk, read_bundle_manifest,
     repositories_directory::{HEAD_FILE, HEADS, NAMES, NETWORKS, read_location, write_location},
     repository_directory::{NameLock, sweep},
-    sync_filesystem,
+    sync_directory, sync_staged_directory,
 };
 
 /// How an import batches the content it adds, which bounds its memory.
@@ -263,12 +264,16 @@ impl RepositoriesDirectory {
     ) -> Result<ImportedNetwork, ImportError> {
         let mut targets = self.targets(&incoming, names)?;
         let networks = self.root().join(NETWORKS);
-        fs::create_dir_all(&networks)?;
+        create_dir_all_durable(&networks)?;
         // Every lock first, held to the end, so nothing else creates, forks or
         // deletes these names meanwhile.
         let mut locks = Vec::with_capacity(targets.len());
+        let mut previous_parent = None;
         for target in &targets {
-            fs::create_dir_all(&target.parent)?;
+            if previous_parent != Some(&target.parent) {
+                create_dir_all_durable(&target.parent)?;
+                previous_parent = Some(&target.parent);
+            }
             locks.push(NameLock::of(&target.parent, target.repo)?);
         }
         for target in &targets {
@@ -287,6 +292,13 @@ impl RepositoriesDirectory {
         let mut pending: Option<PendingRepository> = None;
         if resumed {
             self.check_resume(&directory, &incoming, &targets)?;
+            // A prior attempt may have stopped between install and parent sync.
+            sync_directory(&networks)?;
+            #[cfg(target_os = "macos")]
+            {
+                let first = targets.first().expect("an import names a repository");
+                fs::File::open(directory.head(first.location.repository))?.sync_all()?;
+            }
         } else {
             let first = targets.first().expect("an import names a repository");
             let mut staged = PendingRepository::stage(
@@ -305,7 +317,7 @@ impl RepositoriesDirectory {
             add_content(content, &feed, limits).await?;
             validate_stage(&stage, &incoming.repositories, content).await?;
             remove_skipped(&stage.storage(), Path::new("storage"))?;
-            sync_filesystem(stage.root())?;
+            sync_staged_directory(stage.root())?;
             staged.install()?;
             staged.sync_parent()?;
             pending = Some(staged);

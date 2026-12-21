@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! A fetch takes the remote's label moves and deletions, unless they would hide local
 //! work: a frontier of the label's local view that the new view does not cover and no

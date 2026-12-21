@@ -285,3 +285,16 @@ async fn a_copy_never_opened_can_be_deleted() {
 
     assert!(!copy.root().exists());
 }
+
+#[test]
+fn installing_a_stage_does_not_replace_a_directory_that_appeared_after_begin() {
+    let parent = tempfile::tempdir().unwrap();
+    let directory = RepositoryDirectory::new(parent.path().join("repo"));
+    let mut pending = directory.begin_create().unwrap();
+    // Renaming onto an empty directory would succeed without no-replace.
+    std::fs::create_dir(directory.root()).unwrap();
+    let error = pending.install().unwrap_err();
+    assert!(matches!(error, RepositoryDirectoryError::Exists(path) if path == directory.root()));
+    assert!(pending.directory().root().is_dir());
+    assert!(directory.root().read_dir().unwrap().next().is_none());
+}

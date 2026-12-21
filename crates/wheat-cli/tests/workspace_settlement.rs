@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! `add` settles the materialized pin for captured workspace bytes, and `materialize`
 //! accepts workspace leaves that already hold their exact target value.
 

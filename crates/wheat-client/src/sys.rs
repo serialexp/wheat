@@ -1,9 +1,8 @@
 //! The operating-system calls behind workspace files and transactions: opens that
 //! never follow a symlink, calls relative to an open directory, and a few others.
 //!
-//! Wheat runs only on Linux. Elsewhere every call fails with `Unsupported`, so the
-//! code above it still builds and cannot quietly fall back to path-based calls that
-//! race or follow symlinks.
+//! Unsupported targets cannot quietly fall back to path-based calls that race or
+//! follow symlinks.
 
 use std::io;
 
@@ -66,6 +65,19 @@ pub enum Rename {
     Exchange,
 }
 
+/// Whether the platform can flush all staged file data in a single batch.
+pub const BATCH_STAGING_FLUSH: bool = cfg!(target_os = "linux");
+
+/// Flushes directories on portable backends, or the entire staging batch on Linux.
+pub fn sync_staged_batch(directory: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return posix::sync_filesystem(directory);
+    #[cfg(not(target_os = "linux"))]
+    sync_directory(directory)
+}
+
+pub use wheat_store::sync_directory_handle as sync_directory;
+
 /// Whether `error` says a directory could not be removed because it has entries.
 pub fn is_directory_not_empty(error: &io::Error) -> bool {
     matches!(
@@ -74,19 +86,19 @@ pub fn is_directory_not_empty(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::*;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use posix::*;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use unsupported::*;
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod posix {
     use std::{
-        ffi::CString,
-        fs::{self, File, Metadata, OpenOptions},
+        ffi::{CString, OsString},
+        fs::{File, Metadata, OpenOptions},
         io,
         os::{
-            fd::{AsFd, AsRawFd, FromRawFd},
+            fd::{AsRawFd, FromRawFd},
             unix::fs::{MetadataExt, OpenOptionsExt},
         },
         path::Path,
@@ -240,10 +252,7 @@ mod linux {
     ) -> io::Result<()> {
         let source_name = c_string(source_name.as_bytes())?;
         let destination_name = c_string(destination_name.as_bytes())?;
-        let flags = match how {
-            Rename::NoReplace => libc::RENAME_NOREPLACE,
-            Rename::Exchange => libc::RENAME_EXCHANGE,
-        };
+        #[cfg(target_os = "linux")]
         let result = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -251,7 +260,23 @@ mod linux {
                 source_name.as_ptr(),
                 destination.as_raw_fd(),
                 destination_name.as_ptr(),
-                flags,
+                match how {
+                    Rename::NoReplace => libc::RENAME_NOREPLACE,
+                    Rename::Exchange => libc::RENAME_EXCHANGE,
+                },
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                source.as_raw_fd(),
+                source_name.as_ptr(),
+                destination.as_raw_fd(),
+                destination_name.as_ptr(),
+                match how {
+                    Rename::NoReplace => libc::RENAME_EXCL,
+                    Rename::Exchange => libc::RENAME_SWAP,
+                },
             )
         };
         if result == 0 {
@@ -263,16 +288,58 @@ mod linux {
 
     /// Waits until every dirty write on the filesystem holding `file` is durable:
     /// one flush for many files' data, where a sync per file flushes once each.
-    pub fn sync_filesystem(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_filesystem(file: &File) -> io::Result<()> {
         check(unsafe { libc::syncfs(file.as_raw_fd()) })
     }
 
-    /// Lists a directory this process holds open, through `/proc/self/fd`. The
-    /// duplicate descriptor is owned (and close-on-exec), so it is closed on every
-    /// path, errors included.
-    pub fn read_open_directory(directory: &File) -> io::Result<fs::ReadDir> {
-        let duplicate = directory.as_fd().try_clone_to_owned()?;
-        fs::read_dir(format!("/proc/self/fd/{}", duplicate.as_raw_fd()))
+    /// Enumerates the open directory, even after its name has changed.
+    pub fn read_open_directory(
+        directory: &File,
+    ) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+        // Reopen `.` relative to the handle; dup would share the read offset.
+        let file = open_directory_at(directory, ".")?;
+        let cursor = unsafe { libc::fdopendir(file.as_raw_fd()) };
+        let cursor = std::ptr::NonNull::new(cursor).ok_or_else(io::Error::last_os_error)?;
+        // fdopendir takes ownership only on success.
+        std::mem::forget(file);
+        Ok(DirectoryNames(cursor))
+    }
+
+    struct DirectoryNames(std::ptr::NonNull<libc::DIR>);
+
+    impl Drop for DirectoryNames {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    impl Iterator for DirectoryNames {
+        type Item = io::Result<OsString>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            loop {
+                // At EOF readdir returns null without setting errno. An entry
+                // is borrowed from the stream until the next call to readdir.
+                #[cfg(target_os = "linux")]
+                let errno = unsafe { libc::__errno_location() };
+                #[cfg(target_os = "macos")]
+                let errno = unsafe { libc::__error() };
+                let entry = unsafe {
+                    *errno = 0;
+                    libc::readdir(self.0.as_ptr())
+                };
+                if entry.is_null() {
+                    return (unsafe { *errno } != 0).then(|| Err(io::Error::last_os_error()));
+                }
+                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if name != b"." && name != b".." {
+                    return Some(Ok(std::ffi::OsStr::from_bytes(name).to_owned()));
+                }
+            }
+        }
     }
 
     /// Whether two opened files are the same file.
@@ -307,10 +374,11 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
     use std::{
-        fs::{self, File, Metadata},
+        ffi::OsString,
+        fs::{File, Metadata},
         io,
         path::Path,
     };
@@ -320,7 +388,7 @@ mod unsupported {
     fn unsupported<T>() -> io::Result<T> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Wheat's workspace file operations need Linux",
+            "Wheat's workspace file operations need Linux or macOS",
         ))
     }
 
@@ -370,11 +438,9 @@ mod unsupported {
         unsupported()
     }
 
-    pub fn sync_filesystem(_file: &File) -> io::Result<()> {
-        unsupported()
-    }
-
-    pub fn read_open_directory(_directory: &File) -> io::Result<fs::ReadDir> {
+    pub fn read_open_directory(
+        _directory: &File,
+    ) -> io::Result<std::iter::Empty<io::Result<OsString>>> {
         unsupported()
     }
 
@@ -402,7 +468,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn new_file(mode: u32) -> OpenFile {
         OpenFile {
             read: false,
@@ -413,7 +479,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn entries_are_described_without_following_symlinks() {
         use std::os::unix::fs::symlink;
@@ -440,13 +506,33 @@ mod tests {
 
         let mut names = read_open_directory(&directory)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap().into_string().unwrap())
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, ["directory", "file", "link"]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn directory_read_survives_rename_and_has_independent_cursors() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("original"), b"").unwrap();
+        let dir = open_directory(&old).unwrap();
+        fs::rename(&old, temp.path().join("moved")).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("replacement"), b"").unwrap();
+
+        let mut first = read_open_directory(&dir).unwrap();
+        assert_eq!(first.next().unwrap().unwrap(), "original");
+        let mut second = read_open_directory(&dir).unwrap();
+        assert_eq!(second.next().unwrap().unwrap(), "original");
+        assert!(first.next().is_none());
+        assert!(second.next().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn opens_refuse_a_symlink_in_the_last_component() {
         use std::os::unix::fs::symlink;
@@ -473,7 +559,7 @@ mod tests {
         assert_eq!(fs::read(root.path().join("lock")).unwrap(), b"kept");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn created_files_and_directories_take_the_requested_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -500,7 +586,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn renames_keep_or_swap_the_destination() {
         let root = tempfile::tempdir().unwrap();
@@ -518,7 +604,7 @@ mod tests {
         assert_eq!(fs::read(root.path().join("c")).unwrap(), b"b");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn removal_tells_a_nonempty_directory_apart() {
         let root = tempfile::tempdir().unwrap();
@@ -536,7 +622,7 @@ mod tests {
         assert!(!is_directory_not_empty(&error));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn identity_and_free_space_come_from_the_filesystem() {
         let root = tempfile::tempdir().unwrap();
@@ -553,9 +639,9 @@ mod tests {
         assert!(available_bytes(root.path()).unwrap() > 0);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
-    fn every_call_is_refused_off_linux() {
+    fn every_call_is_refused_on_unsupported_targets() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("file"), b"bytes").unwrap();
         let file = File::open(root.path().join("file")).unwrap();

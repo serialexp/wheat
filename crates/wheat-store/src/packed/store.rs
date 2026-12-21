@@ -40,7 +40,7 @@ use crate::{
     content_generation_shard_pack_path,
     content_repack::{plan_content_repack, prepare_content_repack},
     metadata_repack::{HistoryPlan, HistoryPlanLimits, MetadataDeltaPlan, plan_history_deltas},
-    read_content_generation,
+    read_content_generation, sync_directory,
 };
 
 const DEFAULT_LOOSE_THRESHOLD: usize = 128 * 1024;
@@ -412,7 +412,7 @@ impl PackedObjectStore {
     }
 
     /// Opens storage for an isolated transaction whose entire directory remains
-    /// invisible until [`crate::sync_filesystem`] and atomic installation.
+    /// invisible until [`crate::sync_staged_directory`] and atomic installation.
     pub fn open_deferred(root: impl AsRef<Path>) -> Result<Self, ObjectStoreError> {
         Self::open_with_options(root, DEFAULT_LOOSE_THRESHOLD, Durability::Deferred, false)
     }
@@ -1332,7 +1332,7 @@ fn stage_content_generation(
         file.write_all(&manifest.encode_shard(shard).map_err(corrupt)?)?;
         file.sync_all()?;
     }
-    File::open(&generation_dir)?.sync_all()?;
+    sync_directory(&generation_dir)?;
     // The index names every shard by digest; writing it last means an
     // authenticated index implies its shards were already durable.
     let index = manifest.index().map_err(corrupt)?;
@@ -1350,7 +1350,7 @@ fn stage_content_generation(
     ))?;
     file.write_all(&encoded)?;
     file.sync_all()?;
-    File::open(&directory)?.sync_all()?;
+    sync_directory(&directory)?;
     Ok(PhysicalContentGeneration {
         generation: manifest.generation,
         manifest: digest,
@@ -1499,7 +1499,7 @@ fn remove_partial_generations(root: &Path, retained: u64) -> Result<(), RepackEr
         removed = true;
     }
     if removed {
-        File::open(&directory)?.sync_all()?;
+        sync_directory(&directory)?;
     }
     Ok(())
 }
@@ -1535,7 +1535,7 @@ fn remove_partial_generation(directory: &Path, generation: u64) -> Result<(), Re
             )));
         }
         fs::remove_dir_all(&path)?;
-        File::open(directory)?.sync_all()?;
+        sync_directory(directory)?;
     }
     Ok(())
 }
@@ -1555,7 +1555,7 @@ fn remove_staged_content_generation(
         if manifest.exists() {
             fs::remove_file(manifest)?;
         }
-        File::open(directory)?.sync_all()?;
+        sync_directory(&directory)?;
     }
     Ok(())
 }
@@ -1614,7 +1614,7 @@ fn retire_repacked_content(
             }
         }
         for shard in changed_shards {
-            File::open(shard)?.sync_all()?;
+            sync_directory(&shard)?;
         }
         Ok(())
     })();
@@ -1668,7 +1668,7 @@ fn retire_repacked_content(
         retired = true;
     }
     if retired {
-        File::open(&directory)?.sync_all()?;
+        sync_directory(&directory)?;
     }
     Ok(())
 }

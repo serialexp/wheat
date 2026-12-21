@@ -342,9 +342,8 @@ fn holds_store(root: &Path) -> bool {
 }
 
 fn ensure_control_directory_owned(control: &fs::File) -> Result<()> {
-    for entry in sys::read_open_directory(control)? {
-        let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| {
+    for name in sys::read_open_directory(control)? {
+        let name = name?.into_string().map_err(|_| {
             anyhow::anyhow!("workspace control directory contains a non-UTF-8 name")
         })?;
         if !OWNED_CONTROL_ENTRIES.contains(&name.as_str()) {
@@ -393,7 +392,7 @@ fn remove_control_directory(root: &Path, control: &fs::File) -> Result<()> {
         "workspace control directory changed during unregister"
     );
     fs::remove_dir(root.join(".wheat"))?;
-    fs::File::open(root)?.sync_all()?;
+    sys::sync_directory(&fs::File::open(root)?)?;
     Ok(())
 }
 

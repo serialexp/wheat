@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Content that does not fit one protocol message goes through `wheat publish` and
 //! `wheat clone`: a file larger than a message is uploaded and downloaded in chunks,

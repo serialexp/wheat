@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat clone` gets a whole history from the server's push, and `wheat fetch`
 //! afterwards gets only what changed since the last fetch.

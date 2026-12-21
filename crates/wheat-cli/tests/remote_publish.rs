@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat publish` when the remote moved since the last fetch: the server joins the
 //! publish with what was published in between, as a fetch would, and refuses only

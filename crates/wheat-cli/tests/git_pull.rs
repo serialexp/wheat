@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat pull <git-url>`: what it appends, how it moves local work, and what it
 //! refuses.

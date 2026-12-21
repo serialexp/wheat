@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat publish` moves the active label to the workspace's view before it sends
 //! anything, under the checks `label move` makes, and the server takes a label only

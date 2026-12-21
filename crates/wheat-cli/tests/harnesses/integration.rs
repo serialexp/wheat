@@ -3,16 +3,16 @@
 //! binary links most of Wheat. `crates/wheat-core/tests/test_binaries.rs` checks
 //! that every file is listed.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../git_team/mod.rs"]
 mod git_team;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../remote_support/mod.rs"]
 mod remote_support;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../sandbox/mod.rs"]
 mod sandbox;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../support/mod.rs"]
 mod support;
 

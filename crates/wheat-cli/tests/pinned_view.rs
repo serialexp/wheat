@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! A workspace made for one exact view, as a CI runner checks out the view that
 //! triggered it after its label moved on: it shows that view and follows no label,

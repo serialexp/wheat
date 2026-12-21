@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Forks served from a repositories directory: a fork shares its parent's network,
 //! and content is kept once for every network.

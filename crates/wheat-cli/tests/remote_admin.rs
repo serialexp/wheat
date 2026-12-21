@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat admin` against a server run with a repositories directory: the maintenance
 //! operations a person gives through the real interface.

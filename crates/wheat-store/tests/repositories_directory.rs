@@ -32,8 +32,9 @@ async fn labels(network: &NetworkDirectory, head: wheat_store::RepositoryHead) -
 
 #[tokio::test]
 async fn a_new_repository_has_a_network_of_its_own() {
-    let root = tempfile::tempdir().unwrap();
-    let repositories = RepositoriesDirectory::new(root.path());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("new/repositories");
+    let repositories = RepositoriesDirectory::new(&root);
 
     let first = repositories
         .create_empty("alice/one", "main")
@@ -60,8 +61,8 @@ async fn a_new_repository_has_a_network_of_its_own() {
     );
     assert_eq!(labels(&network, first.head).await, ["main"]);
     // Only the names are left beside the names: no stage, no half-written record.
-    assert_eq!(names(&root.path().join("names/alice")), ["one", "two"]);
-    assert_eq!(names(&root.path().join("networks")).len(), 2);
+    assert_eq!(names(&root.join("names/alice")), ["one", "two"]);
+    assert_eq!(names(&root.join("networks")).len(), 2);
 }
 
 #[tokio::test]

@@ -122,11 +122,11 @@ pub(crate) fn emit_error(format: OutputFormat, command: &str, error: &Error) -> 
 }
 
 pub(crate) fn require_supported_platform() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(CliFailure::UnsupportedPlatform.into())
     }

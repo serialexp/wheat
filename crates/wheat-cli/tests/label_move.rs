@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `wheat label move`: forward moves, refusals, `--force`, the workspace rebind and
 //! its recovery from an interruption on either side of the head's CAS.

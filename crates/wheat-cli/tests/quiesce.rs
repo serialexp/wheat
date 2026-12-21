@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Holding a served repository still to copy it: publishes are refused for the
 //! moment with a retryable error, fetches go on, the copy serves what was published,

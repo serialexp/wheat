@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! `--store-in-workspace`: a workspace that keeps its store in `.wheat/store`, so the
 //! workspace directory holds everything, as a CI job container that mounts only its

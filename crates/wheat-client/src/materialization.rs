@@ -300,7 +300,7 @@ fn release_submodule_directory(root: &Path, path: &str) -> Result<()> {
         }
         let (parent, name) = open_parent(root, relative)?;
         match remove_directory_if_exists(&parent, name) {
-            Ok(()) => parent.sync_all()?,
+            Ok(()) => sys::sync_directory(&parent)?,
             Err(error) if is_directory_not_empty(&error) => return Ok(()),
             Err(error) => return Err(error),
         }
@@ -1359,7 +1359,7 @@ pub fn validate_path(path: &str) -> Result<()> {
     let mut components = path.split('/');
     let first = components.next().expect("nonempty");
     ensure!(
-        !RESERVED.contains(&first),
+        !RESERVED.iter().any(|name| name.eq_ignore_ascii_case(first)),
         "tree contains reserved path {first:?}"
     );
     ensure!(
@@ -1696,7 +1696,7 @@ fn apply_batched<'a>(
             }
             Err(error) => return Err(error),
         }
-        parent.sync_all()?;
+        sys::sync_directory(&parent)?;
         checkpoint("empty-directory-removed")?;
     }
     apply_loaded(root, tx, loaded, planner, syncs)?;
@@ -1800,8 +1800,9 @@ fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Workspace directories whose renames a batch has not yet made durable. Each is
-/// synced once when the batch is applied, then the transaction directory.
+/// Workspace directories whose renames a batch has not yet made durable. Keep
+/// the actual handles, but bound their number independently of the install count:
+/// a wide batch can otherwise exhaust macOS's default 256-descriptor limit.
 #[derive(Default)]
 struct BatchSyncs<'a> {
     directories: HashMap<&'a str, File>,
@@ -1809,17 +1810,30 @@ struct BatchSyncs<'a> {
 
 impl<'a> BatchSyncs<'a> {
     /// Remembers `parent`, the open parent directory of `path`.
-    fn defer(&mut self, path: &'a str, parent: File) {
+    fn defer(&mut self, path: &'a str, parent: File) -> Result<()> {
+        const MAX_PENDING_DIRECTORIES: usize = 64;
         let key = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        self.directories.entry(key).or_insert(parent);
+        if self.directories.contains_key(key) {
+            return Ok(());
+        }
+        if self.directories.len() == MAX_PENDING_DIRECTORIES {
+            self.flush_parents()?;
+        }
+        self.directories.insert(key, parent);
+        Ok(())
+    }
+
+    fn flush_parents(&mut self) -> Result<()> {
+        for (_, directory) in self.directories.drain() {
+            sys::sync_directory(&directory)?;
+        }
+        Ok(())
     }
 
     #[tracing::instrument(name = "materialization_batch_sync", level = "debug", skip_all)]
     fn flush(&mut self, tx: &File) -> Result<()> {
-        for (_, directory) in self.directories.drain() {
-            directory.sync_all()?;
-        }
-        tx.sync_all()?;
+        self.flush_parents()?;
+        sys::sync_directory(tx)?;
         Ok(())
     }
 }
@@ -1888,7 +1902,7 @@ fn stage_batch(
     drop(prepare);
     if !leaves.is_empty() {
         write_staged_leaves(tx, content, &leaves)?;
-        tx.sync_all()?;
+        sys::sync_directory(tx)?;
     }
     Ok((prepared, failure))
 }
@@ -1901,10 +1915,9 @@ fn writing_name(staged: &str) -> String {
 }
 
 /// Writes `leaves` under their writing names on up to `STAGING_WORKERS` threads,
-/// makes them all durable with one sync of the filesystem, then renames each to its
-/// staged name. One `syncfs` flushes the batch's data once, where a sync per leaf
-/// flushed the drive once per leaf; it also flushes whatever else is dirty on the
-/// filesystem.
+/// makes them durable, then renames each to its staged name. Linux flushes the
+/// whole batch with one `syncfs`; other platforms sync regular leaves in the
+/// workers and sync the transaction directory for symlinks and writing names.
 #[tracing::instrument(name = "materialization_write_leaves", level = "debug", skip_all)]
 fn write_staged_leaves(tx: &File, content: &ContentStore, leaves: &[StagedLeaf<'_>]) -> Result<()> {
     let next = AtomicUsize::new(0);
@@ -1927,7 +1940,7 @@ fn write_staged_leaves(tx: &File, content: &ContentStore, leaves: &[StagedLeaf<'
         result
     })?;
     tracing::debug_span!("materialization_sync_leaves")
-        .in_scope(|| sys::sync_filesystem(tx))
+        .in_scope(|| sys::sync_staged_batch(tx))
         .context("sync staged leaves")?;
     for leaf in leaves {
         rename_noreplace(tx, &writing_name(leaf.name), tx, leaf.name)?;
@@ -2035,7 +2048,7 @@ fn apply_or_recover_install<'a>(
                             ));
                         }
                         match remove_directory_if_exists(&parent, name) {
-                            Ok(()) => parent.sync_all()?,
+                            Ok(()) => sys::sync_directory(&parent)?,
                             Err(error) if is_directory_not_empty(&error) => {
                                 return Err(invalidated_install(
                                     install,
@@ -2073,7 +2086,7 @@ fn apply_or_recover_install<'a>(
                 rename_noreplace(tx, &install.staged, &parent, name)?;
             }
             // A rename an earlier run made in this boot may not be durable yet.
-            syncs.defer(&install.path, parent);
+            syncs.defer(&install.path, parent)?;
             ensure!(
                 authenticate_workspace_preimage(
                     root,
@@ -2102,8 +2115,8 @@ fn apply_or_recover_install<'a>(
                         MAX_FILE_BYTES,
                     )? {
                         rename_exchange(tx, &install.staged, &parent, name)?;
-                        parent.sync_all()?;
-                        tx.sync_all()?;
+                        sys::sync_directory(&parent)?;
+                        sys::sync_directory(tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2112,8 +2125,8 @@ fn apply_or_recover_install<'a>(
                             ),
                         ));
                     }
-                    parent.sync_all()?;
-                    tx.sync_all()?;
+                    sys::sync_directory(&parent)?;
+                    sys::sync_directory(tx)?;
                     return Err(invalidated_install(
                         install,
                         format!(
@@ -2144,7 +2157,7 @@ fn apply_or_recover_install<'a>(
                 );
             }
             // An exchange an earlier run made in this boot may not be durable yet.
-            syncs.defer(&install.path, parent);
+            syncs.defer(&install.path, parent)?;
         }
         (Some(_), None) => {
             // A completed descendant deletion may already have removed its empty
@@ -2166,8 +2179,8 @@ fn apply_or_recover_install<'a>(
             if workspace_is_old && staged_is_marker {
                 checkpoint("before-exchange")?;
                 rename_exchange(tx, &install.staged, &parent, name)?;
-                parent.sync_all()?;
-                tx.sync_all()?;
+                sys::sync_directory(&parent)?;
+                sys::sync_directory(tx)?;
                 checkpoint("exchanged")?;
                 if !authenticate_displaced_at(tx, &install.staged, install, old)? {
                     if authenticate_workspace_preimage(
@@ -2177,8 +2190,8 @@ fn apply_or_recover_install<'a>(
                         MAX_FILE_BYTES,
                     )? {
                         rename_exchange(tx, &install.staged, &parent, name)?;
-                        parent.sync_all()?;
-                        tx.sync_all()?;
+                        sys::sync_directory(&parent)?;
+                        sys::sync_directory(tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2224,16 +2237,16 @@ fn apply_or_recover_install<'a>(
             {
                 checkpoint("before-deletion-move")?;
                 rename_noreplace(&parent, name, tx, &removed)?;
-                parent.sync_all()?;
-                tx.sync_all()?;
+                sys::sync_directory(&parent)?;
+                sys::sync_directory(tx)?;
                 checkpoint("deletion-unlinked")?;
             }
             if leaf_exists(tx, &removed)? {
                 if !authenticate_leaf_at(tx, &removed, &marker)? {
                     if read_workspace_file(root, Path::new(&install.path), 0)?.is_none() {
                         rename_noreplace(tx, &removed, &parent, name)?;
-                        parent.sync_all()?;
-                        tx.sync_all()?;
+                        sys::sync_directory(&parent)?;
+                        sys::sync_directory(tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2251,7 +2264,7 @@ fn apply_or_recover_install<'a>(
                     ));
                 }
                 remove_file_if_exists(tx, &removed)?;
-                tx.sync_all()?;
+                sys::sync_directory(tx)?;
             }
             remove_empty_owned_parents(root, &install.path, planner)?;
         }
@@ -2286,11 +2299,11 @@ fn create_transaction(root: &Path, id: Uuid) -> Result<(File, File)> {
     let transactions = open_dir_at(&control, TRANSACTIONS)?;
     let name = id.to_string();
     mkdirat_new(&transactions, &name, 0o700)?;
-    transactions.sync_all()?;
+    sys::sync_directory(&transactions)?;
     checkpoint("transaction-directory-created")?;
     let tx = open_dir_at(&transactions, &name)?;
     let progress = create_progress(&tx)?;
-    tx.sync_all()?;
+    sys::sync_directory(&tx)?;
     checkpoint("progress-created")?;
     Ok((tx, progress))
 }
@@ -2630,7 +2643,7 @@ fn write_journal(root: &Path, bytes: &[u8]) -> Result<()> {
         temporary.write_all(bytes)?;
         temporary.sync_all()?;
         rename_noreplace(&control, &temporary_name, &control, JOURNAL_NAME)?;
-        control.sync_all()?;
+        sys::sync_directory(&control)?;
         Ok(())
     })();
     if result.is_err() {
@@ -2714,7 +2727,7 @@ fn cleanup_aborted(
                 install.path
             );
             remove_file_if_exists(tx, &install.staged)?;
-            tx.sync_all()?;
+            sys::sync_directory(tx)?;
             checkpoint("aborted-preimage-unlinked")?;
         }
         if index >= intents {
@@ -2732,14 +2745,14 @@ fn cleanup_aborted(
                 install.path
             );
             remove_file_if_exists(tx, &removed)?;
-            tx.sync_all()?;
+            sys::sync_directory(tx)?;
             checkpoint("aborted-removed-unlinked")?;
         }
     }
     ensure_progress_only(tx)?;
     let control = open_directory(&root.join(".wheat"))?;
     remove_file_if_exists(&control, JOURNAL_NAME)?;
-    control.sync_all()?;
+    sys::sync_directory(&control)?;
     checkpoint("aborted-journal-unlinked")?;
     cleanup_abandoned_transaction(root, journal.transaction_id, tx)
 }
@@ -2778,22 +2791,22 @@ fn cleanup_committed(
             _ => {}
         }
     }
-    tx.sync_all()?;
+    sys::sync_directory(tx)?;
     ensure_progress_only(tx)?;
     let control = open_directory(&root.join(".wheat"))?;
     remove_file_if_exists(&control, JOURNAL_NAME)?;
     checkpoint("journal-unlinked")?;
-    control.sync_all()?;
+    sys::sync_directory(&control)?;
     cleanup_abandoned_transaction(root, journal.transaction_id, tx)
 }
 
 fn cleanup_abandoned_transaction(root: &Path, transaction_id: Uuid, tx: &File) -> Result<()> {
     remove_file_if_exists(tx, PROGRESS_NAME)?;
-    tx.sync_all()?;
+    sys::sync_directory(tx)?;
     let control = open_directory(&root.join(".wheat"))?;
     let transactions = open_dir_at(&control, TRANSACTIONS)?;
     remove_directory_if_exists(&transactions, &transaction_id.to_string())?;
-    transactions.sync_all()?;
+    sys::sync_directory(&transactions)?;
     Ok(())
 }
 
@@ -2815,8 +2828,7 @@ fn cleanup_orphan_transactions(root: &Path) -> Result<()> {
         entries.len() <= MAX_ORPHAN_TRANSACTIONS,
         "too many orphan materialization transactions to inspect safely"
     );
-    for entry in entries {
-        let name = entry.file_name();
+    for name in entries {
         let name = name
             .to_str()
             .context("non-UTF-8 transaction directory name")?;
@@ -2934,24 +2946,34 @@ fn directory_is_empty(root: &Path, path: &str) -> Result<bool> {
 }
 
 fn path_is_directory(root: &Path, path: &str) -> Result<bool> {
-    let Some((parent_path, name)) = path.rsplit_once('/') else {
-        return entry_is_directory(&open_directory(root)?, path);
-    };
-    let parent = match open_directory(&root.join(parent_path)) {
-        Ok(parent) => parent,
-        Err(error)
-            if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                matches!(
+    let mut directory = open_directory(root)?;
+    let mut components = path.split('/').peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            return entry_is_directory(&directory, component);
+        }
+        match sys::open_directory_at(&directory, component) {
+            Ok(next) => directory = next,
+            Err(error)
+                if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                )
-            }) =>
-        {
-            return Ok(false);
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => {
+                // Some Unix filesystems report ELOOP rather than ENOTDIR when
+                // O_DIRECTORY | O_NOFOLLOW encounters a symlink.
+                if sys::entry_kind_at(&directory, component)? == Some(sys::EntryKind::Symlink) {
+                    return Ok(false);
+                }
+                return Err(error)
+                    .context("inspect workspace directory without following symlinks");
+            }
         }
-        Err(error) => return Err(error),
-    };
-    entry_is_directory(&parent, name)
+    }
+    Ok(false)
 }
 
 fn entry_is_directory(parent: &File, name: &str) -> Result<bool> {
@@ -2986,7 +3008,7 @@ fn remove_replaced_directory(
     let (parent, name) = open_parent(root, &install.path)?;
     checkpoint("before-replaced-directory-removal")?;
     match remove_directory_if_exists(&parent, name) {
-        Ok(()) => parent.sync_all()?,
+        Ok(()) => sys::sync_directory(&parent)?,
         Err(error) if is_directory_not_empty(&error) => {
             return Err(invalidated_install(
                 install,
@@ -3021,7 +3043,7 @@ fn remove_empty_owned_parents(root: &Path, path: &str, planner: &PlannerContext)
         }
         let (directory, name) = open_parent(root, relative)?;
         match remove_directory_if_exists(&directory, name) {
-            Ok(()) => directory.sync_all()?,
+            Ok(()) => sys::sync_directory(&directory)?,
             Err(error) if is_directory_not_empty(&error) => break,
             Err(error) => {
                 return Err(error)
@@ -3041,7 +3063,7 @@ fn ensure_parent_directories(root: &Path, path: &str) -> Result<()> {
             Some(next) => directory = next,
             None => {
                 mkdirat_new(&directory, component, 0o755)?;
-                directory.sync_all()?;
+                sys::sync_directory(&directory)?;
                 directory = open_dir_at(&directory, component)?;
             }
         }
@@ -3113,7 +3135,7 @@ fn mkdirat_new(directory: &File, name: &str, mode: u32) -> Result<()> {
 
 fn mkdirat_if_missing(directory: &File, name: &str, mode: u32) -> Result<()> {
     match mkdirat_new(directory, name, mode) {
-        Ok(()) => directory.sync_all().map_err(Into::into),
+        Ok(()) => sys::sync_directory(directory).map_err(Into::into),
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
@@ -3160,6 +3182,9 @@ fn create_leaf_at(
             match source {
                 LeafSource::Marker(marker) => file.write_all(marker)?,
                 LeafSource::Content(id) => copy_content(content.reader(*id)?, &mut file)?,
+            }
+            if !sys::BATCH_STAGING_FLUSH {
+                file.sync_all().context("sync a staged leaf")?;
             }
         }
     }
@@ -3211,9 +3236,7 @@ fn orphan_transaction_shape(directory: &File) -> Result<OrphanTransactionShape> 
     let second = entries.next().transpose()?;
     match (first, second) {
         (None, None) => Ok(OrphanTransactionShape::Empty),
-        (Some(entry), None) if entry.file_name() == PROGRESS_NAME => {
-            Ok(OrphanTransactionShape::EmptyProgress)
-        }
+        (Some(name), None) if name == PROGRESS_NAME => Ok(OrphanTransactionShape::EmptyProgress),
         _ => bail!("materialization transaction contains unexpected debris"),
     }
 }
@@ -3224,7 +3247,7 @@ fn ensure_progress_only(directory: &File) -> Result<()> {
     let only = entries
         .next()
         .transpose()?
-        .is_some_and(|entry| entry.file_name() == PROGRESS_NAME)
+        .is_some_and(|name| name == PROGRESS_NAME)
         && entries.next().is_none();
     ensure!(
         only,
@@ -3349,7 +3372,9 @@ mod tests {
             "../x",
             "a/../x",
             ".wheat/x",
+            ".WHEAT/x",
             ".wheat-git/x",
+            ".Wheat-Git/x",
             "repository.head",
             "repository.lock",
             "storage/x",
@@ -3359,12 +3384,49 @@ mod tests {
         validate_path("src/main.rs").unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn directory_probe_does_not_follow_an_intermediate_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("actual/nested/leaf")).unwrap();
+        symlink("actual", root.path().join("alias")).unwrap();
+        assert!(path_is_directory(root.path(), "actual/nested/leaf").unwrap());
+        assert!(!path_is_directory(root.path(), "alias/nested/leaf").unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn batch_sync_bounds_retained_directory_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..MAX_BATCH_INSTALLS)
+            .map(|i| format!("{i}/leaf"))
+            .collect();
+        let mut syncs = BatchSyncs::default();
+        // Each open has an independent descriptor, even for the same test directory.
+        for path in &paths {
+            syncs
+                .defer(path, open_directory(root.path()).unwrap())
+                .unwrap();
+            assert!(syncs.directories.len() <= 64);
+        }
+        syncs.flush(&open_directory(root.path()).unwrap()).unwrap();
+        assert!(syncs.directories.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_descriptors() -> usize {
-        std::fs::read_dir("/proc/self/fd").unwrap().count()
+        #[cfg(target_os = "linux")]
+        let directory = "/proc/self/fd";
+        #[cfg(target_os = "macos")]
+        let directory = "/dev/fd";
+        std::fs::read_dir(directory).unwrap().count()
     }
 
     /// Listing a transaction directory closes its duplicate descriptor even when the
     /// listing fails. A regular file in place of the directory makes it fail.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn transaction_listing_closes_its_descriptor_on_error() {
         let directory = tempfile::tempdir().unwrap();
@@ -3924,7 +3986,7 @@ mod tests {
         assert!(read_progress(&mut progress, id, 3).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn no_replace_rename_preserves_a_concurrent_destination() {
         let root = tempfile::tempdir().unwrap();

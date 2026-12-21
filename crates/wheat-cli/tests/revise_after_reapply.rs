@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! A change must stay revisable after an ancestor revision reapplies it.
 //!
 //! Revising an ancestor reapplies every descendant onto the ancestor's new result, so a

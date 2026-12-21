@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Files past the chunk threshold through the Git bridge: pushed from Wheat, written
 //! by Git users and pulled, and imported fresh. Each is streamed rather than held.

@@ -184,9 +184,9 @@ impl RemoteConfig {
             .persist(&path)
             .map_err(|error| error.error)
             .with_context(|| format!("replace {}", path.display()))?;
-        File::open(store_root)
-            .with_context(|| format!("open {} for sync", store_root.display()))?
-            .sync_all()
+        let directory = File::open(store_root)
+            .with_context(|| format!("open {} for sync", store_root.display()))?;
+        crate::sys::sync_directory(&directory)
             .with_context(|| format!("sync {}", store_root.display()))?;
         Ok(())
     }

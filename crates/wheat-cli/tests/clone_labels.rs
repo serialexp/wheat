@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! A clone reads the remote's labels from the head it fetched, and becomes active on
 //! main when the remote has one.

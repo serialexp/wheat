@@ -8,7 +8,7 @@ use thiserror::Error;
 use wheat_store::{
     Durability, LocalPublicationStore, ObjectStoreError, PackedObjectStore,
     PackedStoreTraceSnapshot, RepositoryDirectory, RepositoryDirectoryError, RepositoryHead,
-    sync_filesystem,
+    sync_staged_directory,
 };
 
 use super::{
@@ -315,7 +315,7 @@ where
             phase: AtomicImportPhase::FilesystemSync,
         });
         let phase_started = Instant::now();
-        sync_filesystem(staging)?;
+        sync_staged_directory(staging)?;
         observer(AtomicImportEvent::PhaseFinished {
             phase: AtomicImportPhase::FilesystemSync,
             elapsed: phase_started.elapsed(),

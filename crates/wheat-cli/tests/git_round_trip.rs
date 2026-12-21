@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! The Git round trip a team sharing one Git branch goes through: import it, push
 //! Wheat changes to it, pull commits other people pushed, and push again on top of

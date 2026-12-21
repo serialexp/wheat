@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Git submodules in a Wheat workspace: a gitlink imports as a submodule entry whose
 //! directory Wheat makes and never writes into, status and diff follow the commit

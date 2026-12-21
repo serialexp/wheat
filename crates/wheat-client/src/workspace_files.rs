@@ -342,9 +342,11 @@ fn validate_path(path: &Path) -> Result<Vec<&std::ffi::OsStr>, WorkspaceFileErro
         match component {
             Component::Normal(name) => {
                 if result.is_empty()
-                    && name
-                        .to_str()
-                        .is_some_and(|name| wheat_ignore::WORKSPACE_CONTROL_NAMES.contains(&name))
+                    && name.to_str().is_some_and(|name| {
+                        wheat_ignore::WORKSPACE_CONTROL_NAMES
+                            .iter()
+                            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+                    })
                 {
                     return Err(WorkspaceFileError::InvalidPath);
                 }
@@ -1534,6 +1536,7 @@ mod tests {
             "a/./b",
             ".wheat",
             ".wheat/state",
+            ".WHEAT/state",
             ".wheat-git",
             ".wheat-git/projection.git",
             "repository.head",

@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Hidden labels, named with a leading dot, travel like any other label: a clone and
 //! a fetch take them, and a publish keeps them as they are. `wheat labels` leaves them

@@ -151,7 +151,7 @@ pub use commit_writer::{CommitWriterError, PersistedCommit, PersistedCommitWrite
 pub use content_map::{
     ContentMapCursor, ContentMapDelta, ContentMapDeltaLimits, ContentMapError, ContentMapStore,
 };
-pub use durability::{Durability, sync_directory, sync_filesystem};
+pub use durability::{Durability, sync_directory, sync_directory_handle, sync_staged_directory};
 pub use loose::{
     ImmutableObjectStore, LooseObjectStore, ObjectKind, ObjectStoreError, StoredObject,
 };

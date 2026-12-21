@@ -24,7 +24,7 @@ use wheat_core::{CanonicalObjectError, Repository, Tree, ViewLabelManifestRecord
 use crate::packed::files::StoreFile;
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, RepositoryHead,
-    RepositoryPublicationError, RepositoryPublisher, sync_directory, sync_filesystem,
+    RepositoryPublicationError, RepositoryPublisher, sync_directory, sync_staged_directory,
 };
 
 pub(crate) const MARKER_NAME: &str = "stage.marker";
@@ -151,7 +151,7 @@ impl RepositoryDirectory {
         let mut pending = self.begin_create()?;
         let stage = pending.directory().clone();
         let head = initialize_empty(&stage.storage(), &stage.publications(), label).await?;
-        sync_filesystem(stage.root())?;
+        sync_staged_directory(stage.root())?;
         pending.install()?;
         pending.sync_parent()?;
         Ok(head)
@@ -261,7 +261,7 @@ pub(crate) fn copy_files(
             .into());
         }
     }
-    sync_filesystem(&stage)?;
+    sync_staged_directory(&stage)?;
     pending.install()?;
     pending.sync_parent()?;
     Ok(())
@@ -398,7 +398,7 @@ impl PendingRepository {
     }
 
     /// Renames the stage into place, never over an existing directory. The caller
-    /// first closes the store and makes the stage durable (`sync_filesystem`).
+    /// first closes the store and makes the stage durable (`sync_staged_directory`).
     pub fn install(&mut self) -> Result<(), RepositoryDirectoryError> {
         match rename_noreplace(self.stage.root(), &self.destination) {
             Ok(()) => {
@@ -412,9 +412,19 @@ impl PendingRepository {
         }
     }
 
-    /// Makes the installing rename durable.
+    /// Makes the installing rename durable, including both parents if it moved
+    /// the stage across directories. Make the new entry durable first.
     pub fn sync_parent(&self) -> io::Result<()> {
-        sync_directory(&self.parent)
+        let destination_parent = self.destination.parent().expect("destination has a parent");
+        if destination_parent != self.parent {
+            sync_directory(destination_parent)?;
+        }
+        sync_directory(&self.parent)?;
+        // Directory fsync does not request the device-cache flush of F_FULLFSYNC.
+        // The marker moved along with the stage and is still on the same volume.
+        #[cfg(target_os = "macos")]
+        File::open(self.destination.join(MARKER_NAME))?.sync_all()?;
+        Ok(())
     }
 }
 
@@ -533,11 +543,11 @@ impl NameLock {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "renaming without replacing needs Linux's renameat2",
+        "renaming without replacing is supported on Linux and macOS",
     ))
 }
 
@@ -558,6 +568,20 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
         )
     };
     if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both C strings are NUL-terminated and live through the call.
+    if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

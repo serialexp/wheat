@@ -6,7 +6,7 @@
 //! limit, and each step stays inside a budget a quadratic step cannot meet.
 //!
 //! The 20,000-file benchmark is the `add_scale` case of `wheat-bench quick`.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
     path::PathBuf,

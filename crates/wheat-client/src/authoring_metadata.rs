@@ -448,7 +448,7 @@ fn write_config(path: &Path, config: &Config) -> Result<()> {
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("publish Wheat config {}", path.display()))?;
-    fs::File::open(parent)?.sync_all()?;
+    crate::sys::sync_directory(&fs::File::open(parent)?)?;
     Ok(())
 }
 

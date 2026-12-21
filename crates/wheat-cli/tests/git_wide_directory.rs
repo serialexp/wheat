@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! A directory too wide for one Wheat tree node goes through Git both ways: pulled
 //! from Git, it is stored in chunks; pushed back, it is one Git tree again.

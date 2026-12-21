@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! A reader that closes Wheat's output early (`wheat … | head`) ends the command like
 //! SIGPIPE would: exit status 141 and no message. A closed stderr loses diagnostics
 //! but never panics.

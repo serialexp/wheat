@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! `wheat add --change B` places the edit at B's spot in the stack.
 //!
 //! The workspace shows every change applied, so a file can hold bytes that changes after B

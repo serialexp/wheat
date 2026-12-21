@@ -19,7 +19,7 @@ pub enum OutputFormat {
 
 #[derive(Debug, Error)]
 pub enum CliFailure {
-    #[error("Wheat is currently supported only on Linux")]
+    #[error("The Wheat CLI is currently supported only on Linux and macOS")]
     UnsupportedPlatform,
     #[error("{0}")]
     InvalidInput(String),

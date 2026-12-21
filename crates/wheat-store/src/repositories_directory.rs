@@ -41,6 +41,7 @@ use wheat_core::{
     encode_repository_location,
 };
 
+use crate::durability::create_dir_all_durable;
 use crate::repository_directory::{
     HIDDEN_SUFFIX, NameLock, PendingRepository, TOMBSTONE_INFIX, copy_files, hidden_unique,
     initialize_empty, is_repository_leftover, list_store_files, lock_closed_store, lock_members,
@@ -49,7 +50,7 @@ use crate::repository_directory::{
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, PublicationError, PublicationStore,
     RepositoryDirectory, RepositoryDirectoryError, RepositoryFile, RepositoryHead, sync_directory,
-    sync_filesystem,
+    sync_staged_directory,
 };
 
 const CONTENT: &str = "content";
@@ -143,8 +144,8 @@ impl RepositoriesDirectory {
     ) -> Result<PlacedRepository, RepositoriesDirectoryError> {
         let (parent, repo) = self.name_path(name)?;
         let networks = self.root.join(NETWORKS);
-        fs::create_dir_all(&parent)?;
-        fs::create_dir_all(&networks)?;
+        create_dir_all_durable(&parent)?;
+        create_dir_all_durable(&networks)?;
         let lock = NameLock::of(&parent, repo)?;
         sweep_name_records(&parent, repo)?;
         if self.live_location(&parent, repo)?.is_some() {
@@ -168,9 +169,9 @@ impl RepositoriesDirectory {
             label,
         )
         .await?;
-        sync_filesystem(stage.root())?;
+        sync_staged_directory(stage.root())?;
         pending.install()?;
-        sync_directory(&networks)?;
+        pending.sync_parent()?;
         write_location(&parent, repo, location)?;
         Ok(PlacedRepository { location, head })
     }
@@ -194,7 +195,7 @@ impl RepositoriesDirectory {
         let source = self
             .live_location(&source_parent, source_repo)?
             .ok_or_else(|| RepositoriesDirectoryError::Missing(parent.to_owned()))?;
-        fs::create_dir_all(&target_parent)?;
+        create_dir_all_durable(&target_parent)?;
         let _lock = NameLock::of(&target_parent, target_repo)?;
         sweep(&target_parent, target_repo)?;
         sweep_name_records(&target_parent, target_repo)?;
@@ -442,7 +443,11 @@ pub(crate) fn write_location(
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, &record)?;
-        sync_directory(parent)
+        sync_directory(parent)?;
+        // Directory fsync does not request a device-cache flush on macOS.
+        #[cfg(target_os = "macos")]
+        file.sync_all()?;
+        Ok::<_, io::Error>(())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
