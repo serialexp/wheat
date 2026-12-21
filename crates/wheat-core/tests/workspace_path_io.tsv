@@ -580,7 +580,6 @@ wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	directory.try_exists()
 wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	fs::create_dir_all(directory)
-wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	index_path.exists()
 wheat-store/src/packed/catalog.rs	PackedCatalog::publish_finalized_bulk	fs::rename(&finalized.path, &segment_path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(self.root.join(&source.path))
 # Metadata on an already-open handle or reader; does not resolve a path.
@@ -599,8 +598,10 @@ wheat-store/src/packed/catalog.rs	recover_active	fs::remove_file(&active_path)
 wheat-store/src/packed/catalog.rs	active_was_sealed	File::open(&path)
 wheat-store/src/packed/catalog.rs	retire_active	fs::remove_file(&temporary_path)
 wheat-store/src/packed/catalog.rs	retire_active	fs::rename(&temporary_path, &active_path)
-# SQLite pathname boundary for the rebuildable locator database and sidecars inside a trusted, exclusively opened packed store.
-wheat-store/src/packed/catalog.rs	connect_index	Connection::open(path)
+# Other targets retain the existing pathname backend for the locator.
+wheat-store/src/packed/catalog.rs	validate_index_files	parent.join(LOCATOR_FILE).exists()
+# Stock SQLite VFS pathname handoff; on macOS/Linux the catalog lock, held-directory entry and identity checks, and SQLITE_OPEN_NOFOLLOW guard it. The directory must remain under cooperative control.
+wheat-store/src/packed/catalog.rs	connect_index	Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	remove_unpublished_bulk_files	fs::read_dir(segments)
 wheat-store/src/packed/catalog.rs	remove_unpublished_bulk_files	fs::remove_file(entry.path())
@@ -621,7 +622,6 @@ wheat-store/src/packed/catalog.rs	remove_unreachable_segments	entry.file_type()?
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	remove_unreachable_segments	File::open(entry.path())
 wheat-store/src/packed/catalog.rs	remove_unreachable_segments	fs::remove_file(entry.path())
-wheat-store/src/packed/catalog.rs	remove_index_files	fs::remove_file(candidate)
 wheat-store/src/packed/catalog.rs	remove_superseded_catalog	fs::remove_file(path)
 wheat-store/src/packed/catalog.rs	publish_catalog_bytes	fs::read(path)
 wheat-store/src/packed/catalog.rs	read_catalog_head	fs::read(path)

@@ -54,8 +54,14 @@ const SEGMENT_SUFFIX: &str = ".segment";
 const CATALOG_SUFFIX: &str = ".catalog";
 pub(super) const CATALOG_HEAD_FILE: &str = "catalog.head";
 pub(super) const CATALOG_LOCK_FILE: &str = "catalog.lock";
-/// The locator index, with its `-wal` and `-shm` beside it.
+/// The locator index, with its journal, WAL and shared-memory sidecars beside it.
 pub(super) const LOCATOR_FILE: &str = "catalog-locator.sqlite3";
+const LOCATOR_FILES: [&str; 4] = [
+    LOCATOR_FILE,
+    "catalog-locator.sqlite3-journal",
+    "catalog-locator.sqlite3-wal",
+    "catalog-locator.sqlite3-shm",
+];
 pub(super) const SEGMENTS_DIRECTORY: &str = "segments";
 pub(super) const CATALOGS_DIRECTORY: &str = "catalog";
 pub(super) const ACTIVE_FILE: &str = "active.segment";
@@ -763,18 +769,7 @@ impl PackedCatalog {
             durability,
         )?;
 
-        let index_path = root.join(LOCATOR_FILE);
-        let index_was_missing = !index_path.exists();
-        let mut index_recreated = false;
-        let index = open_index(&index_path, durability, unclean).or_else(|_| {
-            remove_index_files(&index_path)?;
-            index_recreated = true;
-            open_index(&index_path, durability, false)
-        })?;
-        if index_was_missing || index_recreated {
-            durability.sync_directory(&root)?;
-        }
-        let append_index = connect_index(&index_path, durability)?;
+        let (index, append_index) = open_locator(&session.root, &root, durability, unclean)?;
         let sealed_sources = authority.as_ref().map_or_else(Vec::new, authority_sources);
         let sealed_bytes = stored_length_sum(&sealed_sources)?;
         let mut catalog = Self {
@@ -2748,15 +2743,42 @@ fn retire_active(
     Ok(())
 }
 
-/// The locator database at `path`, created when new. `check` runs SQLite's
-/// `quick_check` over it, which reads the whole file, so only an open after a session
-/// that ended without closing asks for it.
-fn open_index(
-    path: &Path,
+fn open_locator(
+    directory: &PrivateDirectory,
+    parent: &Path,
     durability: Durability,
     check: bool,
-) -> Result<Connection, CatalogError> {
-    let connection = connect_index(path, durability)?;
+) -> Result<(Connection, Connection), CatalogError> {
+    let (index, sync) = match open_index(directory, parent, durability, check) {
+        Ok((index, created)) => (index, created),
+        // A failed boundary check is not a broken, disposable database. Only
+        // database/schema failures enter recovery, and recovery rechecks every
+        // entry before touching any of them.
+        Err(CatalogError::Database(_) | CatalogError::Corrupt(_)) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            directory.verify_path(parent)?;
+            validate_index_files(directory, parent)?;
+            remove_index_files(directory)?;
+            (open_index(directory, parent, durability, false)?.0, true)
+        }
+        Err(error) => return Err(error),
+    };
+    if sync && durability == Durability::Durable {
+        directory.sync()?;
+    }
+    let (append_index, _) = connect_index(directory, parent, durability)?;
+    Ok((index, append_index))
+}
+
+/// `quick_check` reads the whole database. Only an open after a session that
+/// ended without closing asks for it.
+fn open_index(
+    directory: &PrivateDirectory,
+    parent: &Path,
+    durability: Durability,
+    check: bool,
+) -> Result<(Connection, bool), CatalogError> {
+    let (connection, created) = connect_index(directory, parent, durability)?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 0 {
         connection.execute_batch(SCHEMA)?;
@@ -2772,13 +2794,62 @@ fn open_index(
             return Err(CatalogError::Corrupt("locator database integrity"));
         }
     }
-    Ok(connection)
+    Ok((connection, created))
 }
 
-/// A connection to the locator database, without the checks [`open_index`] makes.
-/// Write-ahead logging lets one connection read while another commits.
-fn connect_index(path: &Path, durability: Durability) -> Result<Connection, CatalogError> {
-    let connection = Connection::open(path)?;
+/// Validate the exact entries SQLite may use. The result is whether the main
+/// file is already present. Other targets retain the pathname backend.
+fn validate_index_files(directory: &PrivateDirectory, parent: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _ = parent;
+        let main_exists = directory.has_private_file(OsStr::new(LOCATOR_FILE))?;
+        for name in &LOCATOR_FILES[1..] {
+            directory.has_private_file(OsStr::new(name))?;
+        }
+        Ok(main_exists)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = directory;
+        Ok(parent.join(LOCATOR_FILE).exists())
+    }
+}
+
+/// The stock VFS needs a pathname and may touch sidecars later, not just at
+/// open. The catalog lock keeps Wheat writers out; these checks do not defend
+/// against arbitrary concurrent substitutions by non-cooperating writers.
+fn connect_index(
+    directory: &PrivateDirectory,
+    parent: &Path,
+    durability: Durability,
+) -> Result<(Connection, bool), CatalogError> {
+    let existed = validate_index_files(directory, parent)?;
+    use rusqlite::OpenFlags;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (parent, flags) = {
+        let sqlite_parent = PrivateDirectory::dependency_path(parent);
+        directory.verify_path(&sqlite_parent)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        (sqlite_parent, flags)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (parent, flags) = (parent, OpenFlags::default());
+    let connection = Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        directory.verify_path(&parent)?;
+        if !validate_index_files(directory, &parent)? {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "locator vanished during open").into(),
+            );
+        }
+    }
+    // Write-ahead logging lets one connection read while another commits.
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     // The locator is derived: an open whose checkpoint disagrees with the
@@ -2794,7 +2865,7 @@ fn connect_index(path: &Path, durability: Durability) -> Result<Connection, Cata
     )?;
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     connection.pragma_update(None, "cache_size", -8192)?;
-    Ok(connection)
+    Ok((connection, !existed))
 }
 
 fn remove_unpublished_bulk_files(
@@ -3010,19 +3081,9 @@ fn parse_lower_hex_digest(text: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-fn remove_index_files(path: &Path) -> Result<(), CatalogError> {
-    let sidecar = |suffix: &str| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    for candidate in [
-        path.to_path_buf(),
-        sidecar("-journal"),
-        sidecar("-wal"),
-        sidecar("-shm"),
-    ] {
-        match fs::remove_file(candidate) {
+fn remove_index_files(directory: &PrivateDirectory) -> Result<(), CatalogError> {
+    for name in LOCATOR_FILES {
+        match directory.unlink(OsStr::new(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),

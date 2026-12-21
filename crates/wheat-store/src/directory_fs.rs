@@ -33,6 +33,13 @@ mod platform {
     pub(super) const CREATE_RW_FLAGS: OFlags =
         OFlags::RDWR.union(OFlags::CREATE).union(OFlags::EXCL);
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_system_alias(path: &Path) -> bool {
+        ["/tmp", "/var", "/etc"]
+            .iter()
+            .any(|alias| path.starts_with(alias))
+    }
+
     fn component(name: &OsStr) -> io::Result<&OsStr> {
         let bytes = name.as_encoded_bytes();
         if bytes.is_empty() || matches!(bytes, b"." | b"..") || bytes.contains(&b'/') {
@@ -129,10 +136,7 @@ mod platform {
             let base = if path.is_absolute() { "/" } else { "." };
             let mut directory = Self(fs::open(base, DIR_FLAGS, Mode::empty())?.into());
             #[cfg(target_os = "macos")]
-            if ["/tmp", "/var", "/etc"]
-                .iter()
-                .any(|alias| path.starts_with(alias))
-            {
+            if macos_system_alias(path) {
                 directory = directory.child(OsStr::new("private"))?;
             }
             for component in path.components() {
@@ -207,6 +211,40 @@ mod platform {
 
         fn open_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
             open_file(self.0.as_fd(), name, flags)
+        }
+
+        pub(super) fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
+            let stat = match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "private store entry is not a regular file",
+                ));
+            }
+            if stat.st_nlink != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    PrivateFileMultipleLinks,
+                ));
+            }
+            Ok(true)
+        }
+
+        pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
+            let current = Self::open(path)?;
+            let held = fs::fstat(&self.0)?;
+            let entered = fs::fstat(&current.0)?;
+            if (held.st_dev, held.st_ino) != (entered.st_dev, entered.st_ino) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "path no longer names the held directory",
+                ));
+            }
+            Ok(())
         }
 
         pub(crate) fn has_file(&self, name: &OsStr) -> io::Result<bool> {
@@ -689,6 +727,32 @@ impl PrivateDirectory {
                 path: path.to_owned(),
             })
         }
+    }
+
+    /// Permit absence or a singly linked regular leaf. Use metadata only:
+    /// closing a separate descriptor to a SQLite inode can drop its POSIX locks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
+        self.directory.has_private_file(name)
+    }
+
+    /// Use the same fixed macOS aliases as the descriptor walk. A library's
+    /// no-follow pathname open would otherwise reject `/var`, `/tmp` or `/etc`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn dependency_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+        #[cfg(target_os = "macos")]
+        if platform::macos_system_alias(path) {
+            return std::borrow::Cow::Owned(
+                Path::new("/private")
+                    .join(path.strip_prefix("/").expect("system alias is absolute")),
+            );
+        }
+        std::borrow::Cow::Borrowed(path)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn verify_path(&self, path: &Path) -> io::Result<()> {
+        self.directory.verify_path(path)
     }
 
     pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<File> {

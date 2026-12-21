@@ -610,6 +610,112 @@ fn missing_corrupt_stale_or_old_schema_locator_rebuilds_with_active_state() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unsafe_locator_entries_are_rejected_without_resetting_the_locator() {
+    use std::{
+        ffi::CString,
+        io,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, symlink},
+        },
+    };
+
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("sentinel");
+    fs::write(&sentinel, b"outside the catalog").unwrap();
+    let missing = outside.path().join("missing");
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        for kind in ["symlink", "dangling", "hard link", "directory", "fifo"] {
+            let root = tempfile::tempdir().unwrap();
+            PackedCatalog::open(root.path(), crate::Durability::Deferred)
+                .unwrap()
+                .close()
+                .unwrap();
+            let locator = root.path().join(LOCATOR_FILE);
+            // If the bad entry is a sidecar, the corrupt main file would
+            // ordinarily trigger recovery, even if SQLite ignored the sidecar.
+            let entry = root.path().join(format!("{LOCATOR_FILE}{suffix}"));
+            if suffix.is_empty() {
+                fs::remove_file(&locator).unwrap();
+            } else {
+                fs::write(&locator, b"not sqlite").unwrap();
+            }
+            match kind {
+                "symlink" => symlink(&sentinel, &entry).unwrap(),
+                "dangling" => symlink(&missing, &entry).unwrap(),
+                "hard link" => fs::hard_link(&sentinel, &entry).unwrap(),
+                "directory" => fs::create_dir(&entry).unwrap(),
+                "fifo" => {
+                    let path = CString::new(entry.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: the path is a live, NUL-terminated string and names
+                    // an unused leaf in this test's temporary directory.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                }
+                _ => unreachable!(),
+            }
+            let before = fs::symlink_metadata(&entry).unwrap();
+            let result = PackedCatalog::open(root.path(), crate::Durability::Deferred);
+            assert!(
+                matches!(result, Err(CatalogError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData),
+                "expected rejection of {kind} at {entry:?}"
+            );
+            let after = fs::symlink_metadata(&entry).unwrap();
+            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+            if !suffix.is_empty() {
+                assert_eq!(fs::read(&locator).unwrap(), b"not sqlite");
+            }
+            assert_eq!(fs::read(&sentinel).unwrap(), b"outside the catalog");
+            assert!(!missing.exists());
+        }
+    }
+}
+
+#[test]
+fn locator_reopens_with_regular_sidecars_and_ignores_non_sidecar_names() {
+    use rusqlite::ffi;
+
+    let root = tempfile::tempdir().unwrap();
+    let value = record(b"locator with a persistent WAL");
+    {
+        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        store.put_records(&[value]).unwrap();
+        store.close().unwrap();
+    }
+    let locator = root.path().join(LOCATOR_FILE);
+    let connection = Connection::open(&locator).unwrap();
+    let mut persist: std::ffi::c_int = 1;
+    // SAFETY: PERSIST_WAL accepts a writable int and does not retain its address.
+    let result = unsafe {
+        ffi::sqlite3_file_control(
+            connection.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_PERSIST_WAL,
+            std::ptr::from_mut(&mut persist).cast(),
+        )
+    };
+    assert_eq!(result, ffi::SQLITE_OK);
+    // Commit into the WAL, leaving the checkpoint and locator rows unchanged.
+    connection
+        .execute("CREATE TABLE wal_probe (n INT)", [])
+        .unwrap();
+    drop(connection);
+    assert!(root.path().join(format!("{LOCATOR_FILE}-wal")).is_file());
+    assert!(root.path().join(format!("{LOCATOR_FILE}-shm")).is_file());
+    let similar = root.path().join(format!("{LOCATOR_FILE}-wal-extra"));
+    fs::create_dir(&similar).unwrap();
+    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    assert_value(&mut reopened, value);
+    reopened.close().unwrap();
+    // The probe survives reopening; transparent reset would have dropped it.
+    Connection::open(locator)
+        .unwrap()
+        .execute("INSERT INTO wal_probe VALUES (1)", [])
+        .unwrap();
+    assert!(similar.is_dir());
+}
+
 #[test]
 fn same_checkpoint_missing_locator_row_is_rebuilt_on_reopen() {
     let root = tempfile::tempdir().unwrap();
