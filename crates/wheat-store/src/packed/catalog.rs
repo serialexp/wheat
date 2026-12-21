@@ -328,6 +328,7 @@ pub(crate) struct PackedCatalog {
 /// Removes the session marker when the catalog that wrote it closes or drops.
 struct Session {
     root: PrivateDirectory,
+    clean: bool,
 }
 
 impl Session {
@@ -344,14 +345,37 @@ impl Session {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok((unclean, Self { root }))
+        Ok((unclean, Self { root, clean: true }))
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn an_unclean_close_leaves_the_session_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (unclean, mut session) =
+            Session::begin(PrivateDirectory::open(root.path(), false).unwrap()).unwrap();
+        assert!(!unclean);
+        session.clean = false;
+        drop(session);
+        assert!(root.path().join(SESSION_FILE).is_file());
+        let (unclean, session) =
+            Session::begin(PrivateDirectory::open(root.path(), false).unwrap()).unwrap();
+        assert!(unclean);
+        drop(session);
+        assert!(!root.path().join(SESSION_FILE).exists());
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // A marker that cannot be removed only makes the next open check the locator.
-        let _ = self.root.unlink(OsStr::new(SESSION_FILE));
+        if self.clean {
+            let _ = self.root.unlink(OsStr::new(SESSION_FILE));
+        }
     }
 }
 
@@ -2439,7 +2463,7 @@ impl PackedCatalog {
             #[cfg(test)]
                 repack_failpoint: _,
             ancestors_pending: _,
-            session,
+            mut session,
         } = self;
 
         // `index` closes last: the last connection to close folds the write-ahead
@@ -2455,10 +2479,9 @@ impl PackedCatalog {
         let closed = append_closed.and(index_closed);
         if closed.is_err() {
             // Not a clean close: the next open checks the locator.
-            std::mem::forget(session);
-        } else {
-            drop(session);
+            session.clean = false;
         }
+        drop(session);
         drop(active);
         drop(_lock);
         drop(catalogs);
