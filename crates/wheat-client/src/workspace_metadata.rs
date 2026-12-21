@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -15,6 +15,10 @@ use wheat_core::{
     decode_workspace_metadata, encode_store_metadata, encode_workspace_metadata,
 };
 use wheat_store::RepositoryHead;
+
+use crate::sys::{self, Creation, EntryKind, OpenFile, Rename};
+
+const CONTROL_DIR: &str = ".wheat";
 
 /// A store's identity, in its root.
 pub const STORE_METADATA_FILE: &str = "store.meta";
@@ -90,8 +94,13 @@ pub struct SerializedHead {
 }
 
 pub struct PreparedWorkspaceMetadata {
-    temporary: tempfile::NamedTempFile,
-    destination: PathBuf,
+    directory: File,
+    temporary: Option<TemporaryMetadata>,
+}
+
+struct TemporaryMetadata {
+    name: String,
+    file: File,
 }
 
 #[derive(Debug, Error)]
@@ -240,12 +249,19 @@ impl WorkspaceMetadata {
 
     /// The metadata file of the workspace at `root`.
     pub fn path(root: &Path) -> PathBuf {
-        root.join(".wheat").join(WORKSPACE_METADATA_FILE)
+        root.join(CONTROL_DIR).join(WORKSPACE_METADATA_FILE)
     }
 
     pub fn read(root: &Path) -> Result<Self> {
+        Self::read_from_control(&open_control(root)?, root)
+    }
+
+    /// Reads through an already-open control directory. `root` is only for diagnostics.
+    pub(crate) fn read_from_control(directory: &File, root: &Path) -> Result<Self> {
         let path = Self::path(root);
-        Self::decode(&read_bounded(&path)?)
+        let file = open_regular_metadata(directory, WORKSPACE_METADATA_FILE)
+            .with_context(|| format!("read {}", path.display()))?;
+        Self::decode(&read_metadata_bytes(file, &path)?)
             .with_context(|| format!("unsupported Wheat workspace metadata at {}", path.display()))
     }
 
@@ -315,58 +331,168 @@ impl WorkspaceMetadata {
     /// Creates the workspace's `.wheat` directory and its metadata. The directory may
     /// already exist only to hold the workspace's own store, and nothing else.
     pub fn initialize(&self, root: &Path) -> Result<()> {
-        let control = root.join(".wheat");
+        let control = root.join(CONTROL_DIR);
         let bytes = self.encode()?;
-        match fs::create_dir(&control) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut entries = fs::read_dir(&control)
-                    .with_context(|| format!("read {}", control.display()))?
-                    .map(|entry| entry.map(|entry| entry.file_name()))
-                    .collect::<io::Result<Vec<_>>>()?;
-                entries.sort();
-                anyhow::ensure!(
-                    entries == [WORKSPACE_STORE_DIR],
-                    "workspace control directory {} already exists",
-                    control.display()
-                );
-            }
+        let root = open_root(root)?;
+        let created = match sys::make_directory_at(&root, CONTROL_DIR, 0o777) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("create workspace control directory {}", control.display())
                 });
             }
+        };
+        let directory = sys::open_directory_at(&root, CONTROL_DIR)
+            .with_context(|| format!("open workspace control directory {}", control.display()))?;
+        if !created {
+            let mut entries = sys::read_open_directory(&directory)
+                .with_context(|| format!("read {}", control.display()))?;
+            anyhow::ensure!(
+                entries
+                    .next()
+                    .transpose()?
+                    .is_some_and(|name| name == WORKSPACE_STORE_DIR)
+                    && entries.next().transpose()?.is_none()
+                    && sys::entry_kind_at(&directory, WORKSPACE_STORE_DIR)?
+                        == Some(EntryKind::Directory),
+                "workspace control directory {} already exists",
+                control.display()
+            );
         }
-        write_new(&Self::path(root), &bytes)
+        PreparedWorkspaceMetadata::new(directory, &bytes)?.publish_with(Rename::NoReplace)?;
+        // Persist the link to the control directory through its already-open parent.
+        sys::sync_directory(&root)?;
+        Ok(())
     }
 
     pub fn replace_prepared(&self, root: &Path) -> Result<PreparedWorkspaceMetadata> {
-        let bytes = self.encode()?;
-        let destination = Self::path(root);
-        let parent = destination
-            .parent()
-            .context("workspace metadata has no parent")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        Ok(PreparedWorkspaceMetadata {
-            temporary,
-            destination,
-        })
+        let directory = open_control(root)?;
+        PreparedWorkspaceMetadata::new(directory, &self.encode()?)
+            .with_context(|| format!("prepare {}", Self::path(root).display()))
+    }
+
+    /// Prepares a replacement in the control directory already held by the caller.
+    pub(crate) fn replace_prepared_in(
+        &self,
+        directory: &File,
+    ) -> Result<PreparedWorkspaceMetadata> {
+        PreparedWorkspaceMetadata::new(directory.try_clone()?, &self.encode()?)
     }
 }
 
 impl PreparedWorkspaceMetadata {
+    fn new(directory: File, bytes: &[u8]) -> Result<Self> {
+        let name = format!(".{WORKSPACE_METADATA_FILE}-{}", Uuid::new_v4());
+        let file = sys::open_file_at(
+            &directory,
+            &name,
+            OpenFile {
+                read: false,
+                write: true,
+                append: false,
+                creation: Creation::New,
+                mode: 0o600,
+            },
+        )?;
+        // Arm cleanup before writing so that a failed write or sync does not
+        // leak the temporary entry.
+        let mut prepared = Self {
+            directory,
+            temporary: Some(TemporaryMetadata { name, file }),
+        };
+        let file = &mut prepared
+            .temporary
+            .as_mut()
+            .expect("new metadata tempfile")
+            .file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(prepared)
+    }
+
     pub fn publish(self) -> Result<(), WorkspaceMetadataPublishError> {
-        self.temporary
-            .persist(&self.destination)
-            .map_err(|error| WorkspaceMetadataPublishError::BeforePublish(error.error))?;
-        sync_parent(&self.destination).map_err(WorkspaceMetadataPublishError::PublishedButUnsynced)
+        self.publish_with(Rename::Replace)
+    }
+
+    fn publish_with(mut self, how: Rename) -> Result<(), WorkspaceMetadataPublishError> {
+        self.rename(how)
+            .map_err(WorkspaceMetadataPublishError::BeforePublish)?;
+        self.temporary = None;
+        sys::sync_directory(&self.directory)
+            .map_err(WorkspaceMetadataPublishError::PublishedButUnsynced)
+    }
+
+    fn rename(&self, how: Rename) -> io::Result<()> {
+        let temporary = self
+            .temporary
+            .as_ref()
+            .expect("unpublished metadata has a temporary file");
+        if !temporary.is_current(&self.directory)? {
+            return Err(io::Error::other(
+                "workspace metadata temporary file changed",
+            ));
+        }
+        sys::rename_at(
+            &self.directory,
+            &temporary.name,
+            &self.directory,
+            WORKSPACE_METADATA_FILE,
+            how,
+        )
     }
 }
 
+impl Drop for PreparedWorkspaceMetadata {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary
+            && temporary.is_current(&self.directory).unwrap_or(false)
+        {
+            let _ = sys::remove_file_at(&self.directory, &temporary.name);
+        }
+    }
+}
+
+impl TemporaryMetadata {
+    // POSIX cannot condition a rename or unlink on the entry's inode. Reject
+    // substitutions we can observe; even a concurrent name change cannot redirect
+    // an operation out of the pinned directory.
+    fn is_current(&self, directory: &File) -> io::Result<bool> {
+        let current = sys::open_file_at(directory, &self.name, OpenFile::READ)?;
+        Ok(sys::same_file(&current.metadata()?, &self.file.metadata()?))
+    }
+}
+
+fn open_root(root: &Path) -> Result<File> {
+    sys::open_directory(root).with_context(|| format!("open workspace root {}", root.display()))
+}
+
+fn open_control(root: &Path) -> Result<File> {
+    sys::open_directory_at(&open_root(root)?, CONTROL_DIR).with_context(|| {
+        format!(
+            "open workspace control directory {}",
+            root.join(CONTROL_DIR).display()
+        )
+    })
+}
+
+fn open_regular_metadata(directory: &File, name: &str) -> io::Result<File> {
+    let file = sys::open_file_at(directory, name, OpenFile::READ)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workspace metadata is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let file = fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("read {}", path.display()))?;
+    read_metadata_bytes(file, path)
+}
+
+fn read_metadata_bytes(file: File, path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_METADATA_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -415,6 +541,7 @@ mod tests {
         assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn prepared_workspace_metadata_publishes_atomically() {
         let root = tempfile::tempdir().unwrap();
@@ -438,6 +565,233 @@ mod tests {
         assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), replacement);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn example_workspace() -> WorkspaceMetadata {
+        WorkspaceMetadata::new(
+            PathBuf::from("/store"),
+            Uuid::now_v7(),
+            Some("main".into()),
+            ViewId::from_digest([1; 32]),
+            None,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn workspace_metadata_refuses_a_symlink_as_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let roots = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), roots.path().join("root")).unwrap();
+        let metadata = example_workspace();
+        let spellings = ["root", "root/", "root/."];
+        for spelling in spellings {
+            assert!(
+                metadata.initialize(&roots.path().join(spelling)).is_err(),
+                "{spelling}"
+            );
+        }
+        assert!(!outside.path().join(".wheat").exists());
+        metadata.initialize(outside.path()).unwrap();
+        for spelling in spellings {
+            let root = roots.path().join(spelling);
+            assert!(WorkspaceMetadata::read(&root).is_err(), "{spelling}");
+            assert!(metadata.replace_prepared(&root).is_err(), "{spelling}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn workspace_metadata_refuses_a_symlink_as_the_control_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join(WORKSPACE_STORE_DIR)).unwrap();
+        symlink(outside.path(), root.path().join(".wheat")).unwrap();
+        let metadata = example_workspace();
+        assert!(metadata.initialize(root.path()).is_err());
+        let outside_metadata = outside.path().join(WORKSPACE_METADATA_FILE);
+        assert!(!outside_metadata.exists());
+        fs::write(&outside_metadata, metadata.encode().unwrap()).unwrap();
+        assert!(WorkspaceMetadata::read(root.path()).is_err());
+        assert!(metadata.replace_prepared(root.path()).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn workspace_metadata_does_not_read_through_a_metadata_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let metadata = example_workspace();
+        metadata.initialize(outside.path()).unwrap();
+        fs::create_dir(root.path().join(".wheat")).unwrap();
+        symlink(
+            WorkspaceMetadata::path(outside.path()),
+            WorkspaceMetadata::path(root.path()),
+        )
+        .unwrap();
+        assert!(WorkspaceMetadata::read(root.path()).is_err());
+
+        // An atomic replacement unlinks the symlink itself without writing through it.
+        let replacement = example_workspace();
+        replacement
+            .replace_prepared(root.path())
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), replacement);
+        assert_eq!(WorkspaceMetadata::read(outside.path()).unwrap(), metadata);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn prepared_workspace_metadata_stays_in_its_open_control_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let metadata = example_workspace();
+        metadata.initialize(root.path()).unwrap();
+        let replacement = example_workspace();
+        let prepared = replacement.replace_prepared(root.path()).unwrap();
+
+        // Move the root out of the way, then move its opened control directory
+        // too. Neither path may be resolved again during publication.
+        let parent = tempfile::tempdir().unwrap();
+        let moved_root = parent.path().join("moved-root");
+        fs::rename(root.path(), &moved_root).unwrap();
+        let moved_control = parent.path().join("moved-control");
+        fs::rename(moved_root.join(".wheat"), &moved_control).unwrap();
+        fs::create_dir(root.path()).unwrap();
+        symlink(outside.path(), root.path().join(".wheat")).unwrap();
+
+        prepared.publish().unwrap();
+        let bytes = fs::read(moved_control.join(WORKSPACE_METADATA_FILE)).unwrap();
+        assert_eq!(WorkspaceMetadata::decode(&bytes).unwrap(), replacement);
+        assert_eq!(fs::read_dir(moved_control).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn workspace_metadata_uses_the_control_handle_already_held_by_the_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let original = example_workspace();
+        original.initialize(root.path()).unwrap();
+        let control = open_control(root.path()).unwrap();
+        fs::rename(root.path().join(CONTROL_DIR), root.path().join("moved")).unwrap();
+        let new_control = root.path().join(CONTROL_DIR);
+        fs::create_dir(&new_control).unwrap();
+        let unrelated = example_workspace();
+        fs::write(
+            new_control.join(WORKSPACE_METADATA_FILE),
+            unrelated.encode().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            WorkspaceMetadata::read_from_control(&control, root.path()).unwrap(),
+            original
+        );
+        let replacement = example_workspace();
+        replacement
+            .replace_prepared_in(&control)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(
+            WorkspaceMetadata::read_from_control(&control, root.path()).unwrap(),
+            replacement
+        );
+        assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), unrelated);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dropping_prepared_workspace_metadata_cleans_only_its_open_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let original = example_workspace();
+        original.initialize(root.path()).unwrap();
+        let prepared = example_workspace().replace_prepared(root.path()).unwrap();
+        let control = root.path().join(".wheat");
+        let name = fs::read_dir(&control)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .find(|name| name != WORKSPACE_METADATA_FILE)
+            .unwrap();
+
+        let moved = root.path().join("moved-control");
+        fs::rename(&control, &moved).unwrap();
+        symlink(outside.path(), &control).unwrap();
+        fs::write(outside.path().join(&name), b"outside").unwrap();
+        drop(prepared);
+
+        assert!(!moved.join(&name).exists());
+        assert_eq!(fs::read(outside.path().join(&name)).unwrap(), b"outside");
+        let bytes = fs::read(moved.join(WORKSPACE_METADATA_FILE)).unwrap();
+        assert_eq!(WorkspaceMetadata::decode(&bytes).unwrap(), original);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn prepared_workspace_metadata_refuses_a_replaced_temporary_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let original = example_workspace();
+        original.initialize(root.path()).unwrap();
+        let prepared = example_workspace().replace_prepared(root.path()).unwrap();
+        let control = root.path().join(".wheat");
+        let temporary = fs::read_dir(&control)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name() != WORKSPACE_METADATA_FILE)
+            .unwrap()
+            .path();
+        fs::remove_file(&temporary).unwrap();
+        fs::write(&temporary, b"not this operation's file").unwrap();
+
+        assert!(matches!(
+            prepared.publish(),
+            Err(WorkspaceMetadataPublishError::BeforePublish(_))
+        ));
+        assert_eq!(fs::read(&temporary).unwrap(), b"not this operation's file");
+        assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), original);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn workspace_metadata_initializes_only_an_owned_control_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let control = root.path().join(".wheat");
+        let store = control.join(WORKSPACE_STORE_DIR);
+        let metadata = example_workspace();
+        fs::create_dir(&control).unwrap();
+        symlink(outside.path(), &store).unwrap();
+        assert!(metadata.initialize(root.path()).is_err());
+
+        fs::remove_file(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        fs::write(control.join("unexpected"), b"unowned").unwrap();
+        assert!(metadata.initialize(root.path()).is_err());
+        assert!(!WorkspaceMetadata::path(root.path()).exists());
+
+        fs::remove_file(control.join("unexpected")).unwrap();
+        metadata.initialize(root.path()).unwrap();
+        assert!(example_workspace().initialize(root.path()).is_err());
+        assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), metadata);
+        assert_eq!(fs::read_dir(&control).unwrap().count(), 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn workspace_metadata_round_trips_every_root_and_effective_view() {
         let root = tempfile::tempdir().unwrap();

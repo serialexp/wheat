@@ -307,7 +307,7 @@ fn diff_recovers_an_interrupted_workspace_operation_before_scanning() {
     assert!(!dir.path().join(".wheat/materialization.json").exists());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn diff_obeys_the_workspace_operation_lock() {
     use std::os::fd::AsRawFd as _;

@@ -450,7 +450,7 @@ fn add_recovers_pending_restore_before_capturing_workspace_bytes() {
     assert!(!dir.path().join(".wheat/materialization.json").exists());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn add_holds_the_workspace_operation_lock_across_capture_and_publication() {
     use std::os::fd::AsRawFd as _;
