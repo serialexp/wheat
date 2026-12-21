@@ -691,6 +691,29 @@ impl PrivateDirectory {
         }
     }
 
+    pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<File> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory
+                .open_private_file(name, rustix::fs::OFlags::RDONLY)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            File::open(self.path.join(name))
+        }
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.sync()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            crate::sync_directory(&self.path)
+        }
+    }
+
     pub(crate) fn write_file(&self, name: &OsStr, create: bool) -> io::Result<File> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {

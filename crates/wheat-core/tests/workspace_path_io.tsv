@@ -740,11 +740,6 @@ wheat-store/src/packed/sweep.rs	PackedObjectStore::sweep	fs::create_dir_all(&dir
 # Trusted auxiliary SQLite path-history index: configured path and its engine-owned sidecars, not a repository namespace publication.
 wheat-store/src/path_history_index.rs	PathHistoryIndex::open	std::fs::remove_file(&file)
 wheat-store/src/path_history_index.rs	PathHistoryIndex::connect	Connection::open(path)
-# Store-internal repository head payload API, serialized by its publication lock; path API also used by private UUID stages.
-wheat-store/src/publication.rs	LocalPublicationStore::read_record_unlocked	fs::read(&self.head_path)
-wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	OpenOptions::new() .write(true) .create_new(true) .open(&temporary)
-wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	fs::rename(&temporary, &self.head_path)
-wheat-store/src/publication.rs	LocalPublicationStore::write_unlocked	fs::remove_file(&temporary)
 # Prepares a private UUID head payload directory inside a held stage for the path-based publication API.
 wheat-store/src/repositories_directory.rs	RepositoriesDirectory::create_empty	fs::create_dir_all(stage.head_directory(location.repository))
 # Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.

@@ -1,6 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
 };
 
@@ -115,22 +114,24 @@ impl LocalPublicationStore {
         }
     }
 
-    fn open_lock(&self) -> io::Result<std::fs::File> {
+    fn open_locked_directory(&self) -> io::Result<(PrivateDirectory, std::fs::File)> {
         let name = self
             .lock_path
             .file_name()
             .ok_or(io::ErrorKind::InvalidInput)?;
         let parent = self.lock_path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        PrivateDirectory::open(parent, true)?.write_file(name, true)
+        let directory = PrivateDirectory::open(parent, true)?;
+        let lock = directory.write_file(name, true)?;
+        lock.lock()?;
+        Ok((directory, lock))
     }
 
     fn with_lock<T>(
         &self,
-        operation: impl FnOnce() -> Result<T, PublicationError>,
+        operation: impl FnOnce(&PrivateDirectory) -> Result<T, PublicationError>,
     ) -> Result<T, PublicationError> {
-        let lock = self.open_lock()?;
-        lock.lock()?;
-        let result = operation();
+        let (directory, lock) = self.open_locked_directory()?;
+        let result = operation(&directory);
         let unlock_result = lock.unlock();
         match (result, unlock_result) {
             (Ok(value), Ok(())) => Ok(value),
@@ -139,18 +140,31 @@ impl LocalPublicationStore {
         }
     }
 
-    fn read_unlocked(&self) -> Result<RepositoryHead, PublicationError> {
-        Ok(RepositoryHead::of(&self.read_record_unlocked()?))
+    fn read_unlocked(
+        &self,
+        directory: &PrivateDirectory,
+    ) -> Result<RepositoryHead, PublicationError> {
+        Ok(RepositoryHead::of(&self.read_record_unlocked(directory)?))
     }
 
-    fn read_record_unlocked(&self) -> Result<RepositoryHeadRecord, PublicationError> {
-        let bytes = match fs::read(&self.head_path) {
-            Ok(bytes) => bytes,
+    fn read_record_unlocked(
+        &self,
+        directory: &PrivateDirectory,
+    ) -> Result<RepositoryHeadRecord, PublicationError> {
+        let name = self
+            .head_path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)
+            .map_err(io::Error::from)?;
+        let mut file = match directory.read_file(name) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(PublicationError::Missing);
             }
             Err(error) => return Err(PublicationError::Io(error)),
         };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         decode_repository_head(&bytes).map_err(|_| PublicationError::CorruptHead)
     }
 
@@ -158,7 +172,7 @@ impl LocalPublicationStore {
     pub fn read_with_receipts(
         &self,
     ) -> Result<(RepositoryHead, Vec<PublishReceiptRecord>), PublicationError> {
-        let record = self.with_lock(|| self.read_record_unlocked())?;
+        let record = self.with_lock(|directory| self.read_record_unlocked(directory))?;
         Ok((RepositoryHead::of(&record), record.receipts))
     }
 
@@ -197,15 +211,15 @@ impl LocalPublicationStore {
         if proposed.generation != next_generation {
             return Err(PublicationError::InvalidGeneration);
         }
-        self.with_lock(|| {
-            let current = self.read_record_unlocked()?;
+        self.with_lock(|directory| {
+            let current = self.read_record_unlocked(directory)?;
             let actual = RepositoryHead::of(&current);
             if actual != expected {
                 return Err(PublicationError::Stale { expected, actual });
             }
             let mut receipts = current.receipts;
             update(&mut receipts);
-            self.write_unlocked(&proposed.record(receipts))
+            self.write_unlocked(directory, &proposed.record(receipts))
         })
     }
 
@@ -216,9 +230,8 @@ impl LocalPublicationStore {
         expected: RepositoryHead,
         operation: impl FnOnce() -> Result<T, crate::RepackError>,
     ) -> Result<T, crate::RepackError> {
-        let lock = self.open_lock()?;
-        lock.lock()?;
-        let result = match self.read_unlocked() {
+        let (directory, lock) = self.open_locked_directory()?;
+        let result = match self.read_unlocked(&directory) {
             Ok(actual) if actual == expected => operation(),
             Ok(_) => Err(crate::RepackError::StaleAuthority),
             Err(error) => Err(crate::RepackError::Authority(error.to_string())),
@@ -231,28 +244,39 @@ impl LocalPublicationStore {
         }
     }
 
-    fn write_unlocked(&self, head: &RepositoryHeadRecord) -> Result<(), PublicationError> {
-        let parent = self.head_path.parent().expect("validated head parent");
+    fn write_unlocked(
+        &self,
+        directory: &PrivateDirectory,
+        head: &RepositoryHeadRecord,
+    ) -> Result<(), PublicationError> {
+        let name = self
+            .head_path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)
+            .map_err(io::Error::from)?;
         let temporary = self.head_path.with_extension(format!(
             "head.{}.{}.tmp",
             std::process::id(),
             head.generation
         ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&encode_repository_head(head).map_err(PublicationError::Encode)?)?;
+        let temporary = temporary
+            .file_name()
+            .expect("head temporary has a file name");
+        let bytes = encode_repository_head(head).map_err(PublicationError::Encode)?;
+        let mut file = directory.create_file(temporary)?;
+        let publish = (|| -> io::Result<()> {
+            file.write_all(&bytes)?;
             self.durability.sync_file(&file)?;
-            fs::rename(&temporary, &self.head_path)?;
-            self.durability.sync_directory(parent)?;
-            Ok(())
+            directory.replace(temporary, name)
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        if let Err(error) = publish {
+            let _ = directory.unlink(temporary);
+            return Err(error.into());
         }
-        result
+        if self.durability == Durability::Durable {
+            directory.sync()?;
+        }
+        Ok(())
     }
 }
 
@@ -278,12 +302,14 @@ pub(crate) fn initialize_unpublished(
 
 impl PublicationStore for LocalPublicationStore {
     fn read(&self) -> Result<RepositoryHead, PublicationError> {
-        self.with_lock(|| self.read_unlocked())
+        self.with_lock(|directory| self.read_unlocked(directory))
     }
 
     fn initialize(&self, initial: RepositoryHead) -> Result<(), PublicationError> {
-        self.with_lock(|| match self.read_unlocked() {
-            Err(PublicationError::Missing) => self.write_unlocked(&initial.record(Vec::new())),
+        self.with_lock(|directory| match self.read_unlocked(directory) {
+            Err(PublicationError::Missing) => {
+                self.write_unlocked(directory, &initial.record(Vec::new()))
+            }
             Ok(actual) if actual == initial => Ok(()),
             Ok(actual) => Err(PublicationError::Stale {
                 expected: initial,
@@ -306,6 +332,8 @@ impl PublicationStore for LocalPublicationStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
@@ -375,6 +403,47 @@ mod tests {
         assert_eq!(keys(&store), [1]);
         store.compare_and_advance(head(1), head(2)).unwrap();
         assert_eq!(keys(&store), [1]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn locked_head_update_stays_in_the_original_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let nominal = temp.path().join("repo");
+        let moved = temp.path().join("moved");
+        let store = LocalPublicationStore::new(nominal.join("repository.head"));
+        store.initialize(head(0)).unwrap();
+        store
+            .with_lock(|directory| {
+                fs::rename(&nominal, &moved)?;
+                fs::create_dir(&nominal)?;
+                assert_eq!(store.read_unlocked(directory)?, head(0));
+                store.write_unlocked(directory, &head(1).record(Vec::new()))
+            })
+            .unwrap();
+        assert!(!store.head_path.exists());
+        assert_eq!(
+            LocalPublicationStore::new(moved.join("repository.head"))
+                .read()
+                .unwrap(),
+            head(1)
+        );
+    }
+
+    #[test]
+    fn failed_head_creation_never_removes_a_temporary_it_did_not_create() {
+        let (_dir, store) = store();
+        let temporary = store
+            .head_path
+            .with_extension(format!("head.{}.1.tmp", std::process::id()));
+        fs::write(&temporary, b"existing temporary").unwrap();
+
+        assert!(matches!(
+            store.compare_and_advance(head(0), head(1)),
+            Err(PublicationError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(temporary).unwrap(), b"existing temporary");
+        assert_eq!(store.read().unwrap(), head(0));
     }
 
     #[test]
