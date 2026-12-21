@@ -142,23 +142,27 @@ fn git(repo: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-async fn two_revisions(
+async fn two_revisions(fixture: &Fixture) -> (ViewId, PersistedCommit, PersistedCommit) {
+    two_revisions_with_metadata(
+        fixture,
+        metadata("first revision\n", 1_700_000_000),
+        metadata("second revision\n", 1_700_000_100),
+    )
+    .await
+}
+
+async fn two_revisions_with_metadata(
     fixture: &Fixture,
-) -> (wheat_core::ViewId, PersistedCommit, PersistedCommit) {
+    first_metadata: RevisionMetadata,
+    second_metadata: RevisionMetadata,
+) -> (ViewId, PersistedCommit, PersistedCommit) {
     let writer = PersistedCommitWriter::new(&fixture.objects, &fixture.content);
     let base = writer.empty_view().await.unwrap();
     let first_value = value(&fixture.content, b"one\n", FileKind::Regular);
     let first = writer
         .write(
             base,
-            proposal(
-                1,
-                None,
-                "file.txt",
-                None,
-                Some(first_value),
-                metadata("first revision\n", 1_700_000_000),
-            ),
+            proposal(1, None, "file.txt", None, Some(first_value), first_metadata),
         )
         .await
         .unwrap();
@@ -171,7 +175,7 @@ async fn two_revisions(
                 "file.txt",
                 Some(first_value),
                 Some(value(&fixture.content, b"two\n", FileKind::Regular)),
-                metadata("second revision\n", 1_700_000_100),
+                second_metadata,
             ),
         )
         .await
@@ -1264,16 +1268,148 @@ async fn a_change_missing_from_the_change_map_is_refused() {
     ));
 }
 
-#[test]
-fn export_dedup_reports_a_pack_index_failure_instead_of_writing_a_duplicate() {
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let repo = gix::init_bare(directory.path()).unwrap();
+fn invalid_pack_index(repo: &gix::Repository) -> std::path::PathBuf {
     let pack = repo.objects.store_ref().path().join("pack");
     let index = pack.join("pack-fixture.idx");
-    fs::write(&index, b"invalid index").unwrap();
-    fs::write(index.with_extension("pack"), b"not read").unwrap();
+    std::fs::write(&index, b"invalid index").unwrap();
+    std::fs::write(index.with_extension("pack"), b"not read").unwrap();
+    index
+}
+
+#[tokio::test]
+async fn anchor_lookup_reports_a_pack_index_failure_instead_of_a_missing_anchor() {
+    let fixture = Fixture::new();
+    let (base, _, second) = two_revisions(&fixture).await;
+    let changes = default_changes(&fixture, &[1, 2]).await;
+    let (_directory, repo) = bare();
+    let anchor = gix::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
+    let options = ExportOptions {
+        anchor: ExportAnchor::Commit(anchor),
+        ..Default::default()
+    };
+    let export = |repo| {
+        export_revision_history(
+            &fixture.objects,
+            &fixture.content,
+            second.resulting_view,
+            base,
+            changes,
+            repo,
+            &options,
+        )
+    };
+
+    let missing = export(&repo).await.unwrap_err();
+    assert!(matches!(missing, ExportError::MissingAnchor(oid) if oid == anchor));
+
+    invalid_pack_index(&repo);
+    let reopened = gix::open(repo.path()).unwrap();
+    let fault = export(&reopened).await.unwrap_err();
+    assert!(
+        matches!(&fault, ExportError::Git(message) if message.contains("pack-fixture.idx")),
+        "{fault:?}"
+    );
+}
+
+#[tokio::test]
+async fn anchor_lookup_rejects_non_commits_without_falling_back() {
+    let fixture = Fixture::new();
+    let (base, _, second) = two_revisions(&fixture).await;
+    let (_directory, repo) = bare();
+    let anchor = repo.write_blob(b"not a commit").unwrap().detach();
+    let error = export_revision_history(
+        &fixture.objects,
+        &fixture.content,
+        second.resulting_view,
+        base,
+        default_changes(&fixture, &[1, 2]).await,
+        &repo,
+        &ExportOptions {
+            anchor: ExportAnchor::Commit(anchor),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, ExportError::Git(message) if message.contains(&anchor.to_string())),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn anchor_first_parent_lookup_reports_a_pack_index_failure_instead_of_a_mismatch() {
+    let fixture = Fixture::new();
+    let (_directory, repo) = bare();
+    let parent = gix::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
+    let signature = gix::actor::Signature {
+        name: "Imported".into(),
+        email: "imported@example.com".into(),
+        time: gix::date::Time {
+            seconds: 1_600_000_000,
+            offset: 0,
+        },
+    };
+    let anchor = repo
+        .write_object(&gix::objs::Commit {
+            tree: gix::ObjectId::empty_tree(repo.object_hash()),
+            parents: [parent].into_iter().collect(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            message: "imported\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+    let mut first = metadata("first revision\n", 1_700_000_000);
+    first.provenance = Some(SourceProvenance {
+        system: "git-sha1".into(),
+        object_id: parent.as_bytes().to_vec(),
+        parent_object_ids: Vec::new(),
+    });
+    let mut second = metadata("second revision\n", 1_700_000_100);
+    second.provenance = Some(SourceProvenance {
+        system: "git-sha1".into(),
+        object_id: anchor.as_bytes().to_vec(),
+        parent_object_ids: vec![parent.as_bytes().to_vec()],
+    });
+    let (base, _, second) = two_revisions_with_metadata(&fixture, first, second).await;
+    let changes = default_changes(&fixture, &[1, 2]).await;
+    let options = ExportOptions {
+        anchor: ExportAnchor::Commit(anchor),
+        ..Default::default()
+    };
+    let export = |repo| {
+        export_revision_history(
+            &fixture.objects,
+            &fixture.content,
+            second.resulting_view,
+            base,
+            changes,
+            repo,
+            &options,
+        )
+    };
+
+    let missing = export(&repo).await.unwrap_err();
+    assert!(matches!(missing, ExportError::UnmatchedAnchor(oid) if oid == anchor));
+
+    invalid_pack_index(&repo);
+    let reopened = gix::open(repo.path()).unwrap();
+    // The anchor is loose and readable; the fault is encountered looking up its parent.
+    assert_eq!(reopened.find_commit(anchor).unwrap().id, anchor);
+    let fault = export(&reopened).await.unwrap_err();
+    assert!(
+        matches!(&fault, ExportError::Git(message) if message.contains("pack-fixture.idx")),
+        "{fault:?}"
+    );
+}
+
+#[test]
+fn export_dedup_reports_a_pack_index_failure_instead_of_writing_a_duplicate() {
+    let (_directory, repo) = bare();
+    let index = invalid_pack_index(&repo);
     let commit = gix::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
     let annotation = LabelAnnotation {
         message: "Release".into(),
@@ -1287,7 +1423,7 @@ fn export_dedup_reports_a_pack_index_failure_instead_of_writing_a_duplicate() {
     let error = write_tag(&repo, commit, "v1", &annotation).unwrap_err();
     assert!(matches!(error, ExportError::Git(message) if message.contains("pack-fixture.idx")));
 
-    fs::remove_file(index).unwrap();
+    std::fs::remove_file(index).unwrap();
     let tag = write_tag(&repo, commit, "v1", &annotation).unwrap();
     assert_eq!(repo.find_tag(tag).unwrap().id, tag);
     assert_eq!(write_tag(&repo, commit, "v1", &annotation).unwrap(), tag);

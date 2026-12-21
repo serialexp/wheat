@@ -246,9 +246,8 @@ pub async fn export_revision_history<O: ImmutableObjectStore>(
     // The newest projected commit at or below the anchor seeds the first tree written.
     let mut seed = None;
     let anchor_index = if let Some(anchor) = anchor {
-        let mut commit = git
-            .find_commit(anchor)
-            .map_err(|_| ExportError::MissingAnchor(anchor))?;
+        let mut commit =
+            find_anchor_commit(git, anchor)?.ok_or(ExportError::MissingAnchor(anchor))?;
         let projected_as_anchor = projected.applications(anchor).await?;
         let index = chain
             .iter()
@@ -283,9 +282,8 @@ pub async fn export_revision_history<O: ImmutableObjectStore>(
                     .next()
                     .ok_or(ExportError::UnmatchedAnchor(anchor))?
                     .detach();
-                commit = git
-                    .find_commit(parent)
-                    .map_err(|_| ExportError::UnmatchedAnchor(anchor))?;
+                commit =
+                    find_anchor_commit(git, parent)?.ok_or(ExportError::UnmatchedAnchor(anchor))?;
             }
         }
         Some(index)
@@ -981,6 +979,17 @@ fn submodule_commit(
         )));
     }
     Ok(oid)
+}
+
+/// Distinguish absence from a failed lookup or an object of the wrong kind.
+fn find_anchor_commit(
+    git: &gix::Repository,
+    oid: gix::ObjectId,
+) -> Result<Option<gix::Commit<'_>>, ExportError> {
+    git.try_find_object(oid)
+        .map_err(git_error)?
+        .map(|object| object.try_into_commit().map_err(git_error))
+        .transpose()
 }
 
 fn git_error(error: impl std::fmt::Display) -> ExportError {
