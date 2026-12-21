@@ -573,16 +573,13 @@ wheat-store/src/network_bundle.rs	write_new	File::create_new(path)
 # Creates payload parents only inside the owned import stage, from already depth-checked relative paths.
 wheat-store/src/network_import.rs	copy_incoming	fs::create_dir_all(parent)
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
-wheat-store/src/packed/active.rs	ActiveSegment::create	OpenOptions::new() .read(true) .write(true) .create_new(true) .open(&path)
-wheat-store/src/packed/active.rs	ActiveSegment::recover	OpenOptions::new().read(true).write(true).open(&path)
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/active.rs	ActiveSegment::recover	file.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
-wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	File::open(&path)
+wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	File::open(path)
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	file.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
-wheat-store/src/packed/active.rs	ActiveSegment::begin_append	OpenOptions::new().read(true).write(true).open(&self.path)
 # Private bulk-segment temporary under the configured packed-store root.
 wheat-store/src/packed/bulk.rs	BulkSegment::create	OpenOptions::new() .read(true) .write(true) .create_new(true) .open(&path)
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
@@ -692,15 +689,8 @@ wheat-store/src/packed/store.rs	list_loose_content_ids	entry.file_type()?.is_fil
 # Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
 wheat-store/src/packed/store.rs	content_generation_stamps	fs::metadata(path)
 wheat-store/src/packed/store.rs	recorded_content_generation_check	fs::read(content_generation_check_path(root))
-wheat-store/src/packed/store.rs	record_content_generation_check	fs::write(&temporary, bytes)
-wheat-store/src/packed/store.rs	record_content_generation_check	fs::rename(temporary, path)
 wheat-store/src/packed/store.rs	validate_content_generation	fs::metadata(&path)
 wheat-store/src/packed/store.rs	validate_content_generation	File::open(path)
-wheat-store/src/packed/store.rs	stage_content_generation	fs::create_dir_all(&directory)
-wheat-store/src/packed/store.rs	stage_content_generation	fs::create_dir_all(&generation_dir)
-wheat-store/src/packed/store.rs	stage_content_generation	File::create(path)
-wheat-store/src/packed/store.rs	stage_content_generation	File::create(path)
-wheat-store/src/packed/store.rs	stage_content_generation	File::create(content_generation_index_path( &directory, manifest.generation, &digest, ))
 wheat-store/src/packed/store.rs	authenticated_index	fs::read(path)
 wheat-store/src/packed/store.rs	generation_dir_is_owned	path.is_dir()
 wheat-store/src/packed/store.rs	generation_dir_is_owned	fs::read_dir(path)

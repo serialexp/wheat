@@ -26,6 +26,8 @@ mod platform {
         .union(OFlags::CLOEXEC);
     const LOCK_FLAGS: OFlags = OFlags::RDWR.union(OFlags::CREATE);
     const CREATE_FLAGS: OFlags = OFlags::WRONLY.union(OFlags::CREATE).union(OFlags::EXCL);
+    pub(super) const CREATE_RW_FLAGS: OFlags =
+        OFlags::RDWR.union(OFlags::CREATE).union(OFlags::EXCL);
 
     fn component(name: &OsStr) -> io::Result<&OsStr> {
         let bytes = name.as_encoded_bytes();
@@ -715,6 +717,68 @@ impl PrivateDirectory {
         {
             File::create_new(self.path.join(name))
         }
+    }
+
+    pub(crate) fn create_read_write(&self, name: &OsStr) -> io::Result<File> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory
+                .open_private_file(name, platform::CREATE_RW_FLAGS)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(self.path.join(name))
+        }
+    }
+
+    pub(crate) fn create_directory(&self, name: &OsStr) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.mkdir(name)?;
+            Ok(Self {
+                directory: self.directory.child(name)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let path = self.path.join(name);
+            std::fs::create_dir(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    pub(crate) fn replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.replace(from, to)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            std::fs::rename(self.path.join(from), self.path.join(to))
+        }
+    }
+
+    pub(crate) fn reopen_writer(&self, name: &OsStr, expected: &File) -> io::Result<File> {
+        let file = self.write_file(name, false)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let old = expected.metadata()?;
+            let new = file.metadata()?;
+            if (old.dev(), old.ino()) != (new.dev(), new.ino()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "active segment changed",
+                ));
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = expected;
+        Ok(file)
     }
 
     pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {

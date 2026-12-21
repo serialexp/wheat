@@ -2724,7 +2724,7 @@ fn retire_active(
     }
     let active_path = root.join(ACTIVE_FILE);
     fs::rename(&temporary_path, &active_path)?;
-    replacement.renamed(active_path);
+    replacement.renamed(OsStr::new(ACTIVE_FILE));
     durability.sync_directory(root)?;
     *active = replacement;
     Ok(())

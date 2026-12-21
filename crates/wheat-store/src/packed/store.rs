@@ -1,6 +1,7 @@
 //! Public object/content adapters backed by immutable packed segments.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsStr,
     fmt,
     fs::{self, File},
     io::{self, BufReader, Read, Write},
@@ -39,6 +40,7 @@ use crate::{
     content_generation_index_path, content_generation_shard_manifest_path,
     content_generation_shard_pack_path,
     content_repack::{plan_content_repack, prepare_content_repack},
+    directory_fs::PrivateDirectory,
     metadata_repack::{HistoryPlan, HistoryPlanLimits, MetadataDeltaPlan, plan_history_deltas},
     read_content_generation, sync_directory,
 };
@@ -1116,9 +1118,21 @@ fn record_content_generation_check(
     let path = content_generation_check_path(root);
     let bytes = wheat_core::encode_content_generation_check(check)
         .map_err(|error| RepackError::Corrupt(error.to_string()))?;
-    let temporary = path.with_file_name(super::files::CONTENT_GENERATION_CHECK_PARTIAL);
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, path)?;
+    let directory =
+        PrivateDirectory::open(path.parent().expect("check is inside a directory"), false)?;
+    let temporary = OsStr::new(super::files::CONTENT_GENERATION_CHECK_PARTIAL);
+    // The catalog lock serializes producers. A crashed check can leave a
+    // temporary entry; unlink the name without opening its former contents.
+    match directory.unlink(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    directory.create_file(temporary)?.write_all(&bytes)?;
+    directory.replace(
+        temporary,
+        OsStr::new(super::files::CONTENT_GENERATION_CHECK_FILE),
+    )?;
     Ok(())
 }
 
@@ -1268,10 +1282,11 @@ fn stage_content_generation(
     let manifest = &prepared.manifest;
     manifest.verify().map_err(corrupt)?;
     let directory = root.join("content-generations");
-    fs::create_dir_all(&directory)?;
+    let parent = PrivateDirectory::open(&directory, true)?;
     remove_partial_generation(&directory, manifest.generation)?;
-    let generation_dir = directory.join(manifest.generation.to_string());
-    fs::create_dir_all(&generation_dir)?;
+    let generation_name = manifest.generation.to_string();
+    let generation_dir = directory.join(&generation_name);
+    let held_generation = parent.create_directory(OsStr::new(&generation_name))?;
     // Production is grouped by shard, so each pack is written once, in
     // order, and made durable before the next is opened: one fsync per
     // shard, independent of the item count within it.
@@ -1301,7 +1316,11 @@ fn stage_content_generation(
                 ));
             }
             let path = content_generation_shard_pack_path(&directory, manifest.generation, shard);
-            open = Some((shard, File::create(path)?, 0));
+            open = Some((
+                shard,
+                held_generation.create_file(path.file_name().expect("shard file name"))?,
+                0,
+            ));
         }
         let (_, pack, pack_offset) = open.as_mut().expect("a shard pack is open");
         if entry.pack_offset != *pack_offset
@@ -1328,7 +1347,8 @@ fn stage_content_generation(
     }
     for shard in 0..manifest.shard_count() {
         let path = content_generation_shard_manifest_path(&directory, manifest.generation, shard);
-        let mut file = File::create(path)?;
+        let mut file =
+            held_generation.create_file(path.file_name().expect("shard manifest name"))?;
         file.write_all(&manifest.encode_shard(shard).map_err(corrupt)?)?;
         file.sync_all()?;
     }
@@ -1343,11 +1363,8 @@ fn stage_content_generation(
     }
     let encoded = index.encoded().map_err(corrupt)?;
     let digest = *blake3::hash(&encoded).as_bytes();
-    let mut file = File::create(content_generation_index_path(
-        &directory,
-        manifest.generation,
-        &digest,
-    ))?;
+    let path = content_generation_index_path(&directory, manifest.generation, &digest);
+    let mut file = parent.create_file(path.file_name().expect("generation index name"))?;
     file.write_all(&encoded)?;
     file.sync_all()?;
     sync_directory(&directory)?;
@@ -2032,6 +2049,30 @@ mod tests {
             let read_back = content.get(*id).unwrap();
             assert_eq!(&read_back, expected, "re-read of depth-{} failed", i + 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_check_replaces_interrupted_marker_without_writing_its_referent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = content_generation_check_path(root.path());
+        let directory = path.parent().unwrap();
+        fs::create_dir(directory).unwrap();
+        let outside = root.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        let partial = directory.join(super::super::files::CONTENT_GENERATION_CHECK_PARTIAL);
+        std::os::unix::fs::symlink(&outside, &partial).unwrap();
+        let check = ContentGenerationCheck {
+            generation: super::super::catalog::no_content_generation(),
+            files: Vec::new(),
+        };
+        record_content_generation_check(root.path(), &check).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(!partial.exists());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            wheat_core::encode_content_generation_check(&check).unwrap()
+        );
     }
 
     #[test]

@@ -10,9 +10,10 @@
 
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    ffi::OsString,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 use thiserror::Error;
@@ -31,7 +32,7 @@ use super::segment::{
     MAX_SEGMENT_ENTRIES, MAX_SEGMENT_PAYLOAD_BYTES, SegmentError, SegmentRecord, VerifiedPayload,
     key,
 };
-use crate::{Durability, codec::Codec};
+use crate::{Durability, codec::Codec, directory_fs::PrivateDirectory};
 
 const HEADER_LEN: u64 = ACTIVE_LOG_HEADER_ENCODED_SIZE as u64;
 const FRAME_HEADER_LEN: u64 = ACTIVE_LOG_FRAME_HEADER_ENCODED_SIZE as u64;
@@ -310,7 +311,8 @@ struct Scanned {
 }
 
 pub(crate) struct ActiveSegment {
-    path: PathBuf,
+    directory: PrivateDirectory,
+    name: OsString,
     file: File,
     state: ActivePublishedState,
     entries: Vec<SegmentIndexEntry>,
@@ -323,12 +325,8 @@ pub(crate) struct ActiveSegment {
 impl ActiveSegment {
     /// Creates a new, empty log whose state is at `generation`.
     pub(crate) fn create(path: impl AsRef<Path>, generation: u64) -> Result<Self, ActiveError> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let (directory, name) = segment_location(path.as_ref())?;
+        let mut file = directory.create_read_write(&name)?;
         let header = encode_active_log_header(generation).map_err(SegmentError::from)?;
         file.write_all(&header)?;
         let state = ActivePublishedState {
@@ -338,17 +336,19 @@ impl ActiveSegment {
             payload_bytes: 0,
             total_length: HEADER_LEN,
         };
-        Ok(Self::new(path, file, state, Vec::new()))
+        Ok(Self::new(directory, name, file, state, Vec::new()))
     }
 
     fn new(
-        path: PathBuf,
+        directory: PrivateDirectory,
+        name: OsString,
         file: File,
         state: ActivePublishedState,
         entries: Vec<SegmentIndexEntry>,
     ) -> Self {
         Self {
-            path,
+            directory,
+            name,
             file,
             state,
             entries,
@@ -359,35 +359,35 @@ impl ActiveSegment {
         }
     }
 
-    /// Records that the segment's file was renamed to `path`, where appends
-    /// reopen it.
-    pub(crate) fn renamed(&mut self, path: impl AsRef<Path>) {
-        self.path = path.as_ref().to_path_buf();
+    /// Records the new leaf after renaming inside this segment's directory.
+    pub(crate) fn renamed(&mut self, name: &std::ffi::OsStr) {
+        self.name = name.to_owned();
     }
 
     /// Opens the log for appending at its newest verified frame and truncates the
     /// bytes of an append a crash interrupted. Returns whether it truncated any,
     /// which the caller makes durable with [`Self::sync`].
     pub(crate) fn recover(path: impl AsRef<Path>) -> Result<(Self, bool), ActiveError> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (directory, name) = segment_location(path.as_ref())?;
+        let mut file = directory.write_file(&name, false)?;
         let length = file.metadata()?.len();
         let Scanned { state, entries } = scan(&mut file, length)?;
         let torn = state.total_length != length;
         if torn {
             file.set_len(state.total_length)?;
         }
-        Ok((Self::new(path, file, state, entries), torn))
+        Ok((Self::new(directory, name, file, state, entries), torn))
     }
 
     /// Opens the log read-only at its newest verified frame, leaving the bytes of
     /// an interrupted append in place.
     pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, ActiveError> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = File::open(&path)?;
+        let path = path.as_ref();
+        let (directory, name) = segment_location(path)?;
+        let mut file = File::open(path)?;
         let length = file.metadata()?.len();
         let Scanned { state, entries } = scan(&mut file, length)?;
-        Ok(Self::new(path, file, state, entries))
+        Ok(Self::new(directory, name, file, state, entries))
     }
 
     pub(crate) fn state(&self) -> ActivePublishedState {
@@ -510,7 +510,7 @@ impl ActiveSegment {
             }));
         }
         // A handle of its own: readers seek this segment's handle meanwhile.
-        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let file = self.directory.reopen_writer(&self.name, &self.file)?;
         self.poisoned = true;
         Ok(Ok(ActiveWrite {
             file,
@@ -643,6 +643,12 @@ impl ActiveSegment {
         };
         Ok(actual.bytes() == proposed)
     }
+}
+
+fn segment_location(path: &Path) -> io::Result<(PrivateDirectory, OsString)> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok((PrivateDirectory::open(parent, false)?, name.to_owned()))
 }
 
 /// Reads the log's frames in order, verifying each one's chain digest and index.
@@ -1022,6 +1028,27 @@ mod tests {
                 Err(ActiveError::Unwritten)
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_segment_refuses_redirected_recovery_and_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("active.segment");
+        let outside = directory.path().join("outside");
+        let mut active = ActiveSegment::create(&path, 0).unwrap();
+        let prepared = active.prepare_append(&[record(b"new")], 1).unwrap();
+        let held = directory.path().join("held");
+        fs::rename(&path, &held).unwrap();
+        let mut bytes = fs::read(&held).unwrap();
+        bytes.extend_from_slice(b"partial frame");
+        fs::write(&outside, &bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+
+        assert!(ActiveSegment::recover(&path).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), bytes);
+        assert!(active.begin_append(prepared).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), bytes);
     }
 
     #[test]
