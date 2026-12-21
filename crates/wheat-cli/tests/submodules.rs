@@ -409,10 +409,11 @@ fn materialization_makes_and_releases_empty_submodule_directories() {
 /// Serves `root` over Git's dumb HTTP protocol on a loopback port until the test
 /// ends: enough for `git clone http://…` without the `file://` transport, which
 /// submodule checkout refuses.
-fn serve(root: PathBuf) -> u16 {
+fn serve(root: PathBuf, before_first_request: impl FnOnce() + Send + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
+        let mut before_first_request = Some(before_first_request);
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -435,6 +436,9 @@ fn serve(root: PathBuf) -> u16 {
                 .unwrap()
                 .trim_start_matches('/')
                 .to_owned();
+            if let Some(before) = before_first_request.take() {
+                before();
+            }
             let body = (!path.split('/').any(|part| part == ".."))
                 .then(|| fs::read(root.join(&path)).ok())
                 .flatten();
@@ -460,6 +464,13 @@ fn serve(root: PathBuf) -> u16 {
 /// Publishes `library` as `lib.git` under a new directory served over HTTP, and
 /// returns the server's base URL.
 fn publish_library(fixture: &Fixture) -> String {
+    publish_library_with(fixture, || {})
+}
+
+fn publish_library_with(
+    fixture: &Fixture,
+    before_first_request: impl FnOnce() + Send + 'static,
+) -> String {
     let served = fixture.root.path().join("served");
     fs::create_dir_all(&served).unwrap();
     git(
@@ -473,7 +484,7 @@ fn publish_library(fixture: &Fixture) -> String {
         ],
     );
     git(&served.join("lib.git"), &["update-server-info"]);
-    format!("http://127.0.0.1:{}", serve(served))
+    format!("http://127.0.0.1:{}", serve(served, before_first_request))
 }
 
 #[test]
@@ -571,4 +582,98 @@ fn submodule_update_refuses_an_unsafe_gitmodules_before_cloning_anything() {
     );
     let refused = fixture.refused(&["submodule", "update"]);
     assert!(refused.contains("refusing .gitmodules"), "{refused}");
+}
+
+#[test]
+fn submodule_update_refuses_a_symlinked_parent() {
+    let fixture = Fixture::new(GITMODULES);
+    let outside = fixture.root.path().join("outside");
+    fs::rename(fixture.path("vendor"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.path("vendor")).unwrap();
+
+    let refused = fixture.refused(&["submodule", "update"]);
+    assert!(refused.contains("symlink"), "{refused}");
+    assert_eq!(fs::read_dir(outside.join("lib")).unwrap().count(), 0);
+}
+
+#[test]
+fn submodule_update_does_not_write_to_a_target_swapped_during_clone() {
+    let fixture =
+        Fixture::new(&GITMODULES.replace("https://example.invalid/lib.git", "../lib.git"));
+    let target = fixture.path("vendor/lib");
+    let displaced = fixture.path("vendor/original");
+    let outside = fixture.root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("sentinel"), b"untouched").unwrap();
+    let base = publish_library_with(&fixture, {
+        let (target, displaced, outside) = (target.clone(), displaced.clone(), outside.clone());
+        move || {
+            fs::rename(&target, &displaced).unwrap();
+            std::os::unix::fs::symlink(outside, target).unwrap();
+        }
+    });
+
+    let refused = fixture.refused(&[
+        "submodule",
+        "update",
+        "--base-url",
+        &format!("{base}/super.git"),
+    ]);
+    assert_eq!(fs::read_link(target).unwrap(), outside);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
+    assert_eq!(
+        fs::read_dir(displaced).unwrap().count(),
+        0,
+        "Git wrote in the workspace: {refused}"
+    );
+    assert!(refused.contains("changed"), "{refused}");
+}
+
+#[test]
+fn submodule_update_refuses_a_parent_replaced_during_clone() {
+    let fixture =
+        Fixture::new(&GITMODULES.replace("https://example.invalid/lib.git", "../lib.git"));
+    let parent = fixture.path("vendor");
+    let displaced = fixture.path("original-vendor");
+    let base = publish_library_with(&fixture, {
+        let (parent, displaced) = (parent.clone(), displaced.clone());
+        move || {
+            fs::rename(&parent, &displaced).unwrap();
+            fs::create_dir(&parent).unwrap();
+            fs::create_dir(parent.join("lib")).unwrap();
+        }
+    });
+    let refused = fixture.refused(&[
+        "submodule",
+        "update",
+        "--base-url",
+        &format!("{base}/super.git"),
+    ]);
+    assert!(refused.contains("parent changed"), "{refused}");
+    assert_eq!(fs::read_dir(parent.join("lib")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(displaced.join("lib")).unwrap().count(), 0);
+    assert!(!fs::read_dir(fixture.path(".wheat")).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".submodule-")
+    }));
+}
+
+#[test]
+fn submodule_update_publishes_into_a_vacant_target() {
+    let fixture =
+        Fixture::new(&GITMODULES.replace("https://example.invalid/lib.git", "../lib.git"));
+    let directory = fixture.path("vendor/lib");
+    fs::remove_dir(&directory).unwrap();
+    let base = publish_library(&fixture);
+    fixture.ok(&[
+        "submodule",
+        "update",
+        "--base-url",
+        &format!("{base}/super.git"),
+    ]);
+    assert_eq!(git(&directory, &["rev-parse", "HEAD"]), fixture.first);
 }

@@ -879,3 +879,49 @@ Windows implementation paused. Design decisions are recorded in local
 - Release Linux `status_scale` passed (`76b4961ea9ee`, full ext4 fixture: 20,000 files and a 1,280 MiB long file). Warm status read zero files/bytes/baselines; ten edited paths read exactly ten files and 70 bytes; optional long-file status sampled once without a full read. Benchmark saved as `bench/results/wheat-quick/20261221-185500-afbec51a2081.tsv`; include it in the pending client bundle. Linux guard recheck `6a3ffc479719` passed 6/6. Final Linux client job `d4c4105e9b05` is still pending. Steering question #15400 concerns the separate path-based Git subprocess mutation, recorded in TODO.md.
 - Final focused Linux workspace/client/CLI/ignore `d4c4105e9b05` passed 81/81, matching case-sensitive APFS `7b7f14cd5eeb`. Client bundle and guard are ready for separate local commits; #15400 remains the decision point for the subprocess boundary and review hold.
 - Client bundle landed as `49b9dac` (Linux and case-sensitive APFS each 81/81; release status_scale artifact included); path guard landed as `ea6bee3` (6/6 Linux and APFS). Full Linux core initially found the existing Darwin `fsid_t` conversion in the persistence guard. The conversion is an in-memory kernel identity comparison, not a persisted encoding. A scoped exception restored the full core suite to 264/264 (`a61a8418fe84`). Await steering #15400 on the Git subprocess boundary before clearing the review hold or cleaning scratch.
+
+## Third macOS review: Git subprocess boundary and lookup audit (2026-12-21)
+
+- Steering #15400 is resolved as in-scope: keep Windows paused and the release
+  untouched. Clone in a private `.wheat/.submodule-<id>.tmp/checkout` using a
+  child `fchdir` to the open stage, then publish via directory handles. Vacant
+  targets use no-replace; empty targets use exchange, with the displaced entry
+  checked again and removed only by `rmdir`. An unverified displaced entry is
+  restored or retained, never passed to recursive cleanup. This is not a sandbox
+  for trusted Git config/credential helpers or a journal for process death; keep
+  the private control namespace cooperative. A failed deep-stage cleanup can
+  retain the stage for manual inspection. Only one clone and fixed descriptor
+  working set are needed at once; the payload is renamed, not copied or scanned
+  on success. Parent and leaf identities are recorded in the plan without holding
+  one open descriptor per submodule.
+- Linux failing-first `bf2976e2002b`: a symlinked parent was already refused, but
+  swapping the target after the first clone request made old Git cleanup delete
+  the symlink referent's sentinel. The first fixed native run `da5a51a4dcf4`
+  passed 21/21 on each APFS variant. Final native run `b5eb58b2cbac` passed
+  25/25 on each APFS variant, including vacant publication and parent replacement.
+  Linux `8e313c95b2a8` passed 23/23 including those cases; the broader
+  rerun `a802330fe173` includes the client unit filters.
+- `v0.3.16` swallowed staged `find_object`/`peel_to_kind` errors. Direct fix is
+  `7e96856` (not `9d43e81`); both staged and direct import use `ref_commit`, which
+  returns absence only for typed missing/no-commit outcomes. `9d43e81` fixes
+  same-path index refresh and fallible ODB existence/dedup at the lower layer.
+  Existing staged ELOOP and Linux EMFILE tests cover source lookup I/O; a separate
+  tag-target peel fault would make that distinction explicit. Agent owns anchor
+  lookup errors (export/bridge); separate agent extends the boundary lint to Git.
+
+### Indirect workspace mutation inventory
+
+| Boundary | Decision |
+| --- | --- |
+| Scan → `wheat-client/src/stat_cache.rs:84–169,230–294` → SQLite `stat.sqlite`, WAL/SHM/journal in `.wheat` | Keep documented private-control exception: NOFOLLOW for main DB, identity checks and handle-relative reset; SQLite VFS is path-based and not protected against hostile ABA. |
+| Embedded `$store` → `wheat-client/src/local.rs:34–88`, `blame_inspection.rs:90`, `log_inspection.rs:164`, `conflict_inspection.rs:72` → packed locator, frontiers, path-history, conflict SQLite indexes | Keep store-owned private/stable namespace assumption, including SQLite sidecars, even when physically under `.wheat/store`. Default external store isn't a workspace write. |
+| Embedded `$store/projections/git.git` → `wheat-git/src/{bridge,pull,push,export}.rs` via client local/Git pull and CLI branch/tag push | Keep the bare projection under the store-owner policy, not a tracked checkout. gix writes refs/objects and Git runs fetch/update-ref/push with `-C`; a local push receiver is separately user-selected. Lock serializes Wheat, not pathname replacement. Git configuration, hooks/helpers and inherited environment are trusted here. |
+| Git import → `wheat-git/src/staged_import/atomic.rs:164–204`, `journal.rs:170–215` → SQLite in private sibling stage | Keep private stable staging assumption. Import and source `git cat-file` are read-only against the source checkout. CLI mirror clone at `main.rs:2506–2518` writes into process temp, not the checkout. |
+| `wheat-client/src/credential.rs:36–53` / `authoring_metadata.rs:214–225` | No workspace path argument; shell helper inherits cwd/env and receives remote URL fields. User/store configuration and the helper are trusted executable policy, not read-only or sandboxed. |
+| Archive, editors and hooks | No shipped workspace archive extractor or editor launcher found. Installer extracts into installer temp; server embedder hooks receive server operations, not workspace paths. Git-configured hooks/helpers are accounted for above; submodule checkout sets `core.hooksPath=/dev/null`. |
+
+Remaining separately audited error handling: staged snapshot canonicalize/HEAD
+reads and large-blob subprocess OS errors lose typed I/O; push completeness
+collapses fatal child status into incomplete; Wheat content-store `contains`
+probes are separate from the Git ODB. Do not describe those as fixed by the
+v0.3.16 staged ref repair. Keep both scratch locations and do not push.

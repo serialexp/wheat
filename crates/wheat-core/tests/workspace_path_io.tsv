@@ -177,6 +177,14 @@ wheat-client/src/store_lookup.rs	find_remote_store	entry.file_type()?.is_symlink
 wheat-client/src/store_lookup.rs	find_remote_store	path.canonicalize()
 # Diagnostic output path selected by the process environment, not derived from workspace entries.
 wheat-client/src/store_stats.rs	write	std::fs::write(path, totals.to_string())
+# Held directory handles only: planning captures parent and empty target identities; publication rechecks parent, stage and target identities without resolving paths for these metadata calls.
+wheat-client/src/submodules.rs	plan	directory.metadata()
+wheat-client/src/submodules.rs	plan	parent.metadata()
+wheat-client/src/submodules.rs	stage_and_publish	parent.metadata()
+wheat-client/src/submodules.rs	stage_and_publish	checkout.metadata()
+wheat-client/src/submodules.rs	directory_matches	directory.metadata()
+wheat-client/src/submodules.rs	publish	directory.metadata()
+wheat-client/src/submodules.rs	publish	checkout.metadata()
 # Compare the canonical destination root itself with existing workspace roots for identity at the clone boundary.
 wheat-client/src/workspace_clone.rs	clone_local	workspace_root.canonicalize()
 # Distinguish an explicit source argument from a network selector before opening a repository.

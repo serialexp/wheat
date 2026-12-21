@@ -5,9 +5,13 @@
 //! Git checkout Wheat never reads files from. Its value is the commit that checkout
 //! holds, so moving the checkout to another commit changes the entry, as in Git.
 
-use std::{fs::File, path::Path};
+use std::{
+    ffi::OsStr,
+    fs::{File, Metadata},
+    path::Path,
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use wheat_core::FileKind;
 use wheat_git::submodule::{
@@ -23,7 +27,7 @@ use crate::{
     outcome::CliFailure,
     rewrite_transaction::StoreOperationGuard,
     sys::{self, verified_path},
-    workspace_files::{WorkspaceFileError, WorkspaceStats},
+    workspace_files::WorkspaceStats,
 };
 
 /// The file that says where each submodule comes from.
@@ -74,7 +78,10 @@ struct Planned {
 }
 
 enum Action {
-    Clone { url: String },
+    Clone {
+        url: String,
+        destination: Destination,
+    },
     Report(SubmoduleOutcome),
 }
 
@@ -169,8 +176,8 @@ pub fn update(
     {
         let outcome = match action {
             Action::Report(outcome) => outcome,
-            Action::Clone { url } => {
-                checkout_submodule(&url, &context.root.join(&path), commit)
+            Action::Clone { url, destination } => {
+                stage_and_publish(&lock, &path, destination, &url, commit)
                     .with_context(|| format!("check out submodule {path} from {url}"))?;
                 SubmoduleOutcome::CheckedOut { url }
             }
@@ -197,16 +204,12 @@ fn plan(
     };
     let refuse =
         |why: &str| CliFailure::invalid(format!("refusing to check out submodule {path}: {why}"));
-    let mut stats = WorkspaceStats::from_root(root)?;
-    let leaf = stats.open_leaf(Path::new(path))?;
-    match leaf.as_ref().map_or(Ok(None), |leaf| leaf.stat()) {
-        Ok(None) => {}
-        Err(WorkspaceFileError::LeafIsDirectory) => {
-            let directory = leaf
-                .as_ref()
-                .expect("directory was stat'd")
-                .open_directory()?
-                .with_context(|| format!("submodule directory {path} disappeared"))?;
+    let (parent, name) = open_parent(root, path)?;
+    let empty = match sys::entry_kind_at(&parent, name)? {
+        None => None,
+        Some(sys::EntryKind::Directory) => {
+            let directory = sys::open_directory_at(&parent, name)
+                .with_context(|| format!("open submodule directory {path}"))?;
             match checkout_head_in(&directory, path)? {
                 CheckoutHead::Commit(found) if found == commit => {
                     return Ok(Action::Report(SubmoduleOutcome::Current));
@@ -222,29 +225,158 @@ fn plan(
                     ));
                 }
                 CheckoutHead::NotACheckout => {
-                    let mut entries = sys::read_open_directory(&directory)
-                        .with_context(|| format!("list submodule directory {path}"))?;
-                    if entries
-                        .next()
-                        .transpose()
-                        .with_context(|| format!("list submodule directory {path}"))?
-                        .is_some()
-                    {
+                    if !is_empty(&directory)? {
                         return Err(refuse("its directory is not empty"));
                     }
+                    Some(directory.metadata()?)
                 }
             }
         }
-        Ok(Some(_)) => {
-            return Err(refuse("a file is in its place"));
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect submodule path {path}"));
-        }
-    }
+        Some(_) => return Err(refuse("a file or symlink is in its place")),
+    };
     let url = resolve_submodule_url(&entry.url, request.base_url.as_deref())
         .map_err(|error| refuse(&error.to_string()))?;
-    Ok(Action::Clone { url })
+    Ok(Action::Clone {
+        url,
+        destination: Destination {
+            parent: parent.metadata()?,
+            empty,
+        },
+    })
+}
+
+/// Only identities are retained across the plan: no descriptor per submodule.
+struct Destination {
+    parent: Metadata,
+    empty: Option<Metadata>,
+}
+
+fn open_parent<'a>(root: &File, path: &'a str) -> Result<(File, &'a str)> {
+    let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut parent = root.try_clone()?;
+    for component in parents.split('/').filter(|_| !parents.is_empty()) {
+        parent = sys::open_directory_at(&parent, component).with_context(|| {
+            format!("open submodule parent for {path:?}: missing, not a directory, or a symlink")
+        })?;
+    }
+    Ok((parent, name))
+}
+
+fn is_empty(directory: &File) -> std::io::Result<bool> {
+    Ok(sys::read_open_directory(directory)?
+        .next()
+        .transpose()?
+        .is_none())
+}
+
+fn stage_and_publish(
+    lock: &WorkspaceLock,
+    path: &str,
+    destination: Destination,
+    url: &str,
+    commit: gix::ObjectId,
+) -> Result<()> {
+    let control = lock.control();
+    let stage_name = format!(".submodule-{}.tmp", uuid::Uuid::now_v7());
+    let stage = sys::make_owned_directory_at(control, OsStr::new(&stage_name), 0o700)?;
+    let mut preserve = false;
+    let result = (|| {
+        let checkout = sys::make_owned_directory_at(&stage, OsStr::new("checkout"), 0o755)?;
+        checkout_submodule(url, &checkout, commit)?;
+        let (parent, name) = open_parent(lock.root(), path).context("submodule parent changed")?;
+        ensure!(
+            sys::same_file(&destination.parent, &parent.metadata()?),
+            "submodule parent changed during checkout"
+        );
+        ensure!(
+            directory_matches(&stage, "checkout", &checkout.metadata()?)?,
+            "private checkout stage changed"
+        );
+        publish(
+            &stage,
+            &checkout,
+            &parent,
+            name,
+            destination.empty.as_ref(),
+            &mut preserve,
+        )?;
+        sys::sync_directory(&parent)?;
+        Ok(())
+    })();
+    if preserve {
+        return result
+            .with_context(|| format!("retained displaced entry in .wheat/{stage_name}/checkout"));
+    }
+    let cleanup = wheat_store::remove_staged_directory(control, OsStr::new(&stage_name), &stage);
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(error)) => {
+            Err(error).with_context(|| format!("clean private stage .wheat/{stage_name}"))
+        }
+        (Err(original), Err(cleanup)) => Err(original).context(format!(
+            "could not clean private stage .wheat/{stage_name}: {cleanup}"
+        )),
+    }
+}
+
+fn directory_matches(parent: &File, name: &str, expected: &Metadata) -> Result<bool> {
+    if sys::entry_kind_at(parent, name)? != Some(sys::EntryKind::Directory) {
+        return Ok(false);
+    }
+    let directory = sys::open_directory_at(parent, name)?;
+    Ok(sys::same_file(expected, &directory.metadata()?))
+}
+
+fn publish(
+    stage: &File,
+    checkout: &File,
+    parent: &File,
+    name: &str,
+    empty: Option<&Metadata>,
+    preserve: &mut bool,
+) -> Result<()> {
+    let Some(expected) = empty else {
+        return sys::rename_at(stage, "checkout", parent, name, sys::Rename::NoReplace).context(
+            "publish into vacant submodule path without replacement (target may have changed)",
+        );
+    };
+    let verify_empty = |parent: &File, name: &str| -> Result<()> {
+        ensure!(
+            sys::entry_kind_at(parent, name)? == Some(sys::EntryKind::Directory),
+            "submodule target changed during checkout"
+        );
+        let directory = sys::open_directory_at(parent, name)?;
+        ensure!(
+            sys::same_file(expected, &directory.metadata()?) && is_empty(&directory)?,
+            "submodule target changed during checkout"
+        );
+        Ok(())
+    };
+    let checkout_identity = checkout.metadata()?;
+    verify_empty(parent, name)?;
+    sys::rename_at(stage, "checkout", parent, name, sys::Rename::Exchange)
+        .context("cannot atomically exchange the empty submodule directory")?;
+    // Never recursively clean a displaced entry. Only rmdir the exact empty
+    // directory planned; if the exchange caught a racing change, put it back.
+    *preserve = true;
+    let removed = verify_empty(stage, "checkout").and_then(|()| {
+        sys::remove_directory_at(stage, "checkout")
+            .context("displaced submodule directory is no longer empty")
+    });
+    if let Err(error) = removed {
+        if directory_matches(parent, name, &checkout_identity)? {
+            sys::rename_at(stage, "checkout", parent, name, sys::Rename::Exchange)
+                .context("could not restore the displaced submodule entry")?;
+            // If a second race changed the live path before the swap back,
+            // it may have moved another user entry into the private stage.
+            *preserve = !directory_matches(stage, "checkout", &checkout_identity)?;
+            sys::sync_directory(parent)?;
+            sys::sync_directory(stage)?;
+        }
+        return Err(error);
+    }
+    *preserve = false;
+    Ok(())
 }
 
 /// The commit id checked out at the submodule directory `path`, as the raw bytes a

@@ -33,15 +33,19 @@ the same commit.
   20,000 commits), but each is O(history) per call. Keep running counts in the journal
   (trigger-maintained, like `unmet_parents`) and count the work in a contract.
 
-## Found while adding Git submodules (2026-12-07)
+## Found while auditing Git lookup failures (2026-12-21)
 
-- [ ] **Confine Git subprocess writes during submodule checkout.** Workspace
-  planning opens the submodule parent without following links; the subsequent
-  checkout still hands a pathname to Git. The filesystem source guard checks
-  direct Rust calls, not transitive I/O in that process. Stage the checkout
-  privately and publish it relative to the held workspace parent without
-  replacing an unrecognized entry. Test parent replacement between planning
-  and publication.
+- [ ] **Distinguish projection traversal failures from missing history.** Git push
+  handles every unsuccessful `rev-list --missing=error` as incomplete, even a fatal
+  error or signal, and may fetch. Use a validated missing-object result and retain
+  operational failures. Also preserve errors from projection metadata and ref
+  validation rather than reporting an invalid projection or tag for I/O.
+- [ ] **Distinguish Wheat content misses from backend failures during staged import.**
+  Staged tree-delta reuse uses `ContentStore::contains`, whose local path and remote
+  length predicates also return false on I/O errors. Use a fallible existence probe
+  and test a real miss separately from errors. This is separate from Git ODB lookup.
+
+## Found while adding Git submodules (2026-12-07)
 
 - [ ] **Recovering a materialization whose plan dropped satisfied installs.**
   `preflight_materialization` (`crates/wheat-client/src/materialization.rs`) drops the

@@ -7,7 +7,7 @@
 //! path [`parse_gitmodules`] accepts: a `.gitmodules` file comes from whoever wrote the
 //! repository, so everything in it is untrusted input to `git`.
 
-use std::{path::Path, process::Command};
+use std::{fs::File, path::Path, process::Command};
 
 use gix::bstr::{BStr, ByteSlice};
 use thiserror::Error;
@@ -16,7 +16,7 @@ use thiserror::Error;
 /// line. Only HTTPS, HTTP and SSH transports are allowed: never `file://`, a local path
 /// or `ext::`, which would let `.gitmodules` read the machine or run a command. Nested
 /// submodules are not followed: each is opt-in, as this one was.
-const SAFE_GIT_CONFIG: [&str; 7] = [
+const SAFE_GIT_CONFIG: [&str; 8] = [
     "protocol.allow=never",
     "protocol.https.allow=always",
     "protocol.http.allow=always",
@@ -24,6 +24,7 @@ const SAFE_GIT_CONFIG: [&str; 7] = [
     "protocol.file.allow=never",
     "protocol.ext.allow=never",
     "submodule.recurse=false",
+    "core.hooksPath=/dev/null",
 ];
 
 /// Environment variables that would point `git` at another repository or inject
@@ -55,120 +56,147 @@ pub enum SubmoduleCheckoutError {
         #[source]
         source: std::io::Error,
     },
-    #[error("cannot clean up the failed checkout at {path}: {source}")]
-    Cleanup {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("the checkout at {path} holds {found} after checking out {expected}")]
     Mismatch {
         path: String,
         expected: gix::ObjectId,
         found: String,
     },
-    #[error(transparent)]
-    Head(#[from] CheckoutHeadError),
 }
 
-/// Clones `url` into `directory`, which must be empty or absent, and checks out
-/// `commit` detached, as `git submodule update` does. Every `git` command runs with
-/// [`SAFE_GIT_CONFIG`], with `--` before its URL, path or commit, and without the
-/// environment that would point it elsewhere; `url` must have passed
-/// [`validate_submodule_url`]. The commit is fetched by id when the clone does not
-/// have it. The `.git` the clone makes stays: it is the submodule's checkout. When a
-/// step fails, the `.git` this call made is removed again, so the directory is left
-/// empty as it was found.
+/// Clones into a caller-owned empty private stage, then checks out `commit`.
+/// The caller is responsible for disposal of the whole stage on failure. Git
+/// starts in the open stage directory, never in a workspace checkout.
 pub fn checkout_submodule(
     url: &str,
-    directory: &Path,
+    stage: &File,
     commit: gix::ObjectId,
 ) -> Result<(), SubmoduleCheckoutError> {
     let hex = commit.to_hex().to_string();
-    run_git("clone", None, |command| {
-        command
-            .args([
-                "clone",
+    run_git("clone", stage, None, |command| {
+        command.args([
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--no-recurse-submodules",
+            "--",
+            url,
+            ".",
+        ]);
+    })?;
+    // The batch protocol distinguishes a missing commit (successful process)
+    // from a failed lookup. Do not fetch in response to an operational error.
+    let query = format!("{hex}\n");
+    let output = run_git("cat-file", stage, Some(query.as_bytes()), |command| {
+        command.args(["cat-file", "--batch-check=%(objecttype)"]);
+    })?;
+    let found = String::from_utf8_lossy(&output.stdout);
+    if found.trim().strip_suffix(" missing") == Some(hex.as_str()) && output.stderr.is_empty() {
+        run_git("fetch", stage, None, |command| {
+            command.args([
+                "fetch",
                 "--quiet",
-                "--no-checkout",
                 "--no-recurse-submodules",
                 "--",
-            ])
-            .arg(url)
-            .arg(directory);
-    })?;
-    let checked_out = (|| {
-        let has_commit = run_git("cat-file", Some(directory), |command| {
-            // A hex object id cannot be read as an option.
-            command.args(["cat-file", "-e"]);
-            command.arg(format!("{hex}^{{commit}}"));
-        })
-        .is_ok();
-        if !has_commit {
-            run_git("fetch", Some(directory), |command| {
-                command.args([
-                    "fetch",
-                    "--quiet",
-                    "--no-recurse-submodules",
-                    "--",
-                    "origin",
-                ]);
-                command.arg(&hex);
-            })?;
-        }
-        run_git("checkout", Some(directory), |command| {
-            command.args(["checkout", "--quiet", "--detach", &hex, "--"]);
+                "origin",
+                &hex,
+            ]);
         })?;
-        match checkout_head(directory)? {
-            CheckoutHead::Commit(found) if found == commit => Ok(()),
-            found => Err(SubmoduleCheckoutError::Mismatch {
-                path: directory.display().to_string(),
-                expected: commit,
-                found: format!("{found:?}"),
-            }),
-        }
-    })();
-    if checked_out.is_err() {
-        let control = directory.join(".git");
-        std::fs::remove_dir_all(&control).map_err(|source| SubmoduleCheckoutError::Cleanup {
-            path: control.display().to_string(),
-            source,
-        })?;
+    } else if found.trim() != "commit" {
+        return Err(SubmoduleCheckoutError::Mismatch {
+            path: "private stage".into(),
+            expected: commit,
+            found: found.trim().into(),
+        });
     }
-    checked_out
+    run_git("checkout", stage, None, |command| {
+        command.args(["checkout", "--quiet", "--detach", &hex, "--"]);
+    })?;
+    let output = run_git("rev-parse", stage, None, |command| {
+        command.args(["rev-parse", "--verify", "HEAD"]);
+    })?;
+    let found = String::from_utf8_lossy(&output.stdout);
+    if found.trim() != hex {
+        return Err(SubmoduleCheckoutError::Mismatch {
+            path: "private stage".into(),
+            expected: commit,
+            found: found.trim().into(),
+        });
+    }
+    Ok(())
 }
 
-/// Runs one `git` command with [`SAFE_GIT_CONFIG`], in `directory` when given.
+/// Runs Git in the opened stage rather than reopening a workspace pathname.
 fn run_git(
     operation: &'static str,
-    directory: Option<&Path>,
+    directory: &File,
+    input: Option<&[u8]>,
     arguments: impl FnOnce(&mut Command),
-) -> Result<(), SubmoduleCheckoutError> {
+) -> Result<std::process::Output, SubmoduleCheckoutError> {
     let mut command = Command::new("git");
+    set_git_directory(&mut command, directory)
+        .map_err(|source| SubmoduleCheckoutError::Spawn { operation, source })?;
     for variable in UNSAFE_GIT_ENVIRONMENT {
         command.env_remove(variable);
     }
-    // Overrides the protocol.*.allow configuration when set, so it is set to the same.
     command.env("GIT_ALLOW_PROTOCOL", "https:http:ssh");
-    command.stdin(std::process::Stdio::null());
-    if let Some(directory) = directory {
-        command.arg("-C").arg(directory);
-    }
+    use std::{io::Write as _, process::Stdio};
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     for setting in SAFE_GIT_CONFIG {
         command.args(["-c", setting]);
     }
     arguments(&mut command);
-    let output = command
-        .output()
-        .map_err(|source| SubmoduleCheckoutError::Spawn { operation, source })?;
+    let io_error = |source| SubmoduleCheckoutError::Spawn { operation, source };
+    let output = if let Some(input) = input {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(io_error)?;
+        let written = child.stdin.take().expect("piped stdin").write_all(input);
+        let output = child.wait_with_output().map_err(io_error)?;
+        if output.status.success() {
+            written.map_err(io_error)?;
+        }
+        output
+    } else {
+        command.output().map_err(io_error)?
+    };
     if output.status.success() {
-        return Ok(());
+        return Ok(output);
     }
     Err(SubmoduleCheckoutError::GitFailed {
         operation,
         status: output.status.to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     })
+}
+
+#[cfg(unix)]
+fn set_git_directory(command: &mut Command, directory: &File) -> std::io::Result<()> {
+    use std::{os::fd::AsRawFd as _, os::unix::process::CommandExt as _};
+    let directory = directory.try_clone()?;
+    // The clone's descriptor lives until exec, where CLOEXEC closes it. The
+    // child hook uses only the async-signal-safe fchdir syscall.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(directory.as_raw_fd()) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_git_directory(_: &mut Command, _: &File) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// What is checked out in a directory a submodule entry names.

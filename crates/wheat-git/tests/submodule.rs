@@ -3,12 +3,13 @@
 use std::path::Path;
 
 use wheat_core::{FileKind, FileValue};
+#[cfg(unix)]
+use wheat_git::submodule::{SubmoduleCheckoutError, checkout_submodule};
 use wheat_git::{
     StageImportOptions, import_repository, stage_import,
     submodule::{
-        CheckoutHead, GitmodulesError, ResolveUrlError, SubmoduleCheckoutError, checkout_head,
-        checkout_submodule, parse_gitmodules, resolve_submodule_url, validate_submodule_path,
-        validate_submodule_url,
+        CheckoutHead, GitmodulesError, ResolveUrlError, checkout_head, parse_gitmodules,
+        resolve_submodule_url, validate_submodule_path, validate_submodule_url,
     },
 };
 use wheat_store::{ContentStore, LooseObjectStore, RepositoryReader};
@@ -240,6 +241,7 @@ async fn a_streamed_file_turning_into_a_gitlink_and_back_imports_like_the_direct
 /// The URL validator keeps local repositories out of `.gitmodules`; checkout refuses
 /// them again on its own, through Git's protocol configuration, should a caller pass
 /// one anyway. The directory it was given is left empty.
+#[cfg(unix)]
 #[test]
 fn checkout_refuses_local_transports_even_when_asked_directly() {
     let root = tempfile::tempdir().unwrap();
@@ -257,7 +259,8 @@ fn checkout_refuses_local_transports_even_when_asked_directly() {
     ] {
         let target = root.path().join("target");
         std::fs::create_dir(&target).unwrap();
-        let error = checkout_submodule(&url, &target, head).unwrap_err();
+        let stage = std::fs::File::open(&target).unwrap();
+        let error = checkout_submodule(&url, &stage, head).unwrap_err();
         assert!(
             matches!(&error, SubmoduleCheckoutError::GitFailed { operation: "clone", stderr, .. }
                 if stderr.contains("not allowed")),

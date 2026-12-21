@@ -1137,3 +1137,10 @@ as untracked and `materialize` refused them).
   change's edits to a file it captured. Tests: `crates/wheat-cli/tests/edit_move.rs`,
   `crates/wheat-core/src/edit_placement/tests.rs`,
   `crates/wheat-store/tests/later_edits.rs`.
+
+## Found while adding Git submodules (2026-12-07)
+
+- `[x]` **Confine Git subprocess writes during submodule checkout.** Run Git
+  from the open private stage, and publish through the authenticated workspace
+  parent with no-replace or checked empty-directory exchange. Regression tests
+  cover parent and leaf substitution while Git is fetching.
