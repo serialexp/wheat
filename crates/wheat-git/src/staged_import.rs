@@ -908,10 +908,15 @@ pub(super) fn snapshot_bytes(
     supplied: &Path,
     branches: &BTreeMap<String, gix::ObjectId>,
 ) -> Result<Vec<u8>, StagedImportError> {
-    let canonical =
-        std::fs::canonicalize(supplied).map_err(|e| StagedImportError::Git(e.to_string()))?;
-    let head = std::fs::read(git.path().join("HEAD"))
-        .map_err(|e| StagedImportError::Git(e.to_string()))?;
+    let canonical = std::fs::canonicalize(supplied).map_err(|error| {
+        crate::GitSourceIo::new(
+            format!("canonicalize Git source {}", supplied.display()),
+            error,
+        )
+    })?;
+    let head = std::fs::read(git.path().join("HEAD")).map_err(|error| {
+        crate::GitSourceIo::new(format!("read Git HEAD in {}", git.path().display()), error)
+    })?;
     encode_git_import_source(
         canonical.to_string_lossy().as_bytes(),
         &head,
@@ -1302,6 +1307,39 @@ mod tests {
     use wheat_store::{ObjectKind, ObjectStoreAdapter, ObjectStoreError, StoredObject};
 
     use super::*;
+
+    // Open the repository first: these faults belong to snapshotting, not to
+    // repository discovery (which can also read HEAD).
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_preserves_source_path_canonicalization_error() {
+        let root = tempfile::tempdir().unwrap();
+        let git = gix::init(root.path()).unwrap();
+        let supplied = root.path().join("loop");
+        std::os::unix::fs::symlink("loop", &supplied).unwrap();
+
+        let error = snapshot_bytes(&git, &supplied, &BTreeMap::new()).unwrap_err();
+        assert!(
+            matches!(error, StagedImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::ELOOP)),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_preserves_head_read_error() {
+        let root = tempfile::tempdir().unwrap();
+        let git = gix::init(root.path()).unwrap();
+        let head = git.path().join("HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("HEAD", &head).unwrap();
+
+        let error = snapshot_bytes(&git, root.path(), &BTreeMap::new()).unwrap_err();
+        assert!(
+            matches!(error, StagedImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::ELOOP)),
+            "{error:?}"
+        );
+    }
 
     struct CountingStore {
         inner: ObjectStoreAdapter,
