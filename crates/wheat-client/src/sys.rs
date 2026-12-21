@@ -4,7 +4,7 @@
 //! Unsupported targets cannot quietly fall back to path-based calls that race or
 //! follow symlinks.
 
-use std::io;
+use std::{fs::File, io};
 
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,6 +13,23 @@ pub enum EntryKind {
     Regular,
     Symlink,
     Other,
+}
+
+/// Verified name policy on an open directory. Equal mount identities imply
+/// the same volume-level name policy; Linux also has per-directory casefold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NamePolicy {
+    pub(crate) mount: u64,
+    pub(crate) lookup: NameLookup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NameLookup {
+    ByteExact,
+    #[cfg(target_os = "linux")]
+    LinuxCasefold,
+    #[cfg(target_os = "macos")]
+    Apfs,
 }
 
 /// Whether an open may create the file.
@@ -113,20 +130,248 @@ pub use posix::*;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use unsupported::*;
 
+pub(crate) fn match_directory_name_policy(dir: &File, policy: NamePolicy) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if policy.lookup == NameLookup::LinuxCasefold {
+        posix::enable_casefold_on_empty_directory(dir, policy)?;
+    }
+    if directory_name_policy(dir)? == policy {
+        Ok(())
+    } else {
+        Err(unverified_name_policy())
+    }
+}
+
+fn unverified_name_policy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "workspace directory name policy cannot be verified",
+    )
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod posix {
     use std::{
-        ffi::{CString, OsString},
+        ffi::{CStr, CString, OsStr, OsString},
         fs::{File, Metadata, OpenOptions},
         io,
         os::{
             fd::{AsRawFd, FromRawFd},
-            unix::fs::{MetadataExt, OpenOptionsExt},
+            unix::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt},
+            },
         },
         path::Path,
     };
 
-    use super::{Creation, EntryKind, OpenFile, Rename};
+    use super::{
+        Creation, EntryKind, NameLookup, NamePolicy, OpenFile, Rename, unverified_name_policy,
+    };
+
+    #[cfg(target_os = "linux")]
+    const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+    #[cfg(target_os = "linux")]
+    const FS_ENCRYPT_FL: libc::c_int = 0x0000_0800;
+    #[cfg(target_os = "linux")]
+    const RAMFS_MAGIC: libc::c_long = 0x8584_58f6_u32 as i32 as libc::c_long;
+
+    fn filesystem(dir: &File) -> io::Result<libc::statfs> {
+        let mut fs = std::mem::MaybeUninit::uninit();
+        // SAFETY: the fd is held by `dir` and the kernel writes one statfs.
+        check(unsafe { libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) })?;
+        Ok(unsafe { fs.assume_init() })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_id(dir: &File) -> io::Result<u64> {
+        let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+        // st_dev alone does not distinguish a bind mount from its source.
+        // SAFETY: fd and C string are valid; the kernel writes one statx.
+        check(unsafe {
+            libc::statx(
+                dir.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_MNT_ID,
+                stat.as_mut_ptr(),
+            )
+        })?;
+        let stat = unsafe { stat.assume_init() };
+        if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+            return Err(unverified_name_policy());
+        }
+        Ok(stat.stx_mnt_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory_flags(dir: &File) -> io::Result<libc::c_int> {
+        // Despite the `long` encoded in this legacy ioctl number, the kernel
+        // passes the flag word through `int __user *` (fs/ioctl.c).
+        let mut flags: libc::c_int = 0;
+        check(unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) }).map_err(
+            |error| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("cannot verify workspace directory flags: {error}"),
+                )
+            },
+        )?;
+        Ok(flags)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn xfs_has_ascii_ci(dir: &File) -> io::Result<bool> {
+        // xfs_fsop_geom_v1 from the UAPI xfs_fs.h: flags at byte 92.
+        // The ABI uses native endian fields. Zero initialization covers padding.
+        #[repr(C)]
+        struct Geometry {
+            head: [u32; 8],
+            counts: [u64; 4],
+            uuid: [u8; 16],
+            tail: [u32; 7],
+        }
+        let mut geometry: Geometry = unsafe { std::mem::zeroed() };
+        let request = libc::_IOR::<Geometry>(b'X' as u32, 100);
+        check(unsafe { libc::ioctl(dir.as_raw_fd(), request, &mut geometry) })?;
+        Ok(geometry.tail[3] & (1 << 12) != 0) // XFS_FSOP_GEOM_FLAGS_DIRV2CI
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn directory_name_policy(dir: &File) -> io::Result<NamePolicy> {
+        let fs = filesystem(dir)?;
+        let lookup = match fs.f_type {
+            libc::EXT4_SUPER_MAGIC
+            | libc::F2FS_SUPER_MAGIC
+            | libc::TMPFS_MAGIC
+            | libc::OVERLAYFS_SUPER_MAGIC => {
+                // Overlayfs (including kernels that support casefolded layers)
+                // forwards GETFLAGS to the backing inode; casefolded layers must
+                // agree on casefold status and encoding at mount and walk time.
+                let flags = directory_flags(dir)?;
+                if flags & FS_ENCRYPT_FL != 0 {
+                    return Err(unverified_name_policy());
+                }
+                if flags & FS_CASEFOLD_FL != 0 {
+                    // Do not model overlayfs: matching a backing-file flag and
+                    // mount ID isn't enough to prove the real rename behavior.
+                    if fs.f_type == libc::OVERLAYFS_SUPER_MAGIC {
+                        return Err(unverified_name_policy());
+                    }
+                    NameLookup::LinuxCasefold
+                } else {
+                    NameLookup::ByteExact
+                }
+            }
+            libc::BTRFS_SUPER_MAGIC => NameLookup::ByteExact,
+            magic if magic as u32 == RAMFS_MAGIC as u32 => NameLookup::ByteExact,
+            libc::XFS_SUPER_MAGIC if !xfs_has_ascii_ci(dir)? => NameLookup::ByteExact,
+            _ => return Err(unverified_name_policy()),
+        };
+        Ok(NamePolicy {
+            mount: mount_id(dir)?,
+            lookup,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn enable_casefold_on_empty_directory(
+        dir: &File,
+        policy: NamePolicy,
+    ) -> io::Result<()> {
+        let actual = directory_name_policy(dir)?;
+        if actual.mount != policy.mount {
+            return Err(unverified_name_policy());
+        }
+        if actual != policy {
+            let flags = directory_flags(dir)? | FS_CASEFOLD_FL;
+            check(unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn directory_name_policy(dir: &File) -> io::Result<NamePolicy> {
+        let fs = filesystem(dir)?;
+        // SAFETY: f_fstypename is a NUL-terminated string from fstatfs.
+        if unsafe { CStr::from_ptr(fs.f_fstypename.as_ptr()) } != c"apfs" {
+            return Err(unverified_name_policy());
+        }
+        // Darwin's fsid_t is two i32s, opaque in libc. APFS's case and
+        // normalization policy is for the whole volume, not a directory bit.
+        let mount =
+            u64::from_ne_bytes(unsafe { std::mem::transmute::<libc::fsid_t, [u8; 8]>(fs.f_fsid) });
+        Ok(NamePolicy {
+            mount,
+            lookup: NameLookup::Apfs,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_open_mount(a: &File, b: &File) -> io::Result<bool> {
+        Ok(mount_id(a)? == mount_id(b)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn same_open_mount(a: &File, b: &File) -> io::Result<bool> {
+        Ok(directory_name_policy(a)?.mount == directory_name_policy(b)?.mount)
+    }
+
+    fn stat_probe_name(dir: &File, name: &CStr) -> io::Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        check(unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    pub(crate) fn probe_file_number_at(dir: &File, name: &str) -> io::Result<u64> {
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
+        let stat = stat_probe_name(dir, &name)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(io::Error::other(
+                "workspace name marker was not a regular file",
+            ));
+        }
+        Ok(stat.st_ino as _)
+    }
+
+    pub(crate) fn remove_probe_leaf(dir: &File, name: &str) -> io::Result<()> {
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
+        let stat = stat_probe_name(dir, &name)?;
+        let leaf_type = stat.st_mode & libc::S_IFMT;
+        if stat.st_uid != unsafe { libc::geteuid() }
+            || stat.st_nlink != 1
+            || !(leaf_type == libc::S_IFLNK || leaf_type == libc::S_IFREG && stat.st_size == 0)
+        {
+            return Err(io::Error::other(
+                "refusing non-probe workspace name scratch entry",
+            ));
+        }
+        check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
+    }
+
+    pub(crate) fn is_private_probe_directory(dir: &File) -> io::Result<bool> {
+        let metadata = dir.metadata()?;
+        Ok(metadata.is_dir()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o777 == 0o700)
+    }
+
+    pub(crate) fn set_probe_permissions(file: &File, mode: u32) -> io::Result<()> {
+        check(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) })
+    }
+
+    pub(crate) fn opened_file_number(file: &File) -> io::Result<u64> {
+        Ok(file.metadata()?.ino())
+    }
 
     #[cfg(target_os = "macos")]
     pub(super) fn full_sync(file: &File) -> io::Result<()> {
@@ -141,6 +386,26 @@ mod posix {
     fn c_string(value: &[u8]) -> io::Result<CString> {
         CString::new(value)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte"))
+    }
+
+    // Supported local filesystems fit ordinary components in 255 bytes.
+    // Keep probe and exact-hit loops allocation-free for those components;
+    // still let the kernel report which longer names a volume accepts.
+    fn component_c_string<'a>(
+        value: &str,
+        scratch: &'a mut [u8; 256],
+    ) -> io::Result<std::borrow::Cow<'a, CStr>> {
+        if value.len() < scratch.len() {
+            scratch[..value.len()].copy_from_slice(value.as_bytes());
+            scratch[value.len()] = 0;
+            CStr::from_bytes_with_nul(&scratch[..=value.len()])
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte")
+                })
+        } else {
+            c_string(value.as_bytes()).map(std::borrow::Cow::Owned)
+        }
     }
 
     fn check(result: libc::c_int) -> io::Result<()> {
@@ -182,7 +447,8 @@ mod posix {
     }
 
     pub fn open_directory_at(directory: &File, name: &str) -> io::Result<File> {
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         owned(unsafe {
             libc::openat(
                 directory.as_raw_fd(),
@@ -194,7 +460,8 @@ mod posix {
 
     /// Opens `name` in `directory`. A FIFO does not block the open.
     pub fn open_file_at(directory: &File, name: &str, how: OpenFile) -> io::Result<File> {
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         let access = match (how.read, how.write) {
             (_, false) => libc::O_RDONLY,
             (false, true) => libc::O_WRONLY,
@@ -238,29 +505,41 @@ mod posix {
     }
 
     pub fn make_directory_at(directory: &File, name: &str, mode: u32) -> io::Result<()> {
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         check(unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) })
     }
 
     pub fn symlink_at(target: &[u8], directory: &File, name: &str) -> io::Result<()> {
         let target = c_string(target)?;
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         check(unsafe { libc::symlinkat(target.as_ptr(), directory.as_raw_fd(), name.as_ptr()) })
     }
 
     pub fn remove_file_at(directory: &File, name: &str) -> io::Result<()> {
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         check(unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })
     }
 
     pub fn remove_directory_at(directory: &File, name: &str) -> io::Result<()> {
-        let name = c_string(name.as_bytes())?;
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         check(unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })
     }
 
     /// What `name` in `directory` is, or `None` if it does not exist.
     pub fn entry_kind_at(directory: &File, name: &str) -> io::Result<Option<EntryKind>> {
-        let name = c_string(name.as_bytes())?;
+        Ok(entry_details_at(directory, name)?.map(|(kind, _)| kind))
+    }
+
+    pub(crate) fn entry_details_at(
+        directory: &File,
+        name: &str,
+    ) -> io::Result<Option<(EntryKind, bool)>> {
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         let result = unsafe {
             libc::fstatat(
@@ -277,14 +556,14 @@ mod posix {
                 Err(error)
             };
         }
-        Ok(Some(
-            match unsafe { stat.assume_init() }.st_mode & libc::S_IFMT {
-                libc::S_IFDIR => EntryKind::Directory,
-                libc::S_IFREG => EntryKind::Regular,
-                libc::S_IFLNK => EntryKind::Symlink,
-                _ => EntryKind::Other,
-            },
-        ))
+        let mode = unsafe { stat.assume_init() }.st_mode;
+        let kind = match mode & libc::S_IFMT {
+            libc::S_IFDIR => EntryKind::Directory,
+            libc::S_IFREG => EntryKind::Regular,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        };
+        Ok(Some((kind, mode & 0o111 != 0)))
     }
 
     pub fn rename_at(
@@ -353,29 +632,34 @@ mod posix {
     pub fn read_open_directory(
         directory: &File,
     ) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
-        // Reopen `.` relative to the handle; dup would share the read offset.
-        let file = open_directory_at(directory, ".")?;
-        let cursor = unsafe { libc::fdopendir(file.as_raw_fd()) };
-        let cursor = std::ptr::NonNull::new(cursor).ok_or_else(io::Error::last_os_error)?;
-        // fdopendir takes ownership only on success.
-        std::mem::forget(file);
-        Ok(DirectoryNames(cursor))
+        DirectoryNames::open(directory)
+    }
+
+    pub(crate) fn visit_open_directory(
+        directory: &File,
+        mut visit: impl FnMut(&OsStr) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut cursor = DirectoryNames::open(directory)?;
+        while let Some(name) = cursor.next_name()? {
+            visit(name)?;
+        }
+        Ok(())
     }
 
     struct DirectoryNames(std::ptr::NonNull<libc::DIR>);
 
-    impl Drop for DirectoryNames {
-        fn drop(&mut self) {
-            unsafe { libc::closedir(self.0.as_ptr()) };
+    impl DirectoryNames {
+        fn open(directory: &File) -> io::Result<Self> {
+            // Reopen `.` relative to the handle; dup would share the read offset.
+            let file = open_directory_at(directory, ".")?;
+            let cursor = unsafe { libc::fdopendir(file.as_raw_fd()) };
+            let cursor = std::ptr::NonNull::new(cursor).ok_or_else(io::Error::last_os_error)?;
+            // fdopendir takes ownership only on success.
+            std::mem::forget(file);
+            Ok(Self(cursor))
         }
-    }
 
-    impl Iterator for DirectoryNames {
-        type Item = io::Result<OsString>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            use std::os::unix::ffi::OsStrExt as _;
-
+        fn next_name(&mut self) -> io::Result<Option<&OsStr>> {
             loop {
                 // At EOF readdir returns null without setting errno. An entry
                 // is borrowed from the stream until the next call to readdir.
@@ -388,13 +672,33 @@ mod posix {
                     libc::readdir(self.0.as_ptr())
                 };
                 if entry.is_null() {
-                    return (unsafe { *errno } != 0).then(|| Err(io::Error::last_os_error()));
+                    return if unsafe { *errno } == 0 {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
                 }
-                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                 if name != b"." && name != b".." {
-                    return Some(Ok(std::ffi::OsStr::from_bytes(name).to_owned()));
+                    return Ok(Some(OsStr::from_bytes(name)));
                 }
             }
+        }
+    }
+
+    impl Drop for DirectoryNames {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    impl Iterator for DirectoryNames {
+        type Item = io::Result<OsString>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.next_name()
+                .map(|name| name.map(OsStr::to_owned))
+                .transpose()
         }
     }
 
@@ -432,6 +736,48 @@ mod posix {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
+    use super::{NamePolicy, unverified_name_policy};
+    use std::ffi::OsStr;
+
+    pub(crate) fn directory_name_policy(_: &File) -> io::Result<NamePolicy> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn same_open_mount(_: &File, _: &File) -> io::Result<bool> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn remove_probe_leaf(_: &File, _: &str) -> io::Result<()> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn set_probe_permissions(_: &File, _: u32) -> io::Result<()> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn probe_file_number_at(_: &File, _: &str) -> io::Result<u64> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn opened_file_number(_: &File) -> io::Result<u64> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn entry_details_at(_: &File, _: &str) -> io::Result<Option<(EntryKind, bool)>> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn is_private_probe_directory(_: &File) -> io::Result<bool> {
+        Err(unverified_name_policy())
+    }
+
+    pub(crate) fn visit_open_directory(
+        _: &File,
+        _: impl FnMut(&OsStr) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Err(unverified_name_policy())
+    }
+
     use std::{
         ffi::OsString,
         fs::{File, Metadata},

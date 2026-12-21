@@ -46,6 +46,7 @@ pub mod workspace_diff;
 pub mod workspace_files;
 pub mod workspace_lifecycle;
 pub mod workspace_metadata;
+mod workspace_names;
 pub mod workspace_registry;
 pub mod workspace_registry_service;
 pub mod workspace_scan;
