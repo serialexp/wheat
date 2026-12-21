@@ -1012,6 +1012,12 @@ fn stream_blob(
 ) -> Result<(), StagedImportError> {
     let failed =
         |message: String| StagedImportError::Git(format!("git cat-file blob {oid}: {message}"));
+    let io_failed = |operation: &str, error| {
+        StagedImportError::from(crate::GitSourceIo::new(
+            format!("{operation} git cat-file blob {oid}"),
+            error,
+        ))
+    };
     let mut child = Command::new("git")
         .arg("--git-dir")
         .arg(git.git_dir())
@@ -1021,7 +1027,7 @@ fn stream_blob(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| io_failed("spawn", error))?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut scratch = vec![0_u8; STREAM_SCRATCH_BYTES];
     let mut read = 0_u64;
@@ -1030,7 +1036,7 @@ fn stream_blob(
             Ok(0) => break Ok(()),
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => break Err(failed(error.to_string())),
+            Err(error) => break Err(io_failed("read stdout from", error)),
         };
         read = read.saturating_add(count as u64);
         if read > length {
@@ -1045,10 +1051,11 @@ fn stream_blob(
         // The reader stopped early; don't wait on a writer blocked on a full pipe.
         let _ = child.kill();
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| failed(error.to_string()))?;
+    let output = child.wait_with_output();
+    // Reap the child even when the stream failed, but report that first error
+    // rather than a secondary failure during cleanup.
     streamed?;
+    let output = output.map_err(|error| io_failed("collect output from", error))?;
     if !output.status.success() {
         return Err(failed(format!(
             "{}: {}",
@@ -1065,6 +1072,92 @@ fn stream_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // nextest isolates the process-wide descriptor limit and temporary files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cat_file_spawn_preserves_descriptor_exhaustion() {
+        let root = tempfile::tempdir().unwrap();
+        let git = gix::init(root.path()).unwrap();
+        let oid = git.write_blob(b"blob").unwrap().detach();
+
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the pointers refer to initialized limits in live storage.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+            0
+        );
+        let low = libc::rlimit {
+            rlim_cur: 64.min(original.rlim_cur),
+            ..original
+        };
+        // SAFETY: only lower the soft limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        let mut held = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => held.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                    break;
+                }
+            }
+        }
+        let error = stream_blob(&git, oid, 4, &mut |_| Ok(())).unwrap_err();
+        drop(held);
+        // SAFETY: restore the original soft limit; the hard bound is unchanged.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+            0
+        );
+        assert!(
+            matches!(error, StagedImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::EMFILE)),
+            "{error:?}"
+        );
+        let mut bytes = Vec::new();
+        stream_blob(&git, oid, 4, &mut |piece| {
+            bytes.extend_from_slice(piece);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bytes, b"blob");
+    }
+
+    // With SIGCHLD ignored, Linux reaps the child without a waitable status.
+    // Like the descriptor-limit test, this runs in its own nextest process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cat_file_wait_preserves_lost_child_status() {
+        let root = tempfile::tempdir().unwrap();
+        let git = gix::init(root.path()).unwrap();
+        let oid = git.write_blob(b"blob").unwrap().detach();
+
+        // SAFETY: SIG_IGN is a valid disposition for SIGCHLD.
+        let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        assert_ne!(previous, libc::SIG_ERR);
+        let error = stream_blob(&git, oid, 4, &mut |_| Ok(())).unwrap_err();
+        let sink_error = stream_blob(&git, oid, 4, &mut |_| {
+            Err(StagedImportError::InvalidUtf8("test sink"))
+        })
+        .unwrap_err();
+        // SAFETY: `previous` is the valid disposition returned above.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGCHLD, previous) },
+            libc::SIG_ERR
+        );
+
+        assert!(
+            matches!(error, StagedImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::ECHILD)),
+            "{error:?}"
+        );
+        assert!(
+            matches!(sink_error, StagedImportError::InvalidUtf8("test sink")),
+            "{sink_error:?}"
+        );
+    }
 
     fn whole_file_capture(text: &[u8]) -> bool {
         let captured = capture_edit_with_limits(
