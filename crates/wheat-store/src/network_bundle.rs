@@ -21,6 +21,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap},
+    ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -41,7 +42,6 @@ use crate::{
     PublicationError, PublicationStore, RepositoriesDirectory, RepositoryDirectory,
     RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError, RepositoryReader,
     packed::files::{StoreFile, classify},
-    sync_staged_directory,
 };
 
 pub(crate) const MANIFEST: &str = "bundle.manifest";
@@ -207,8 +207,10 @@ impl StructureExport {
 
         // Opening the stores left files only a running store needs; they are not part
         // of the bundle, and what was listed must still be what is there.
-        remove_skipped(&structure.join("storage"), Path::new("storage"))?;
-        remove_skipped(&stage.join(CONTENT), Path::new(""))?;
+        let stage_handle = pending.stage_handle();
+        let structure_handle = stage_handle.child(OsStr::new(STRUCTURE))?;
+        remove_skipped(&structure_handle.child(OsStr::new("storage"))?, 2)?;
+        remove_skipped(&stage_handle.child(OsStr::new(CONTENT))?, 1)?;
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
         for file in &files {
             let path = structure.join(&file.path);
@@ -226,7 +228,7 @@ impl StructureExport {
             content_chunks: listing.chunks,
         };
         write_new(&stage.join(MANIFEST), &encode_bundle_manifest(&manifest)?)?;
-        sync_staged_directory(&stage)?;
+        pending.sync_stage()?;
         pending.install()?;
         pending.sync_parent()?;
         Ok(manifest)
@@ -520,21 +522,18 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
     Ok(())
 }
 
-/// Removes the files under `directory` (at `relative` in its store) that a copy of
-/// the store leaves out: the lock and the lookup index a running store keeps.
-pub(crate) fn remove_skipped(directory: &Path, relative: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = relative.join(entry.file_name());
-        if file_type.is_dir() {
-            remove_skipped(&entry.path(), &path)?;
-        } else if file_type.is_file() {
-            let in_store = path.strip_prefix("storage").unwrap_or(&path);
-            if matches!(classify(in_store), StoreFile::Skipped) {
-                fs::remove_file(entry.path())?;
-            }
+/// Removes the locks and lookup indexes that only a running store keeps, with
+/// the same descriptor/depth budget as the staged durability walk.
+pub(crate) fn remove_skipped(
+    directory: &crate::directory_fs::Directory,
+    root_depth: usize,
+) -> io::Result<()> {
+    directory.walk(root_depth, |in_store, entry| {
+        if matches!(entry, crate::directory_fs::WalkEntry::File { .. })
+            && classify(in_store) == StoreFile::Skipped
+        {
+            entry.remove_file()?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }

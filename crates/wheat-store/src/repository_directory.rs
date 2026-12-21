@@ -8,11 +8,9 @@
 //! sweep the stages and tombstones a crash left under that name. A swept directory
 //! must hold the marker file this module writes, so nothing else is ever removed.
 
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -21,10 +19,11 @@ use thiserror::Error;
 use uuid::Uuid;
 use wheat_core::{CanonicalObjectError, Repository, Tree, ViewLabelManifestRecord};
 
+use crate::directory_fs::Directory;
 use crate::packed::files::StoreFile;
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, RepositoryHead,
-    RepositoryPublicationError, RepositoryPublisher, sync_directory, sync_staged_directory,
+    RepositoryPublicationError, RepositoryPublisher,
 };
 
 pub(crate) const MARKER_NAME: &str = "stage.marker";
@@ -151,7 +150,7 @@ impl RepositoryDirectory {
         let mut pending = self.begin_create()?;
         let stage = pending.directory().clone();
         let head = initialize_empty(&stage.storage(), &stage.publications(), label).await?;
-        sync_staged_directory(stage.root())?;
+        pending.sync_stage()?;
         pending.install()?;
         pending.sync_parent()?;
         Ok(head)
@@ -163,40 +162,54 @@ impl RepositoryDirectory {
     /// [`PendingRepository`] first removes the stage.
     pub fn begin_create(&self) -> Result<PendingRepository, RepositoryDirectoryError> {
         let (parent, name) = self.parent_and_name()?;
-        if !parent.is_dir() {
-            return Err(
-                io::Error::new(io::ErrorKind::NotFound, "repository parent is missing").into(),
-            );
-        }
-        let lock = NameLock::of(parent, name)?;
-        if self.root.exists() {
+        let directory = Directory::open(parent)?;
+        let lock = NameLock::of(directory, parent, name)?;
+        if lock.parent().contains(name)? {
             return Err(RepositoryDirectoryError::Exists(self.root.clone()));
         }
-        PendingRepository::stage(lock, parent, name, self.root.clone())
+        PendingRepository::stage(lock, name, self.root.clone(), None)
     }
 
     /// Deletes the repository. Refuses while its store is open, here or in another
     /// process, and anything that is not a repository directory.
     pub fn delete(&self) -> Result<(), RepositoryDirectoryError> {
         let (parent, name) = self.parent_and_name()?;
-        let _lock = NameLock::of(parent, name)?;
+        let lock = NameLock::of(Directory::open(parent)?, parent, name)?;
+        let parent = lock.parent();
         sweep(parent, name)?;
-        if !self.root.exists() {
+        if !parent.contains(name)? {
             return Err(RepositoryDirectoryError::Missing(self.root.clone()));
         }
-        if !self.is_repository() {
+        let repository = parent.child(name)?;
+        let storage =
+            crate::repositories_directory::optional_child(&repository, OsStr::new("storage"))?;
+        let packed = storage
+            .as_ref()
+            .map(|storage| {
+                crate::repositories_directory::optional_child(storage, OsStr::new("packed"))
+            })
+            .transpose()?
+            .flatten();
+        if !repository.has_file(OsStr::new("repository.head"))?
+            || !packed
+                .as_ref()
+                .map(|packed| packed.has_file(OsStr::new("catalog.head")))
+                .transpose()?
+                .unwrap_or(false)
+        {
             return Err(RepositoryDirectoryError::NotARepository(self.root.clone()));
         }
-        // Held through the rename, it keeps the store from being opened before it is
-        // gone.
-        let store_lock = lock_closed_store(&self.storage(), &self.root)?;
-        write_marker(&self.root)?;
-        let tombstone = parent.join(hidden_unique(name, TOMBSTONE_INFIX));
-        fs::rename(&self.root, &tombstone)?;
-        sync_directory(parent)?;
+        let store_lock = lock_closed_store(
+            storage.as_ref().expect("packed directory requires storage"),
+            &self.root,
+        )?;
+        let marker = write_marker(&repository)?;
+        let tombstone = hidden_unique(name, TOMBSTONE_INFIX);
+        install_child(parent, name, &repository, parent, &tombstone)?;
+        sync_rename(parent, None, &marker)?;
         drop(store_lock);
-        fs::remove_dir_all(&tombstone)?;
-        sync_directory(parent)?;
+        parent.remove_child(&tombstone, &repository)?;
+        parent.sync()?;
         Ok(())
     }
 
@@ -261,7 +274,7 @@ pub(crate) fn copy_files(
             .into());
         }
     }
-    sync_staged_directory(&stage)?;
+    pending.sync_stage()?;
     pending.install()?;
     pending.sync_parent()?;
     Ok(())
@@ -271,15 +284,12 @@ pub(crate) fn copy_files(
 /// [`RepositoryDirectoryError::InUse`] (naming `owner`) while it is. A copy has no
 /// lock file until its store is first opened.
 pub(crate) fn lock_closed_store(
-    storage: &Path,
+    storage: &Directory,
     owner: &Path,
 ) -> Result<File, RepositoryDirectoryError> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(storage.join("packed").join("catalog.lock"))?;
+    let lock = storage
+        .child(OsStr::new("packed"))?
+        .lock_file(OsStr::new("catalog.lock"))?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(fs::TryLockError::WouldBlock) => {
@@ -287,19 +297,6 @@ pub(crate) fn lock_closed_store(
         }
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
-}
-
-/// Takes, waiting for it, the lock that serializes deletes of the repositories of the
-/// network in `root`, which have to see each other to know which is the last.
-pub(crate) fn lock_members(root: &Path) -> Result<File, RepositoryDirectoryError> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join("members.lock"))?;
-    lock.lock()?;
-    Ok(lock)
 }
 
 /// One file of a repository, as [`RepositoryDirectory::files`] lists it.
@@ -339,68 +336,106 @@ pub(crate) fn list_store_files(
     relative: &Path,
     files: &mut Vec<RepositoryFile>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = relative.join(entry.file_name());
-        if file_type.is_dir() {
-            list_store_files(&entry.path(), &path, files)?;
-        } else if file_type.is_file() {
-            let in_store = path.strip_prefix("storage").unwrap_or(&path);
-            match crate::packed::files::classify(in_store) {
-                StoreFile::Skipped => {}
-                StoreFile::Immutable => files.push(RepositoryFile::new(&entry, path, true)?),
-                StoreFile::Mutable => files.push(RepositoryFile::new(&entry, path, false)?),
+    // The store subtree starts one directory below the repository root. Reserve
+    // another level for `structure/` when this listing is exported as a bundle.
+    crate::durability::walk_stage(directory, 2, |in_store, entry| {
+        if matches!(entry, crate::directory_fs::WalkEntry::File { .. }) {
+            let classification = crate::packed::files::classify(in_store);
+            if classification != StoreFile::Skipped {
+                files.push(RepositoryFile {
+                    path: relative.join(in_store),
+                    len: entry.file_len()?.expect("regular file entry"),
+                    immutable: classification == StoreFile::Immutable,
+                });
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A repository being built in a hidden stage; see
 /// [`RepositoryDirectory::begin_create`].
 #[derive(Debug)]
 pub struct PendingRepository {
-    _lock: NameLock,
+    lock: NameLock,
     stage: RepositoryDirectory,
+    stage_name: OsString,
+    stage_handle: Directory,
+    marker: File,
     destination: PathBuf,
-    parent: PathBuf,
+    destination_parent: Option<Directory>,
     installed: bool,
 }
 
 impl PendingRepository {
-    /// Sweeps what crashes left under `name` in `parent`, whose lock `lock` is, and
-    /// makes an empty hidden stage there to be installed at `destination`.
+    /// `destination_parent` is absent for a sibling install. For a cross-directory
+    /// install, the caller opens it from the same store anchor as the source lock.
     pub(crate) fn stage(
         lock: NameLock,
-        parent: &Path,
         name: &OsStr,
         destination: PathBuf,
+        destination_parent: Option<Directory>,
     ) -> Result<Self, RepositoryDirectoryError> {
+        let parent = lock.parent();
         sweep(parent, name)?;
-        let stage = parent.join(hidden_unique(name, STAGE_INFIX));
-        fs::create_dir(&stage)?;
-        let pending = Self {
-            _lock: lock,
-            stage: RepositoryDirectory::new(stage),
-            destination,
-            parent: parent.to_path_buf(),
-            installed: false,
+        let stage_name = hidden_unique(name, STAGE_INFIX);
+        parent.mkdir(&stage_name)?;
+        let stage_handle = parent.child(&stage_name)?;
+        let marker = match write_marker(&stage_handle) {
+            Ok(marker) => marker,
+            Err(error) => {
+                let _ = parent.remove_child(&stage_name, &stage_handle);
+                return Err(error.into());
+            }
         };
-        write_marker(pending.stage.root())?;
-        Ok(pending)
+        let stage = RepositoryDirectory::new(lock.path.join(&stage_name));
+        Ok(Self {
+            lock,
+            stage,
+            stage_name,
+            stage_handle,
+            marker,
+            destination,
+            destination_parent,
+            installed: false,
+        })
     }
 
-    /// The stage, to build the repository in.
+    pub(crate) fn parent(&self) -> &Directory {
+        self.lock.parent()
+    }
+
+    /// The stage, to build the repository in. Payload APIs still take paths;
+    /// callers must keep the store-owned stage private while they build it.
     #[must_use]
     pub fn directory(&self) -> &RepositoryDirectory {
         &self.stage
     }
 
+    pub(crate) fn stage_handle(&self) -> &Directory {
+        &self.stage_handle
+    }
+
+    pub(crate) fn sync_stage(&self) -> io::Result<()> {
+        crate::durability::sync_staged_handle(&self.stage_handle)
+    }
+
     /// Renames the stage into place, never over an existing directory. The caller
     /// first closes the store and makes the stage durable (`sync_staged_directory`).
     pub fn install(&mut self) -> Result<(), RepositoryDirectoryError> {
-        match rename_noreplace(self.stage.root(), &self.destination) {
+        let parent = self.lock.parent();
+        let destination = self.destination_parent.as_ref().unwrap_or(parent);
+        let name = self
+            .destination
+            .file_name()
+            .expect("destination has a name");
+        match install_child(
+            parent,
+            &self.stage_name,
+            &self.stage_handle,
+            destination,
+            name,
+        ) {
             Ok(()) => {
                 self.installed = true;
                 Ok(())
@@ -415,25 +450,55 @@ impl PendingRepository {
     /// Makes the installing rename durable, including both parents if it moved
     /// the stage across directories. Make the new entry durable first.
     pub fn sync_parent(&self) -> io::Result<()> {
-        let destination_parent = self.destination.parent().expect("destination has a parent");
-        if destination_parent != self.parent {
-            sync_directory(destination_parent)?;
-        }
-        sync_directory(&self.parent)?;
-        // Directory fsync does not request the device-cache flush of F_FULLFSYNC.
-        // The marker moved along with the stage and is still on the same volume.
-        #[cfg(target_os = "macos")]
-        File::open(self.destination.join(MARKER_NAME))?.sync_all()?;
-        Ok(())
+        sync_rename(
+            self.lock.parent(),
+            self.destination_parent.as_ref(),
+            &self.marker,
+        )
     }
 }
 
 impl Drop for PendingRepository {
     fn drop(&mut self) {
         if !self.installed {
-            let _ = fs::remove_dir_all(self.stage.root());
+            let parent = self.lock.parent();
+            if parent
+                .remove_child(&self.stage_name, &self.stage_handle)
+                .is_ok()
+            {
+                let _ = parent.sync();
+            }
         }
     }
+}
+
+pub(crate) fn install_child(
+    source: &Directory,
+    from: &OsStr,
+    child: &Directory,
+    destination: &Directory,
+    to: &OsStr,
+) -> io::Result<()> {
+    if !source.matches(from, child)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    source.install(from, destination, to)
+}
+
+pub(crate) fn sync_rename(
+    source: &Directory,
+    destination: Option<&Directory>,
+    _marker: &File,
+) -> io::Result<()> {
+    if let Some(destination) = destination {
+        destination.sync()?;
+    }
+    source.sync()?;
+    // Directory fsync does not flush the device cache on macOS. The marker
+    // handle moves with the stage and remains on the same volume.
+    #[cfg(target_os = "macos")]
+    _marker.sync_all()?;
+    Ok(())
 }
 
 /// `.{name}{suffix}`.
@@ -452,233 +517,108 @@ pub(crate) fn hidden_unique(name: &OsStr, infix: &str) -> OsString {
     hidden
 }
 
-pub(crate) fn write_marker(directory: &Path) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut marker = options.open(directory.join(MARKER_NAME))?;
-    marker.write_all(MARKER)?;
+/// A deleted repository can carry its original stage marker, so reuse it after
+/// checking the contents instead of truncating an existing entry.
+pub(crate) fn write_marker(directory: &Directory) -> io::Result<File> {
+    let name = OsStr::new(MARKER_NAME);
+    let mut marker = match directory.create_file(name) {
+        Ok(mut marker) => {
+            marker.write_all(MARKER)?;
+            marker
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut marker = directory.read_file(name)?;
+            if !has_exact_marker(&mut marker) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            marker
+        }
+        Err(error) => return Err(error),
+    };
+    // Verify the existing marker or finish a new one before a directory can move.
+    marker.flush()?;
     marker.sync_all()?;
-    sync_directory(directory)
+    directory.sync()?;
+    Ok(marker)
 }
 
 /// Removes the stages and tombstones of `name` a crash left in `parent`.
-pub(crate) fn sweep(parent: &Path, name: &OsStr) -> io::Result<()> {
+pub(crate) fn sweep(parent: &Directory, name: &OsStr) -> io::Result<()> {
     let prefix = hidden_name(name, SWEPT_INFIX);
     let prefix = prefix.as_encoded_bytes();
     let mut removed = false;
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let candidate = file_name.as_encoded_bytes();
-        if !candidate.starts_with(prefix) || !candidate.ends_with(HIDDEN_SUFFIX.as_bytes()) {
-            continue;
+    parent.names(|name, is_directory, _| {
+        let candidate = name.as_encoded_bytes();
+        if !is_directory
+            || !candidate.starts_with(prefix)
+            || !candidate.ends_with(HIDDEN_SUFFIX.as_bytes())
+        {
+            return Ok(());
         }
-        let file_type = entry.file_type()?;
-        if !file_type.is_dir() || file_type.is_symlink() || !has_exact_marker(&entry.path()) {
-            continue;
+        let child = parent.child(name)?;
+        if let Ok(mut marker) = child.read_file(OsStr::new(MARKER_NAME))
+            && has_exact_marker(&mut marker)
+        {
+            parent.remove_child(name, &child)?;
+            removed = true;
         }
-        fs::remove_dir_all(entry.path())?;
-        removed = true;
-    }
+        Ok(())
+    })?;
     if removed {
-        sync_directory(parent)?;
+        parent.sync()?;
     }
     Ok(())
 }
 
-/// Off Unix a marker cannot be opened without following a symlink, so no
-/// directory counts as marked and none is swept.
-#[cfg(not(unix))]
-fn has_exact_marker(_candidate: &Path) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn has_exact_marker(candidate: &Path) -> bool {
-    use std::io::Read as _;
-
-    let Ok(mut marker) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(candidate.join(MARKER_NAME))
-    else {
-        return false;
-    };
+fn has_exact_marker(marker: &mut File) -> bool {
     let Ok(metadata) = marker.metadata() else {
         return false;
     };
-    if !metadata.file_type().is_file() || metadata.len() != MARKER.len() as u64 {
+    if metadata.len() != MARKER.len() as u64 {
         return false;
     }
     let mut contents = [0_u8; MARKER.len()];
     marker.read_exact(&mut contents).is_ok() && contents == MARKER
 }
 
-/// The lock one create or delete of a name holds.
+/// The lock one create or delete of a name holds, and its pinned directory.
 #[derive(Debug)]
 pub(crate) struct NameLock {
-    _file: File,
+    file: File,
+    parent: Directory,
+    path: PathBuf,
 }
 
 impl NameLock {
     /// The lock of `name` in `parent`: `.{name}.wheat.lock`.
-    pub(crate) fn of(parent: &Path, name: &OsStr) -> Result<Self, RepositoryDirectoryError> {
-        Self::acquire(parent.join(hidden_name(name, ".wheat.lock")))
+    pub(crate) fn of(
+        parent: Directory,
+        path: &Path,
+        name: &OsStr,
+    ) -> Result<Self, RepositoryDirectoryError> {
+        let lock = hidden_name(name, ".wheat.lock");
+        let file = parent.lock_file(&lock)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file,
+                parent,
+                path: path.to_owned(),
+            }),
+            Err(fs::TryLockError::WouldBlock) => {
+                Err(RepositoryDirectoryError::Locked(path.join(lock)))
+            }
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn parent(&self) -> &Directory {
+        &self.parent
     }
 
     #[cfg(unix)]
     pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
-
-        let metadata = self._file.metadata()?;
+        let metadata = self.file.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
-    }
-
-    fn acquire(path: PathBuf) -> Result<Self, RepositoryDirectoryError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(RepositoryDirectoryError::Locked(path)),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "renaming without replacing is supported on Linux and macOS",
-    ))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        Ok((parent, name))
-    }
-
-    let (source_parent, source_name) = split(source)?;
-    let (destination_parent, destination_name) = split(destination)?;
-    // Opening the parents still trusts the path's ancestors, as do staging,
-    // syncing and cleanup. Once opened, publication does not resolve them again.
-    let source = open_rename_parent(source_parent)?;
-    let other_parent = if destination_parent == source_parent {
-        None
-    } else {
-        Some(open_rename_parent(destination_parent)?)
-    };
-    rename_noreplace_at(
-        &source,
-        source_name,
-        other_parent.as_ref().unwrap_or(&source),
-        destination_name,
-    )
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_rename_parent(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY)
-        .open(path)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_noreplace_at(
-    source_parent: &File,
-    source_name: &OsStr,
-    destination_parent: &File,
-    destination_name: &OsStr,
-) -> io::Result<()> {
-    use std::{
-        ffi::CString,
-        os::{fd::AsRawFd, unix::ffi::OsStrExt},
-    };
-
-    let source = CString::new(source_name.as_bytes())?;
-    let destination = CString::new(destination_name.as_bytes())?;
-    // SAFETY: both parent descriptors and NUL-terminated names live through the call.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            source_parent.as_raw_fd(),
-            source.as_ptr(),
-            destination_parent.as_raw_fd(),
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    // SAFETY: as above, with the macOS no-replace flag.
-    #[cfg(target_os = "macos")]
-    let result = unsafe {
-        libc::renameatx_np(
-            source_parent.as_raw_fd(),
-            source.as_ptr(),
-            destination_parent.as_raw_fd(),
-            destination.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_replace_rename_uses_the_opened_parents() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let destination = root.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&destination).unwrap();
-        fs::create_dir(source.join("stage")).unwrap();
-        fs::write(source.join("stage/real"), []).unwrap();
-        fs::create_dir(destination.join("repo")).unwrap();
-        let source_parent = open_rename_parent(&source).unwrap();
-        let destination_parent = open_rename_parent(&destination).unwrap();
-
-        let moved_source = root.path().join("moved-source");
-        let moved_destination = root.path().join("moved-destination");
-        fs::rename(&source, &moved_source).unwrap();
-        fs::rename(&destination, &moved_destination).unwrap();
-        fs::create_dir_all(source.join("stage")).unwrap();
-        fs::create_dir(&destination).unwrap();
-
-        let publish = || {
-            rename_noreplace_at(
-                &source_parent,
-                OsStr::new("stage"),
-                &destination_parent,
-                OsStr::new("repo"),
-            )
-        };
-        assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert!(moved_source.join("stage/real").is_file());
-        fs::remove_dir(moved_destination.join("repo")).unwrap();
-        publish().unwrap();
-        assert!(moved_destination.join("repo/real").is_file());
-        assert!(source.join("stage").is_dir());
-        assert!(!destination.join("repo").exists());
     }
 }

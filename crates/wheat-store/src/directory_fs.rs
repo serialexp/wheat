@@ -1,0 +1,512 @@
+//! OS boundary for repository namespace operations. Opens each directory component
+//! without following symlinks, then uses single-component names relative to the
+//! live parent handle. Paths kept by higher layers are diagnostics and payload APIs,
+//! never the authority for a namespace mutation.
+
+use std::{ffi::OsStr, fs::File, io, path::Path};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod platform {
+    use super::*;
+    use std::{
+        os::{
+            fd::{AsFd, BorrowedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
+
+    use crate::sync_directory_handle;
+
+    const DIR_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    const LOCK_FLAGS: OFlags = OFlags::RDWR.union(OFlags::CREATE);
+    const CREATE_FLAGS: OFlags = OFlags::WRONLY.union(OFlags::CREATE).union(OFlags::EXCL);
+
+    fn component(name: &OsStr) -> io::Result<&OsStr> {
+        let bytes = name.as_encoded_bytes();
+        if bytes.is_empty() || matches!(bytes, b"." | b"..") || bytes.contains(&b'/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(name)
+    }
+
+    fn open_file(parent: BorrowedFd<'_>, name: &OsStr, flags: OFlags) -> io::Result<File> {
+        // NONBLOCK makes rejecting a special file safe even for a FIFO.
+        let fd = fs::openat(
+            parent,
+            component(name)?,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+
+    pub(crate) enum WalkEntry<'a> {
+        Directory {
+            #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+            directory: BorrowedFd<'a>,
+            parent: Option<(BorrowedFd<'a>, &'a OsStr)>,
+        },
+        Other {
+            parent: BorrowedFd<'a>,
+            name: &'a OsStr,
+        },
+        File {
+            parent: BorrowedFd<'a>,
+            name: &'a OsStr,
+        },
+    }
+
+    impl WalkEntry<'_> {
+        #[cfg(target_os = "macos")]
+        pub(crate) fn sync(self) -> io::Result<Option<File>> {
+            use crate::durability::fsync;
+            match self {
+                Self::Directory { directory, .. } => {
+                    fsync(directory)?;
+                    Ok(None)
+                }
+                Self::File { parent, name } => {
+                    let file = open_file(parent, name, OFlags::RDONLY)?;
+                    fsync(&file)?;
+                    Ok(Some(file))
+                }
+                Self::Other { .. } => Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+
+        pub(crate) fn file_len(&self) -> io::Result<Option<u64>> {
+            let Self::File { parent, name } = self else {
+                return Ok(None);
+            };
+            let stat = fs::statat(parent, *name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(stat.st_size as u64))
+        }
+
+        pub(crate) fn remove_file(&self) -> io::Result<()> {
+            let Self::File { parent, name } = self else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            Ok(fs::unlinkat(parent, *name, AtFlags::empty())?)
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Directory(pub(super) File);
+
+    impl Directory {
+        /// All publication parents are walked from the OS root or working directory.
+        /// macOS exposes its system directories at both `/private` and fixed aliases;
+        /// walk the real components for those aliases, not arbitrary symlink targets.
+        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+            Self::open_path(path, false)
+        }
+
+        /// Provision any missing components, without writing through a symlink.
+        pub(crate) fn provision(path: &Path) -> io::Result<Self> {
+            Self::open_path(path, true)
+        }
+
+        fn open_path(path: &Path, create: bool) -> io::Result<Self> {
+            let base = if path.is_absolute() { "/" } else { "." };
+            let mut directory = Self(fs::open(base, DIR_FLAGS, Mode::empty())?.into());
+            #[cfg(target_os = "macos")]
+            if ["/tmp", "/var", "/etc"]
+                .iter()
+                .any(|alias| path.starts_with(alias))
+            {
+                directory = directory.child(OsStr::new("private"))?;
+            }
+            for component in path.components() {
+                let name = match component {
+                    Component::Normal(name) => name,
+                    Component::RootDir | Component::CurDir => continue,
+                    _ => return Err(io::ErrorKind::InvalidInput.into()),
+                };
+                directory = if create {
+                    directory.provision_child(name)?
+                } else {
+                    directory.child(name)?
+                };
+            }
+            Ok(directory)
+        }
+
+        pub(crate) fn child(&self, name: &OsStr) -> io::Result<Self> {
+            Ok(Self(
+                fs::openat(&self.0, component(name)?, DIR_FLAGS, Mode::empty())?.into(),
+            ))
+        }
+
+        pub(crate) fn provision_child(&self, name: &OsStr) -> io::Result<Self> {
+            match self.child(name) {
+                Ok(child) => return Ok(child),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match self.mkdir(name) {
+                Ok(()) => self.sync()?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            self.child(name)
+        }
+
+        pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+            Ok(fs::mkdirat(
+                &self.0,
+                component(name)?,
+                Mode::from_raw_mode(0o777),
+            )?)
+        }
+
+        pub(crate) fn lock(&self) -> io::Result<()> {
+            self.0.lock()
+        }
+
+        pub(crate) fn lock_file(&self, name: &OsStr) -> io::Result<File> {
+            self.open_file(name, LOCK_FLAGS)
+        }
+
+        pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
+            self.open_file(name, CREATE_FLAGS)
+        }
+
+        pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<File> {
+            self.open_file(name, OFlags::RDONLY)
+        }
+
+        fn open_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
+            open_file(self.0.as_fd(), name, flags)
+        }
+
+        pub(crate) fn has_file(&self, name: &OsStr) -> io::Result<bool> {
+            match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        pub(crate) fn contains(&self, name: &OsStr) -> io::Result<bool> {
+            match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        pub(crate) fn names(
+            &self,
+            mut visit: impl FnMut(&OsStr, bool, bool) -> io::Result<()>,
+        ) -> io::Result<()> {
+            for entry in Dir::read_from(&self.0)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                let kind = match entry.file_type() {
+                    FileType::Unknown => FileType::from_raw_mode(
+                        fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                    ),
+                    kind => kind,
+                };
+                visit(
+                    OsStr::from_bytes(name.to_bytes()),
+                    kind == FileType::Directory,
+                    kind == FileType::RegularFile,
+                )?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            Ok(fs::renameat(
+                &self.0,
+                component(from)?,
+                &self.0,
+                component(to)?,
+            )?)
+        }
+
+        pub(crate) fn install(
+            &self,
+            from: &OsStr,
+            destination: &Self,
+            to: &OsStr,
+        ) -> io::Result<()> {
+            Ok(fs::renameat_with(
+                &self.0,
+                component(from)?,
+                &destination.0,
+                component(to)?,
+                RenameFlags::NOREPLACE,
+            )?)
+        }
+
+        pub(crate) fn matches(&self, name: &OsStr, child: &Self) -> io::Result<bool> {
+            let entered = fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
+            let opened = fs::fstat(&child.0)?;
+            Ok(entered.st_dev == opened.st_dev && entered.st_ino == opened.st_ino)
+        }
+
+        pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+            Ok(fs::unlinkat(&self.0, component(name)?, AtFlags::empty())?)
+        }
+
+        pub(crate) fn walk(
+            &self,
+            root_depth: usize,
+            visit: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+        ) -> io::Result<()> {
+            self.walk_entries(root_depth, false, visit)
+        }
+
+        fn walk_entries(
+            &self,
+            root_depth: usize,
+            allow_other: bool,
+            mut visit: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+        ) -> io::Result<()> {
+            fn walk_stream(
+                mut stream: Dir,
+                path: &mut std::path::PathBuf,
+                depth: usize,
+                allow_other: bool,
+                from: Option<(BorrowedFd<'_>, &OsStr)>,
+                visit: &mut impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+            ) -> io::Result<()> {
+                while let Some(entry) = stream.read() {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if matches!(name.to_bytes(), b"." | b"..") {
+                        continue;
+                    }
+                    let parent = stream.fd()?;
+                    let kind = match entry.file_type() {
+                        FileType::Unknown => FileType::from_raw_mode(
+                            fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                        ),
+                        kind => kind,
+                    };
+                    let name = OsStr::from_bytes(name.to_bytes());
+                    path.push(name);
+                    match kind {
+                        FileType::Directory => {
+                            crate::durability::check_stage_depth(depth + 1).map_err(|error| {
+                                io::Error::new(error.kind(), format!("{error}: {}", path.display()))
+                            })?;
+                            let child =
+                                Dir::new(fs::openat(parent, name, DIR_FLAGS, Mode::empty())?)?;
+                            walk_stream(
+                                child,
+                                path,
+                                depth + 1,
+                                allow_other,
+                                Some((parent, name)),
+                                visit,
+                            )?;
+                        }
+                        FileType::RegularFile => visit(path, WalkEntry::File { parent, name })?,
+                        _ if allow_other => visit(path, WalkEntry::Other { parent, name })?,
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "stage entry must be a regular file or directory: {}",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                    }
+                    path.pop();
+                }
+                visit(
+                    path,
+                    WalkEntry::Directory {
+                        directory: stream.fd()?,
+                        parent: from,
+                    },
+                )
+            }
+
+            // Dir owns the opened descriptor; only one stream/handle stays open
+            // for each nested directory. Do not duplicate the child handle.
+            walk_stream(
+                Dir::read_from(&self.0)?,
+                &mut std::path::PathBuf::new(),
+                root_depth,
+                allow_other,
+                None,
+                &mut visit,
+            )
+        }
+
+        pub(crate) fn remove_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+            // Never remove from a replacement directory. Only a hidden stage or
+            // already-committed tombstone reaches here, not an authoritative name.
+            if !self.matches(name, child)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Check depth before unlinking anything so an unsupported tree stays
+            // intact, with its marker, for manual recovery. Symlinks are never followed.
+            child.walk_entries(0, true, |_, _| Ok(()))?;
+            child.walk_entries(0, true, |_, entry| match entry {
+                WalkEntry::Directory {
+                    parent: Some((parent, name)),
+                    ..
+                } => Ok(fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?),
+                WalkEntry::File { parent, name } | WalkEntry::Other { parent, name } => {
+                    Ok(fs::unlinkat(parent, name, AtFlags::empty())?)
+                }
+                WalkEntry::Directory { parent: None, .. } => Ok(()),
+            })?;
+            self.rmdir(name, child)
+        }
+
+        fn rmdir(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+            if !self.matches(name, child)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(fs::unlinkat(&self.0, component(name)?, AtFlags::REMOVEDIR)?)
+        }
+
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            sync_directory_handle(&self.0)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn file(&self) -> &File {
+            &self.0
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform {
+    use super::*;
+
+    #[allow(dead_code)] // No directory walker is available on this platform.
+    pub(crate) enum WalkEntry<'a> {
+        Directory { directory: &'a () },
+        File {},
+    }
+
+    impl WalkEntry<'_> {
+        pub(crate) fn file_len(&self) -> io::Result<Option<u64>> {
+            unsupported()
+        }
+        pub(crate) fn remove_file(&self) -> io::Result<()> {
+            unsupported()
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Directory;
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "repository namespace mutations require Linux or macOS",
+        ))
+    }
+
+    impl Directory {
+        pub(crate) fn open(_: &Path) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn provision(_: &Path) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn child(&self, _: &OsStr) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn provision_child(&self, _: &OsStr) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn mkdir(&self, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn lock(&self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn lock_file(&self, _: &OsStr) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn create_file(&self, _: &OsStr) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn read_file(&self, _: &OsStr) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn has_file(&self, _: &OsStr) -> io::Result<bool> {
+            unsupported()
+        }
+        pub(crate) fn contains(&self, _: &OsStr) -> io::Result<bool> {
+            unsupported()
+        }
+        pub(crate) fn names(
+            &self,
+            _: impl FnMut(&OsStr, bool, bool) -> io::Result<()>,
+        ) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn replace(&self, _: &OsStr, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn install(&self, _: &OsStr, _: &Self, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn matches(&self, _: &OsStr, _: &Self) -> io::Result<bool> {
+            unsupported()
+        }
+        pub(crate) fn unlink(&self, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn remove_child(&self, _: &OsStr, _: &Self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn walk(
+            &self,
+            _: usize,
+            _: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+        ) -> io::Result<()> {
+            unsupported()
+        }
+    }
+}
+
+pub(crate) use platform::{Directory, WalkEntry};
+/// Removes a private failed-init stage by its name under an open parent. A
+/// replacement directory is never traversed; an overdeep stage is left intact.
+/// Callers must prevent concurrent mutation of the stage itself.
+pub fn remove_staged_directory(parent: &File, name: &OsStr, stage: &File) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let parent = Directory(parent.try_clone()?);
+        let stage = Directory(stage.try_clone()?);
+        parent.remove_child(name, &stage)?;
+        parent.sync()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (parent, name, stage);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}

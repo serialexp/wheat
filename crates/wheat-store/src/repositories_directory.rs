@@ -33,8 +33,8 @@
 
 use std::{
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fs::{self, File},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -45,16 +45,15 @@ use wheat_core::{
     encode_repository_location,
 };
 
-use crate::durability::create_dir_all_durable;
+use crate::directory_fs::Directory;
 use crate::repository_directory::{
     HIDDEN_SUFFIX, NameLock, PendingRepository, TOMBSTONE_INFIX, copy_files, hidden_unique,
-    initialize_empty, is_repository_leftover, list_store_files, lock_closed_store, lock_members,
-    sweep, write_marker,
+    initialize_empty, install_child, is_repository_leftover, list_store_files, lock_closed_store,
+    sweep, sync_rename, write_marker,
 };
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, PublicationError, PublicationStore,
-    RepositoryDirectory, RepositoryDirectoryError, RepositoryFile, RepositoryHead, sync_directory,
-    sync_staged_directory,
+    RepositoryDirectory, RepositoryDirectoryError, RepositoryFile, RepositoryHead,
 };
 
 const CONTENT: &str = "content";
@@ -141,7 +140,16 @@ impl RepositoriesDirectory {
         name: &str,
     ) -> Result<Option<RepositoryLocationRecord>, RepositoriesDirectoryError> {
         let (parent, repo) = self.name_path(name)?;
-        self.live_location(&parent, repo)
+        let root = match self.store_directory(false) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match self.open_name_parent(&root, &parent, false) {
+            Ok(opened) => self.live_location(&root, &opened, &parent, repo),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Creates the repository `name` in a network of its own, with a first envelope
@@ -152,14 +160,15 @@ impl RepositoriesDirectory {
         label: &str,
     ) -> Result<PlacedRepository, RepositoriesDirectoryError> {
         let (parent, repo) = self.name_path(name)?;
-        let networks = self.root.join(NETWORKS);
-        create_dir_all_durable(&self.root)?;
-        let _gate = self.name_mutation_gate(false)?;
-        create_dir_all_durable(&parent)?;
-        create_dir_all_durable(&networks)?;
-        let lock = NameLock::of(&parent, repo)?;
-        sweep_name_records(&parent, repo)?;
-        if self.live_location(&parent, repo)?.is_some() {
+        let root = self.store_directory(true)?;
+        let _gate = self.name_mutation_gate(&root, false)?;
+        let networks = root.provision_child(OsStr::new(NETWORKS))?;
+        let lock = NameLock::of(self.open_name_parent(&root, &parent, true)?, &parent, repo)?;
+        sweep_name_records(lock.parent(), repo)?;
+        if self
+            .live_location(&root, lock.parent(), &parent, repo)?
+            .is_some()
+        {
             return Err(RepositoriesDirectoryError::Exists(name.to_owned()));
         }
         let location = RepositoryLocationRecord {
@@ -168,9 +177,9 @@ impl RepositoriesDirectory {
         };
         let mut pending = PendingRepository::stage(
             lock,
-            &parent,
             repo,
             self.network(location.network).root().to_path_buf(),
+            Some(networks),
         )?;
         let stage = NetworkDirectory::new(pending.directory().root());
         fs::create_dir_all(stage.head_directory(location.repository))?;
@@ -180,10 +189,10 @@ impl RepositoriesDirectory {
             label,
         )
         .await?;
-        sync_staged_directory(stage.root())?;
+        pending.sync_stage()?;
         pending.install()?;
         pending.sync_parent()?;
-        write_location(&parent, repo, location)?;
+        write_location(pending.parent(), &parent, repo, location)?;
         Ok(PlacedRepository { location, head })
     }
 
@@ -200,8 +209,15 @@ impl RepositoriesDirectory {
         if parent == name {
             return Err(RepositoriesDirectoryError::Exists(name.to_owned()));
         }
+        let root = self.store_directory(false).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                RepositoriesDirectoryError::Missing(parent.to_owned())
+            } else {
+                error.into()
+            }
+        })?;
         let _gate = self
-            .name_mutation_gate(false)
+            .name_mutation_gate(&root, false)
             .map_err(|error| match error {
                 RepositoriesDirectoryError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
                     RepositoriesDirectoryError::Missing(parent.to_owned())
@@ -209,16 +225,25 @@ impl RepositoriesDirectory {
                 error => error,
             })?;
         // Held so `parent` is not deleted, taking its network with it, meanwhile.
-        let _source_lock = NameLock::of(&source_parent, source_repo)
+        let source_directory = self
+            .open_name_parent(&root, &source_parent, false)
+            .map_err(|error| missing_parent(error.into(), parent))?;
+        let source_lock = NameLock::of(source_directory, &source_parent, source_repo)
             .map_err(|error| missing_parent(error, parent))?;
         let source = self
-            .live_location(&source_parent, source_repo)?
+            .live_location(&root, source_lock.parent(), &source_parent, source_repo)?
             .ok_or_else(|| RepositoriesDirectoryError::Missing(parent.to_owned()))?;
-        create_dir_all_durable(&target_parent)?;
-        let _lock = NameLock::of(&target_parent, target_repo)?;
-        sweep(&target_parent, target_repo)?;
-        sweep_name_records(&target_parent, target_repo)?;
-        if self.live_location(&target_parent, target_repo)?.is_some() {
+        let lock = NameLock::of(
+            self.open_name_parent(&root, &target_parent, true)?,
+            &target_parent,
+            target_repo,
+        )?;
+        sweep(lock.parent(), target_repo)?;
+        sweep_name_records(lock.parent(), target_repo)?;
+        if self
+            .live_location(&root, lock.parent(), &target_parent, target_repo)?
+            .is_some()
+        {
             return Err(RepositoriesDirectoryError::Exists(name.to_owned()));
         }
         let network = self.network(source.network);
@@ -228,10 +253,15 @@ impl RepositoriesDirectory {
             network: source.network,
             repository: Uuid::new_v4(),
         };
-        fs::create_dir(network.head_directory(location.repository))?;
+        let heads = root
+            .child(OsStr::new(NETWORKS))?
+            .child(OsStr::new(&source.network.simple().to_string()))?
+            .child(OsStr::new(HEADS))?;
+        heads.mkdir(OsStr::new(&location.repository.simple().to_string()))?;
+        // The head payload API opens the private UUID-named directory by path.
         network.publications(location.repository).initialize(head)?;
-        sync_directory(&network.root.join(HEADS))?;
-        write_location(&target_parent, target_repo, location)?;
+        heads.sync()?;
+        write_location(lock.parent(), &target_parent, target_repo, location)?;
         Ok(PlacedRepository { location, head })
     }
 
@@ -240,57 +270,115 @@ impl RepositoriesDirectory {
     /// is open, here or in another process; removing only a head does not need the
     /// store closed, since the head is not in it.
     pub fn delete(&self, name: &str) -> Result<(), RepositoriesDirectoryError> {
+        fn deleting(step: &str, error: io::Error) -> io::Error {
+            io::Error::new(error.kind(), format!("delete {step}: {error}"))
+        }
         let (parent, repo) = self.name_path(name)?;
         let missing = || RepositoriesDirectoryError::Missing(name.to_owned());
-        let _gate = self
-            .name_mutation_gate(false)
-            .map_err(|error| match error {
-                RepositoriesDirectoryError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
-                    missing()
-                }
-                error => error,
-            })?;
-        if !parent.is_dir() {
-            return Err(missing());
-        }
-        let _lock = NameLock::of(&parent, repo)?;
-        sweep(&parent, repo)?;
-        sweep_name_records(&parent, repo)?;
-        let record = parent.join(repo);
-        let location = read_location(&record)?.ok_or_else(missing)?;
-        let network = self.network(location.network);
-        let head = network.head_directory(location.repository);
-        if head.is_dir() {
-            // Two deletes of the network's last two repositories would each find the
-            // other left, and leave the network behind.
-            let _members = lock_members(network.root())?;
-            let others = network
-                .repositories()?
-                .into_iter()
-                .any(|repository| repository != location.repository);
-            // Held through the rename, it keeps the network's store from being opened
-            // before what goes is gone.
-            let store_lock = if others {
-                None
+        let on_missing = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
             } else {
-                Some(lock_closed_store(&network.storage(), network.root())?)
-            };
-            let doomed = if others { head } else { network.root.clone() };
-            write_marker(&doomed)?;
-            let tombstone = parent.join(hidden_unique(repo, TOMBSTONE_INFIX));
-            fs::rename(&doomed, &tombstone)?;
-            if let Some(container) = doomed.parent() {
-                sync_directory(container)?;
+                error.into()
             }
-            drop(store_lock);
-            fs::remove_file(&record)?;
-            sync_directory(&parent)?;
-            fs::remove_dir_all(&tombstone)?;
-        } else {
-            // A crash left the name behind its head.
-            fs::remove_file(&record)?;
+        };
+        let root = self.store_directory(false).map_err(on_missing)?;
+        let _gate = self.name_mutation_gate(&root, false)?;
+        let opened = self
+            .open_name_parent(&root, &parent, false)
+            .map_err(on_missing)?;
+        let lock = NameLock::of(opened, &parent, repo)?;
+        let owner = lock.parent();
+        sweep(owner, repo).map_err(|e| deleting("sweeping stages", e))?;
+        sweep_name_records(owner, repo).map_err(|e| deleting("sweeping name records", e))?;
+        let diagnostic = parent.join(repo);
+        let location = read_location_at(owner, repo, &diagnostic)?.ok_or_else(missing)?;
+        let network = self.network(location.network);
+        let networks = root
+            .child(OsStr::new(NETWORKS))
+            .map_err(|e| deleting("opening networks", e))?;
+        let network_name = location.network.simple().to_string();
+        let repo_name = location.repository.simple().to_string();
+        let network_name = OsStr::new(&network_name);
+        let repo_name = OsStr::new(&repo_name);
+        let mut removed_head = false;
+        if let Some(network_dir) = optional_child(&networks, network_name)? {
+            // Lock the network vnode itself, not a file inside it: a concurrent
+            // last deletion can move/remove the directory while we wait, but
+            // opening/recreating an inner lock would then race with cleanup.
+            network_dir
+                .lock()
+                .map_err(|e| deleting("locking membership", e))?;
+            if networks
+                .matches(network_name, &network_dir)
+                .or_else(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    }
+                })?
+                && let Some(heads) = optional_child(&network_dir, OsStr::new(HEADS))?
+                && let Some(head) = optional_child(&heads, repo_name)?
+            {
+                let mut others = false;
+                heads
+                    .names(|name, is_directory, _| {
+                        if is_directory
+                            && name != repo_name
+                            && name
+                                .to_str()
+                                .is_some_and(|name| Uuid::try_parse(name).is_ok())
+                        {
+                            others = true;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| deleting("listing sibling heads", e))?;
+                let (source, from, doomed, store_lock) = if others {
+                    (&heads, repo_name, &head, None)
+                } else {
+                    let store_lock = lock_closed_store(
+                        &network_dir
+                            .child(OsStr::new("storage"))
+                            .map_err(|e| deleting("opening storage", e))?,
+                        network.root(),
+                    )
+                    .map_err(|e| match e {
+                        RepositoryDirectoryError::Io(e) => {
+                            RepositoryDirectoryError::Io(deleting("locking storage", e))
+                        }
+                        other => other,
+                    })?;
+                    (&networks, network_name, &network_dir, Some(store_lock))
+                };
+                let marker =
+                    write_marker(doomed).map_err(|e| deleting("writing tombstone marker", e))?;
+                let tombstone = hidden_unique(repo, TOMBSTONE_INFIX);
+                install_child(source, from, doomed, owner, &tombstone)
+                    .map_err(|e| deleting("installing tombstone", e))?;
+                sync_rename(source, Some(owner), &marker)
+                    .map_err(|e| deleting("syncing tombstone rename", e))?;
+                drop(store_lock);
+                owner
+                    .unlink(repo)
+                    .map_err(|e| deleting("unlinking name", e))?;
+                owner
+                    .sync()
+                    .map_err(|e| deleting("syncing name removal", e))?;
+                owner
+                    .remove_child(&tombstone, doomed)
+                    .map_err(|e| deleting("removing tombstone", e))?;
+                removed_head = true;
+            }
         }
-        sync_directory(&parent)?;
+        if !removed_head {
+            // A crash left the name behind its head.
+            owner
+                .unlink(repo)
+                .map_err(|e| deleting("unlinking name", e))?;
+        }
+        owner.sync().map_err(|e| deleting("syncing owner", e))?;
         Ok(())
     }
 
@@ -300,14 +388,10 @@ impl RepositoriesDirectory {
     /// per-name locks.
     pub(crate) fn name_mutation_gate(
         &self,
+        root: &Directory,
         exclusive: bool,
     ) -> Result<File, RepositoriesDirectoryError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join(NAME_MUTATION_LOCK))?;
+        let file = root.lock_file(OsStr::new(NAME_MUTATION_LOCK))?;
         let lock = if exclusive {
             file.try_lock()
         } else {
@@ -337,17 +421,50 @@ impl RepositoriesDirectory {
         }
     }
 
+    /// The configured store root is the anchor for names, networks and imports.
+    pub(crate) fn store_directory(&self, provision: bool) -> io::Result<Directory> {
+        if provision {
+            Directory::provision(&self.root)
+        } else {
+            Directory::open(&self.root)
+        }
+    }
+
+    pub(crate) fn open_name_parent(
+        &self,
+        root: &Directory,
+        path: &Path,
+        provision: bool,
+    ) -> io::Result<Directory> {
+        // `path` was built by name_path from a validated owner and fixed namespace.
+        let owner = path.file_name().expect("name path has an owner");
+        let names = OsStr::new(NAMES);
+        if provision {
+            root.provision_child(names)?.provision_child(owner)
+        } else {
+            root.child(names)?.child(owner)
+        }
+    }
+
     /// The location `<repo>` in `parent` names, when its head is there.
     pub(crate) fn live_location(
         &self,
-        parent: &Path,
+        root: &Directory,
+        parent: &Directory,
+        path: &Path,
         repo: &OsStr,
     ) -> Result<Option<RepositoryLocationRecord>, RepositoriesDirectoryError> {
-        Ok(read_location(&parent.join(repo))?.filter(|location| {
-            self.network(location.network)
-                .head(location.repository)
-                .is_file()
-        }))
+        if let Some(location) = read_location_at(parent, repo, &path.join(repo))?
+            && let Some(networks) = optional_child(root, OsStr::new(NETWORKS))?
+            && let Some(network) = optional_child(
+                &networks,
+                OsStr::new(&location.network.simple().to_string()),
+            )?
+            && network_has_head(&network, location.repository)?
+        {
+            return Ok(Some(location));
+        }
+        Ok(None)
     }
 }
 
@@ -469,15 +586,39 @@ fn is_name_segment(segment: &str) -> bool {
     !segment.is_empty() && !segment.starts_with('.') && !segment.contains(['\\', '\0'])
 }
 
-/// The location the name record at `path` holds, or `None` when there is none.
-pub(crate) fn read_location(
+fn optional_open(opened: io::Result<Directory>) -> io::Result<Option<Directory>> {
+    match opened {
+        Ok(opened) => Ok(Some(opened)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn optional_child(parent: &Directory, name: &OsStr) -> io::Result<Option<Directory>> {
+    optional_open(parent.child(name))
+}
+
+pub(crate) fn network_has_head(network: &Directory, repository: Uuid) -> io::Result<bool> {
+    if let Some(heads) = optional_child(network, OsStr::new(HEADS))?
+        && let Some(head) = optional_child(&heads, OsStr::new(&repository.simple().to_string()))?
+    {
+        return head.has_file(OsStr::new(HEAD_FILE));
+    }
+    Ok(false)
+}
+
+pub(crate) fn read_location_at(
+    parent: &Directory,
+    name: &OsStr,
     path: &Path,
 ) -> Result<Option<RepositoryLocationRecord>, RepositoriesDirectoryError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let mut file = match parent.read_file(name) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     decode_repository_location(&bytes)
         .map(Some)
         .map_err(|error| RepositoriesDirectoryError::Location(path.to_owned(), error))
@@ -486,50 +627,46 @@ pub(crate) fn read_location(
 /// Writes the name record `<repo>` in `parent`, replacing one whose head is gone.
 /// The caller holds the name's lock or the exclusive name-mutation gate.
 pub(crate) fn write_location(
-    parent: &Path,
+    parent: &Directory,
+    path: &Path,
     repo: &OsStr,
     location: RepositoryLocationRecord,
 ) -> Result<(), RepositoriesDirectoryError> {
-    let record = parent.join(repo);
+    let record = path.join(repo);
     let bytes = encode_repository_location(location)
         .map_err(|error| RepositoriesDirectoryError::Location(record.clone(), error))?;
-    let temporary = parent.join(hidden_unique(repo, NAME_INFIX));
+    let temporary = hidden_unique(repo, NAME_INFIX);
     let written = (|| {
-        let mut file = File::create_new(&temporary)?;
+        let mut file = parent.create_file(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &record)?;
-        sync_directory(parent)?;
+        parent.replace(&temporary, repo)?;
+        parent.sync()?;
         // Directory fsync does not request a device-cache flush on macOS.
         #[cfg(target_os = "macos")]
         file.sync_all()?;
         Ok::<_, io::Error>(())
     })();
     if written.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = parent.unlink(&temporary);
     }
     Ok(written?)
 }
 
 /// Removes the name records of `<repo>` a crash left half written in `parent`. The
 /// caller holds the name's lock.
-pub(crate) fn sweep_name_records(parent: &Path, repo: &OsStr) -> io::Result<()> {
+pub(crate) fn sweep_name_records(parent: &Directory, repo: &OsStr) -> io::Result<()> {
     let mut prefix = OsStr::new(".").to_os_string();
     prefix.push(repo);
     prefix.push(NAME_INFIX);
     let prefix = prefix.as_encoded_bytes();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.as_encoded_bytes();
-        if name.starts_with(prefix)
-            && name.ends_with(HIDDEN_SUFFIX.as_bytes())
-            && entry.file_type()?.is_file()
-        {
-            fs::remove_file(entry.path())?;
+    parent.names(|name, _, is_file| {
+        let bytes = name.as_encoded_bytes();
+        if is_file && bytes.starts_with(prefix) && bytes.ends_with(HIDDEN_SUFFIX.as_bytes()) {
+            parent.unlink(name)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A fork's parent that is locked is reported as such; one with no directory for

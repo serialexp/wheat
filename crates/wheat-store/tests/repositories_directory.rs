@@ -368,3 +368,21 @@ async fn deleting_the_last_two_repositories_at_once_removes_the_network() {
         assert!(!network.root().exists());
     }
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn name_publication_refuses_a_symlink_inside_the_configured_root() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("names")).unwrap();
+    symlink(outside.path(), root.path().join("names/owner")).unwrap();
+    let repositories = RepositoriesDirectory::new(root.path());
+    assert!(
+        repositories
+            .create_empty("owner/repo", "main")
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}

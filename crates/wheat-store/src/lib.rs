@@ -36,6 +36,7 @@ pub use codec::HARD_LOGICAL_RECORD_BYTES;
 mod content_io;
 mod delta;
 mod directory_chunks;
+mod directory_fs;
 mod durability;
 mod frontier_index;
 pub use frontier_index::{FrontierIndex, FrontierIndexError};
@@ -151,6 +152,7 @@ pub use commit_writer::{CommitWriterError, PersistedCommit, PersistedCommitWrite
 pub use content_map::{
     ContentMapCursor, ContentMapDelta, ContentMapDeltaLimits, ContentMapError, ContentMapStore,
 };
+pub use directory_fs::remove_staged_directory;
 pub use durability::{Durability, sync_directory, sync_directory_handle, sync_staged_directory};
 pub use loose::{
     ImmutableObjectStore, LooseObjectStore, ObjectKind, ObjectStoreError, StoredObject,

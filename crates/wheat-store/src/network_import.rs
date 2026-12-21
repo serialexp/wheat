@@ -33,7 +33,7 @@ use wheat_core::{
     RepositoryStateId, VerifiedContent,
 };
 
-use crate::durability::create_dir_all_durable;
+use crate::directory_fs::Directory;
 
 use crate::{
     BundleError, CollectionError, ContentSetStore, ContentStore, ContentStoreError,
@@ -43,9 +43,11 @@ use crate::{
     RepositoryReader, bundle_content_directory, bundle_structure_directory,
     network_bundle::{COPY_BUFFER_BYTES, MANIFEST, Merged, copy_hashed, put_batch, remove_skipped},
     read_bundle_content_chunk, read_bundle_manifest,
-    repositories_directory::{HEAD_FILE, HEADS, NAMES, NETWORKS, read_location, write_location},
+    repositories_directory::{
+        HEAD_FILE, HEADS, NAMES, NETWORKS, network_has_head, optional_child, read_location_at,
+        write_location,
+    },
     repository_directory::{NameLock, sweep},
-    sync_directory, sync_staged_directory,
 };
 
 const IMPORTS: &str = ".wheat-imports";
@@ -279,76 +281,88 @@ impl RepositoriesDirectory {
         let targets = self.targets(&incoming, names)?;
         // Empty owner directories are not names. Provision them outside the
         // publication window; no ordinary mutation removes these directories.
+        let root = self.store_directory(true)?;
         let mut previous_parent = None;
         for target in &targets {
             if previous_parent != Some(&target.parent) {
-                create_dir_all_durable(&target.parent)?;
+                self.open_name_parent(&root, &target.parent, true)?;
                 previous_parent = Some(&target.parent);
             }
         }
-        let networks = self.root().join(NETWORKS);
+        let networks = root.provision_child(OsStr::new(NETWORKS))?;
         let id = incoming.network.simple().to_string();
         let imports = self.root().join(IMPORTS).join(&id);
-        create_dir_all_durable(&networks)?;
-        create_dir_all_durable(&imports)?;
         let stage_name = OsStr::new(&id);
-        let lock = NameLock::of(&imports, stage_name).map_err(|error| match error {
+        let import_dir = root
+            .provision_child(OsStr::new(IMPORTS))?
+            .provision_child(stage_name)?;
+        let lock = NameLock::of(import_dir, &imports, stage_name).map_err(|error| match error {
             RepositoryDirectoryError::Locked(_) => {
                 ImportError::NetworkImportInProgress(incoming.network)
             }
             error => error.into(),
         })?;
         let directory = self.network(incoming.network);
-        let resumed = directory.root().is_dir();
-        let (mut staged, _resume_lock) = if resumed {
-            sweep(&imports, stage_name)?;
-            (None, Some(lock))
+        let resumed_dir = optional_child(&networks, stage_name)?;
+        let resumed = resumed_dir.is_some();
+        let (mut staged, _resume_lock, networks) = if resumed {
+            sweep(lock.parent(), stage_name)?;
+            (None, Some(lock), Some(networks))
         } else {
             let staged = PendingRepository::stage(
                 lock,
-                &imports,
                 stage_name,
                 directory.root().to_path_buf(),
+                Some(networks),
             )?;
             let stage = NetworkDirectory::new(staged.directory().root());
             copy_incoming(&incoming.files, stage.root())?;
             for repository in &incoming.repositories {
-                if !stage.head(*repository).is_file() {
+                if !network_has_head(staged.stage_handle(), *repository)? {
                     return Err(BundleError::Mismatch(stage.head(*repository)).into());
                 }
             }
             add_content(content, &feed, limits).await?;
             validate_stage(&stage, &incoming.repositories, content).await?;
-            remove_skipped(&stage.storage(), Path::new("storage"))?;
-            sync_staged_directory(stage.root())?;
-            (Some(staged), None)
+            remove_skipped(&staged.stage_handle().child(OsStr::new("storage"))?, 1)?;
+            staged.sync_stage()?;
+            (Some(staged), None, None)
         };
 
         // All ordinary mutations take a shared gate, so the exclusive guard
         // protects the complete set from check to publication with one handle.
-        let _gate = self.name_mutation_gate(true)?;
-        self.check_targets(&targets)?;
+        let _gate = self.name_mutation_gate(&root, true)?;
+        self.check_targets(&root, &targets)?;
         if let Some(staged) = &mut staged {
             staged.install()?;
             staged.sync_parent()?;
         } else {
-            if !directory.root().is_dir() {
+            let networks = networks.as_ref().expect("resume retains its parents");
+            let resumed = resumed_dir.as_ref().expect("resume retains its network");
+            if !networks.matches(stage_name, resumed).unwrap_or(false) {
                 return Err(ImportError::NetworkRemoved(incoming.network));
             }
-            self.check_resume(&directory, &incoming, &targets)?;
+            self.check_resume(&root, resumed, &directory, &incoming, &targets)?;
             // A prior attempt may have stopped between install and parent sync.
-            sync_directory(&networks)?;
+            networks.sync()?;
             #[cfg(target_os = "macos")]
             {
                 let first = targets.first().expect("an import names a repository");
-                fs::File::open(directory.head(first.location.repository))?.sync_all()?;
+                resumed
+                    .child(OsStr::new(HEADS))?
+                    .child(OsStr::new(&first.location.repository.simple().to_string()))?
+                    .read_file(OsStr::new(HEAD_FILE))?
+                    .sync_all()?;
             }
         }
 
         let mut placed = Vec::with_capacity(targets.len());
         for target in targets {
-            if self.live_location(&target.parent, target.repo)? != Some(target.location) {
-                write_location(&target.parent, target.repo, target.location)?;
+            let parent = self.open_name_parent(&root, &target.parent, false)?;
+            if self.live_location(&root, &parent, &target.parent, target.repo)?
+                != Some(target.location)
+            {
+                write_location(&parent, &target.parent, target.repo, target.location)?;
             }
             placed.push((
                 target.name.to_owned(),
@@ -369,20 +383,24 @@ impl RepositoriesDirectory {
     /// stages are swept under their network lock, not beside each name. Ordinary
     /// mutations still sweep their own abandoned stages and name-record temps;
     /// such hidden entries cannot interfere with an import's publication.
-    fn check_targets(&self, targets: &[Target<'_>]) -> Result<(), ImportError> {
+    fn check_targets(&self, root: &Directory, targets: &[Target<'_>]) -> Result<(), ImportError> {
         #[cfg(unix)]
         let mut identities = std::collections::HashSet::with_capacity(targets.len());
         for target in targets {
             // Looking at the lock file's identity preserves the old lock-set
             // rejection of aliases, including filesystem-specific case folding.
             // Keep only one per-name handle open at a time.
-            let lock = NameLock::of(&target.parent, target.repo)?;
+            let lock = NameLock::of(
+                self.open_name_parent(root, &target.parent, false)?,
+                &target.parent,
+                target.repo,
+            )?;
             #[cfg(unix)]
             if !identities.insert(lock.identity()?) {
                 return Err(ImportError::AliasedName(target.name.to_owned()));
             }
-            drop(lock);
-            if let Some(existing) = self.live_location(&target.parent, target.repo)?
+            if let Some(existing) =
+                self.live_location(root, lock.parent(), &target.parent, target.repo)?
                 && existing != target.location
             {
                 return Err(RepositoriesDirectoryError::Exists(target.name.to_owned()).into());
@@ -439,12 +457,14 @@ impl RepositoriesDirectory {
     /// name outside `targets` points into it.
     fn check_resume(
         &self,
+        root: &Directory,
+        resumed: &Directory,
         directory: &NetworkDirectory,
         incoming: &Incoming,
         targets: &[Target<'_>],
     ) -> Result<(), ImportError> {
         for repository in &incoming.repositories {
-            if !directory.head(*repository).is_file() {
+            if !network_has_head(resumed, *repository)? {
                 return Err(BundleError::Mismatch(directory.head(*repository)).into());
             }
         }
@@ -452,7 +472,7 @@ impl RepositoriesDirectory {
             .iter()
             .map(|target| (target.name.to_owned(), target.location))
             .collect::<BTreeMap<_, _>>();
-        for (name, location) in self.names_in_network(incoming.network)? {
+        for (name, location) in self.names_in_network_at(root, resumed, incoming.network)? {
             if ours.get(&name) != Some(&location) {
                 return Err(ImportError::NamedElsewhere(name));
             }
@@ -466,27 +486,55 @@ impl RepositoriesDirectory {
         &self,
         network: Uuid,
     ) -> Result<Vec<(String, RepositoryLocationRecord)>, ImportError> {
+        let root = self.store_directory(false)?;
+        let networks = root.child(OsStr::new(NETWORKS))?;
+        let Some(opened) = optional_child(&networks, OsStr::new(&network.simple().to_string()))?
+        else {
+            return Ok(Vec::new());
+        };
+        self.names_in_network_at(&root, &opened, network)
+    }
+
+    fn names_in_network_at(
+        &self,
+        root: &Directory,
+        opened: &Directory,
+        network: Uuid,
+    ) -> Result<Vec<(String, RepositoryLocationRecord)>, ImportError> {
+        let names = root.child(OsStr::new(NAMES))?;
         let mut found = Vec::new();
-        for owner in fs::read_dir(self.root().join(NAMES))? {
-            let owner = owner?;
-            let owner_name = owner.file_name().to_string_lossy().into_owned();
-            if owner_name.starts_with('.') || !owner.file_type()?.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(owner.path())? {
-                let entry = entry?;
-                let repo = entry.file_name().to_string_lossy().into_owned();
-                if repo.starts_with('.') || !entry.file_type()?.is_file() {
-                    continue;
+        // Capture decode errors outside the I/O callback's error type.
+        let mut record_error = None;
+        names
+            .names(|owner_name, is_dir, _| {
+                if !is_dir || owner_name.as_encoded_bytes().starts_with(b".") {
+                    return Ok(());
                 }
-                if let Some(location) = read_location(&entry.path())?
-                    && location.network == network
-                    && self.network(network).head(location.repository).is_file()
-                {
-                    found.push((format!("{owner_name}/{repo}"), location));
-                }
-            }
-        }
+                let owner = names.child(owner_name)?;
+                owner.names(|repo, _, is_file| {
+                    if !is_file || repo.as_encoded_bytes().starts_with(b".") {
+                        return Ok(());
+                    }
+                    let path = self.root().join(NAMES).join(owner_name).join(repo);
+                    let location = match read_location_at(&owner, repo, &path) {
+                        Ok(location) => location,
+                        Err(error) => {
+                            record_error = Some(error);
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                    };
+                    if let Some(location) = location
+                        && location.network == network
+                        && network_has_head(opened, location.repository)?
+                    {
+                        let owner = owner_name.to_string_lossy();
+                        let repo = repo.to_string_lossy();
+                        found.push((format!("{owner}/{repo}"), location));
+                    }
+                    Ok(())
+                })
+            })
+            .map_err(|error| record_error.map_or_else(|| error.into(), ImportError::from))?;
         Ok(found)
     }
 }
@@ -533,12 +581,19 @@ fn network_path(path: &str, heads: &BTreeMap<PathBuf, Uuid>) -> Option<PathBuf> 
     if path.is_empty() || path.contains(['\\', '\0']) {
         return None;
     }
-    let parts = path.split('/').collect::<Vec<_>>();
-    if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
-        return None;
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    let mut count = 1;
+    for part in parts {
+        count += 1;
+        // A bundle's stage has an extra `structure/` directory. Including it,
+        // directory depth equals the number of components in this file path.
+        if matches!(part, "" | "." | "..") || crate::durability::check_stage_depth(count).is_err() {
+            return None;
+        }
     }
-    let relative = parts.iter().collect::<PathBuf>();
-    let in_store = parts.len() > 1 && parts[0] == "storage";
+    let relative = PathBuf::from(path);
+    let in_store = count > 1 && first == "storage";
     (in_store || heads.contains_key(&relative)).then_some(relative)
 }
 

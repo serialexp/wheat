@@ -298,3 +298,101 @@ fn installing_a_stage_does_not_replace_a_directory_that_appeared_after_begin() {
     assert!(pending.directory().root().is_dir());
     assert!(directory.root().read_dir().unwrap().next().is_none());
 }
+#[cfg(unix)]
+#[test]
+fn begin_create_refuses_a_symlinked_parent_component() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("nested")).unwrap();
+    symlink(outside.path(), root.path().join("link")).unwrap();
+    let repo = RepositoryDirectory::new(root.path().join("link/nested/repo"));
+    assert!(repo.begin_create().is_err());
+    assert_eq!(
+        fs::read_dir(outside.path().join("nested")).unwrap().count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn drop_cleans_only_the_stage_under_the_held_parent() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    let moved = root.path().join("moved");
+    let outside = root.path().join("outside");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let pending = RepositoryDirectory::new(parent.join("repo"))
+        .begin_create()
+        .unwrap();
+    let stage_name = pending.directory().root().file_name().unwrap().to_owned();
+    fs::rename(&parent, &moved).unwrap();
+    fs::create_dir(outside.join(&stage_name)).unwrap();
+    symlink(&outside, &parent).unwrap();
+    drop(pending);
+    assert!(outside.join(&stage_name).is_dir());
+    assert!(!moved.join(&stage_name).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_durability_use_the_same_parents_as_staging() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    let moved = root.path().join("moved");
+    let outside = root.path().join("outside");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let mut pending = RepositoryDirectory::new(parent.join("repo"))
+        .begin_create()
+        .unwrap();
+    let stage_name = pending.directory().root().file_name().unwrap().to_owned();
+    fs::rename(&parent, &moved).unwrap();
+    fs::create_dir(outside.join(&stage_name)).unwrap();
+    symlink(&outside, &parent).unwrap();
+    pending.install().unwrap();
+    pending.sync_parent().unwrap();
+    assert!(outside.join(&stage_name).is_dir());
+    assert!(!outside.join("repo").exists());
+    assert!(moved.join("repo/stage.marker").is_file());
+}
+#[cfg(unix)]
+#[test]
+fn anchored_cleanup_refuses_replacements_and_preserves_an_overdeep_stage() {
+    use std::{ffi::OsStr, fs::File};
+    use wheat_store::remove_staged_directory;
+
+    let root = tempfile::tempdir().unwrap();
+    let held_parent = File::open(root.path()).unwrap();
+    let name = OsStr::new("stage");
+    let stage = root.path().join(name);
+    fs::create_dir(&stage).unwrap();
+    let held_stage = File::open(&stage).unwrap();
+    let moved = root.path().join("moved");
+    fs::rename(&stage, &moved).unwrap();
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("sentinel"), b"replacement").unwrap();
+    assert!(remove_staged_directory(&held_parent, name, &held_stage).is_err());
+    assert_eq!(fs::read(stage.join("sentinel")).unwrap(), b"replacement");
+
+    let mut overdeep = moved.clone();
+    for _ in 0..17 {
+        overdeep.push("d");
+    }
+    fs::create_dir_all(&overdeep).unwrap();
+    fs::write(moved.join("marker"), b"private stage").unwrap();
+    let error =
+        remove_staged_directory(&held_parent, OsStr::new("moved"), &held_stage).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(overdeep.is_dir());
+    assert_eq!(fs::read(moved.join("marker")).unwrap(), b"private stage");
+    fs::remove_dir(overdeep).unwrap();
+    remove_staged_directory(&held_parent, OsStr::new("moved"), &held_stage).unwrap();
+    assert!(!moved.exists());
+}

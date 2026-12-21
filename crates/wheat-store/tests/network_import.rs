@@ -739,3 +739,101 @@ async fn an_adopted_repository_gets_a_network_of_its_own() {
         Err(ImportError::Directory(_))
     ));
 }
+#[tokio::test]
+async fn import_rejects_an_overdeep_bundle_path_before_copying() {
+    use wheat_core::BundleFileRecord;
+    let (_built, bundle, names) = exported().await;
+    let mut manifest = read_bundle_manifest(&bundle).unwrap();
+    let deep = format!("storage/{}file", "d/".repeat(15));
+    manifest.files.push(BundleFileRecord {
+        path: deep.clone(),
+        length: 0,
+        digest: [0; 32],
+    });
+    manifest.files.sort_by(|a, b| a.path.cmp(&b.path));
+    fs::write(
+        bundle.join("bundle.manifest"),
+        encode_bundle_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let target = Fixture::new();
+    let error = target
+        .repositories
+        .import_network(&bundle, &names, &target.content.content_store())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ImportError::InvalidPath(path) if path == deep));
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn deep_export_and_import_fit_under_a_low_descriptor_limit() {
+    let source = Fixture::new();
+    let first = source
+        .repositories
+        .create_empty("alice/root", "main")
+        .await
+        .unwrap();
+    let source_network = source.repositories.network(first.location.network);
+    // A bundle adds `structure/` above storage. Keep the deepest directory at
+    // the supported 16-directory stage limit. Count stage descriptors separately in the walker test.
+    let relative = std::path::Path::new("storage")
+        .join("d/".repeat(14))
+        .join("extra");
+    let extra = source_network.root().join(&relative);
+    fs::create_dir_all(extra.parent().unwrap()).unwrap();
+    fs::write(&extra, b"unknown store state survives").unwrap();
+    let bundle = source.root().join("bundle");
+    let target = Fixture::new();
+    let names = [(first.location.repository, "target/root".to_owned())];
+
+    // Nextest isolates this test's process. Keep the lowered limit in effect
+    // during listing, stripping store leftovers, macOS stage sync, and install.
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointers refer to rlimit values that live throughout the calls.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+        0
+    );
+    // Both fixture stores keep a catalog and SQLite connection open, so the
+    // process carries more handles than the stage walk itself. A 64-fd limit is
+    // still well below normal; the walker test measures its exact contribution.
+    let low = libc::rlimit {
+        rlim_cur: 64.min(original.rlim_cur),
+        ..original
+    };
+    // SAFETY: `low` is valid and preserves the hard limit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    let result = async {
+        source
+            .repositories
+            .export_network(first.location.network, &bundle)?
+            .finish(&source.content.content_store())
+            .await?;
+        target
+            .repositories
+            .import_network(&bundle, &names, &target.content.content_store())
+            .await?;
+        Ok::<_, ImportError>(())
+    }
+    .await;
+    // SAFETY: `original` is valid and the hard limit did not change.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+        0
+    );
+    result.expect("export, staged sync and import under 64 descriptors");
+    assert_eq!(
+        fs::read(
+            target
+                .repositories
+                .network(first.location.network)
+                .root()
+                .join(relative)
+        )
+        .unwrap(),
+        b"unknown store state survives"
+    );
+}

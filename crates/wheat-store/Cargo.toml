@@ -25,6 +25,9 @@ wheat-core = { path = "../wheat-core" }
 gunnar-delta = "1.1"
 zstd = "0.13"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
 hdrhistogram = { workspace = true }
 object_store = { version = "0.14.1", features = ["aws"] }

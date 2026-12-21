@@ -1,8 +1,6 @@
-use std::{
-    fs::{self, File},
-    io,
-    path::Path,
-};
+use std::{fs::File, io, path::Path};
+
+use crate::directory_fs::{Directory, WalkEntry};
 
 /// Persistence policy for filesystem-backed stores.
 ///
@@ -39,13 +37,17 @@ impl Durability {
 ///
 /// Linux uses one `syncfs` for the stage's filesystem. macOS syncs each file
 /// and then each directory after its descendants, without syncing unrelated trees.
-/// The macOS walker allows up to 64 nested directories below the stage root.
-#[cfg(target_os = "linux")]
+/// All store walks allow up to 16 nested directories below the stage root.
 pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
+    sync_staged_handle(&crate::directory_fs::Directory::open(path)?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
-    let file = File::open(path)?;
-    let result = unsafe { libc::syncfs(file.as_raw_fd()) };
+    // SAFETY: the directory owns the descriptor, which lives through the call.
+    let result = unsafe { libc::syncfs(directory.file().as_raw_fd()) };
     if result == 0 {
         Ok(())
     } else {
@@ -54,85 +56,56 @@ pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
-    // fsync every vnode, then request a device-cache flush once, not once per
-    // file. Any regular file on the stage's filesystem can issue that flush.
+pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> io::Result<()> {
+    // fsync every vnode through the pinned stage, in postorder, then request a
+    // device-cache flush once. A regular file on the stage can issue that flush.
     let mut flush = None;
-    walk_stage(path, |path, is_directory| {
-        let file = File::open(path)?;
-        fsync(&file)?;
-        if !is_directory && flush.is_none() {
-            flush = Some(file);
+    directory.walk(0, |_, entry| {
+        let file = entry.sync()?;
+        if flush.is_none() {
+            flush = file;
         }
         Ok(())
     })?;
     match flush {
         Some(file) => file.sync_all(),
-        None => Ok(()), // No regular file from which to request a device flush.
+        None => Ok(()),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn sync_staged_directory(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_staged_handle(_directory: &crate::directory_fs::Directory) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "syncing a staged directory is supported on Linux and macOS",
     ))
 }
 
-// A stage holds store files, not materialized source trees. Keep the maximum
-// far below macOS's default 256 descriptors, with room for the caller's handles.
-#[cfg(any(target_os = "macos", test))]
-const MAX_STAGE_DIRECTORY_DEPTH: usize = 64;
+// A stage holds store files, not materialized source trees. Actual packed-store
+// layouts need only a handful of levels. A fixed depth limit keeps descriptor
+// use independent of untrusted input while one stream per level and one shared
+// path keep both I/O and allocation linear on wide trees.
+pub(crate) const MAX_STAGE_DIRECTORY_DEPTH: usize = 16;
 
-/// Walk one directory stream per level, reusing a single path buffer. `visit`
-/// sees each regular file and each directory exactly once, in postorder.
-#[cfg(any(target_os = "macos", test))]
-fn walk_stage(root: &Path, mut visit: impl FnMut(&Path, bool) -> io::Result<()>) -> io::Result<()> {
-    if !fs::symlink_metadata(root)?.is_dir() {
+pub(crate) fn check_stage_depth(depth: usize) -> io::Result<()> {
+    if depth > MAX_STAGE_DIRECTORY_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "stage root must be a directory, not a symlink or file",
+            "store directory exceeds depth limit of 16",
         ));
     }
-    let mut path = root.to_path_buf();
-    let mut directories = vec![fs::read_dir(root)?];
-    while let Some(directory) = directories.last_mut() {
-        if let Some(entry) = directory.next() {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            path.push(entry.file_name());
-            if kind.is_dir() {
-                // The existing stream count is the child directory's depth.
-                if directories.len() > MAX_STAGE_DIRECTORY_DEPTH {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "stage directory exceeds depth limit of {MAX_STAGE_DIRECTORY_DEPTH}: {}",
-                            path.display()
-                        ),
-                    ));
-                }
-                directories.push(fs::read_dir(&path)?);
-            } else if kind.is_file() {
-                visit(&path, false)?;
-                path.pop();
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "stage entry must be a regular file or directory: {}",
-                        path.display()
-                    ),
-                ));
-            }
-        } else {
-            directories.pop();
-            visit(&path, true)?;
-            path.pop();
-        }
-    }
     Ok(())
+}
+
+/// Visits files and directories in postorder using one open stream per level.
+/// Only call on an isolated stage or on a store quiesced by the caller.
+pub(crate) fn walk_stage(
+    root: &Path,
+    root_depth: usize,
+    visit: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    check_stage_depth(root_depth)?;
+    Directory::open(root)?.walk(root_depth, visit)
 }
 
 pub fn sync_directory(path: &Path) -> io::Result<()> {
@@ -150,12 +123,12 @@ pub fn sync_directory_handle(directory: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn fsync(file: &File) -> io::Result<()> {
+pub(crate) fn fsync(file: impl std::os::fd::AsFd) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     loop {
         // SAFETY: the borrowed File holds the fd open across the syscall.
-        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        if unsafe { libc::fsync(file.as_fd().as_raw_fd()) } == 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -165,37 +138,12 @@ fn fsync(file: &File) -> io::Result<()> {
     }
 }
 
-/// Creates missing ancestors of a publication directory, syncing each new
-/// directory entry in its parent. Already provisioned ancestors are reused.
-pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
-    if path.as_os_str().is_empty() {
-        return Ok(());
-    }
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let parent = path.parent().ok_or(io::ErrorKind::NotFound)?;
-    create_dir_all_durable(parent)?;
-    match fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
-        Err(error) => return Err(error),
-    }
-    sync_directory(if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    })
-}
-
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stage_walk_is_linear_and_syncs_directories_after_descendants() {
         let temp = tempfile::tempdir().unwrap();
@@ -212,8 +160,9 @@ mod tests {
         let mut files = 0;
         let mut leaf_files = 0;
         let mut directories = Vec::<PathBuf>::new();
-        walk_stage(&stage, |path, is_directory| {
-            assert!(path.starts_with(&stage));
+        walk_stage(&stage, 0, |relative, entry| {
+            let path = stage.join(relative);
+            let is_directory = matches!(entry, WalkEntry::Directory { .. });
             if is_directory {
                 if path == leaf {
                     assert_eq!(leaf_files, FILES);
@@ -234,13 +183,13 @@ mod tests {
         assert_eq!(directories, [leaf, stage.join("deep"), stage]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stage_walk_bounds_directory_descriptors() {
         let temp = tempfile::tempdir().unwrap();
-        let stage = temp.path().join("stage");
+        let stage = temp.path().canonicalize().unwrap().join("stage");
         let mut leaf = stage.clone();
-        for _ in 0..64 {
+        for _ in 0..MAX_STAGE_DIRECTORY_DEPTH {
             leaf.push("d");
         }
         fs::create_dir_all(&leaf).unwrap();
@@ -249,14 +198,14 @@ mod tests {
 
         // Count only this stage's handles, even if unrelated descriptors are open.
         let mut saw_leaf_file = false;
-        walk_stage(&stage, |path, _| {
-            if path == file {
+        walk_stage(&stage, 0, |path, _| {
+            if stage.join(path) == file {
                 saw_leaf_file = true;
-                let stage_descriptors = fs::read_dir("/proc/self/fd")?
-                    .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-                    .filter(|path| path.starts_with(&stage))
-                    .count();
-                assert!(stage_descriptors <= 65, "{stage_descriptors} descriptors");
+                let stage_descriptors = stage_descriptors(&stage)?;
+                assert!(
+                    (1..=MAX_STAGE_DIRECTORY_DEPTH + 2).contains(&stage_descriptors),
+                    "{stage_descriptors} descriptors"
+                );
             }
             Ok(())
         })
@@ -265,16 +214,46 @@ mod tests {
 
         let too_deep = leaf.join("d");
         fs::create_dir(&too_deep).unwrap();
-        let error = walk_stage(&stage, |_, _| Ok(())).unwrap_err();
+        let error = walk_stage(&stage, 0, |_, _| Ok(())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("depth limit of 64"), "{error}");
-        assert!(
-            error.to_string().contains(too_deep.to_str().unwrap()),
-            "{error}"
-        );
+        assert!(error.to_string().contains("depth limit of 16"), "{error}");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    fn stage_descriptors(stage: &Path) -> io::Result<usize> {
+        Ok(fs::read_dir("/proc/self/fd")?
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(stage))
+            .count())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stage_descriptors(stage: &Path) -> io::Result<usize> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut count = 0;
+        let mut path = [0_u8; libc::MAXPATHLEN as usize];
+        for entry in fs::read_dir("/dev/fd")? {
+            let fd: i32 = entry?
+                .file_name()
+                .to_string_lossy()
+                .parse()
+                .map_err(io::Error::other)?;
+            // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes into the supplied
+            // buffer; the fd may close during enumeration, which is an error return.
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } != -1 {
+                let end = path
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .expect("terminated path");
+                if Path::new(std::ffi::OsStr::from_bytes(&path[..end])).starts_with(stage) {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stage_walk_rejects_symlinks_and_special_files() {
         use std::os::unix::{fs::symlink, net::UnixListener};
@@ -285,12 +264,15 @@ mod tests {
         let bad = stage.join("link");
         symlink(temp.path(), &bad).unwrap();
         for root in [&stage, &bad] {
-            let error = walk_stage(root, |_, _| panic!("unexpected stage entry")).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let error = walk_stage(root, 0, |_, _| panic!("unexpected stage entry")).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory
+            ));
         }
         fs::remove_file(&bad).unwrap();
         let _socket = UnixListener::bind(stage.join("socket")).unwrap();
-        let error = walk_stage(&stage, |_, _| panic!("unexpected stage entry")).unwrap_err();
+        let error = walk_stage(&stage, 0, |_, _| panic!("unexpected stage entry")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -299,7 +281,7 @@ mod tests {
     fn syncs_a_closed_stage_and_its_publication_parents() {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage/deep");
-        create_dir_all_durable(&stage).unwrap();
+        fs::create_dir_all(&stage).unwrap();
         fs::write(stage.join("file"), b"contents").unwrap();
         sync_staged_directory(&temp.path().join("stage")).unwrap();
         sync_directory_handle(&File::open(temp.path()).unwrap()).unwrap();
