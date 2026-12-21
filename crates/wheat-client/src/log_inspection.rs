@@ -161,7 +161,10 @@ async fn path_history<O: ImmutableObjectStore>(
     let limit = path
         .limit
         .unwrap_or(NonZeroUsize::new(MAX_LOG_RECORDS + 1).expect("the log limit is positive"));
-    let index = PathHistoryIndex::open(&root.join(PATH_HISTORY_INDEX_FILE))?;
+    let index = PathHistoryIndex::open(&crate::local::checked_index_path(
+        root,
+        PATH_HISTORY_INDEX_FILE,
+    )?)?;
     let touches = index
         .touching(reader, view, repository_path, path.before, limit)
         .await?;

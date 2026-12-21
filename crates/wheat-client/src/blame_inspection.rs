@@ -87,7 +87,10 @@ pub fn inspect(
         if view.id() != effective_view {
             return Err(CliFailure::corrupt("effective view identity mismatch"));
         }
-        let index = PathHistoryIndex::open(&root.join(PATH_HISTORY_INDEX_FILE))?;
+        let index = PathHistoryIndex::open(&crate::local::checked_index_path(
+            root,
+            PATH_HISTORY_INDEX_FILE,
+        )?)?;
         let limits = BlameLimits {
             max_bytes: MAX_BLAME_BYTES,
             max_changes: request.limit.unwrap_or(NonZeroUsize::MAX),

@@ -35,11 +35,6 @@ wheat-client/src/import_trace.rs	ImportTrace::create	OpenOptions::new().write(tr
 # Store-open boundary validates the selected store layout (including rejecting legacy embedded stores); store payload roots are trusted after selection.
 wheat-client/src/local.rs	storage_path	root.join(".wheat/repository.head").exists()
 wheat-client/src/local.rs	storage_path	root.join(".wheat/repository.yaml").exists()
-wheat-client/src/local.rs	storage_path	root.join(STORE_METADATA_FILE).is_file()
-wheat-client/src/local.rs	storage_path	root.join("repository.head").is_file()
-wheat-client/src/local.rs	storage_path	storage.is_dir()
-# Check emptiness of a newly supplied/created trusted store root before provisioning its payload.
-wheat-client/src/local.rs	initialize	std::fs::read_dir(root)
 # Metadata from an already-open file handle; no fresh Path resolution.
 wheat-client/src/materialization.rs	open_progress_with	file.metadata()?.is_file()
 wheat-client/src/materialization.rs	open_progress_with	file.metadata()

@@ -136,3 +136,91 @@ fn unregister_refuses_unknown_control_entries_without_removing_pin() {
         1
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn embedded_store_must_not_be_redirected_by_a_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = root.path().join("stores");
+    let workspace = root.path().join("workspace");
+    ok(
+        root.path(),
+        &stores,
+        &["init", "--store-in-workspace", workspace.to_str().unwrap()],
+    );
+    let embedded = workspace.join(".wheat/store");
+    let redirected = root.path().join("redirected-store");
+    fs::rename(&embedded, &redirected).unwrap();
+    let index = redirected.join("frontiers.sqlite");
+    fs::remove_file(&index).unwrap();
+    std::os::unix::fs::symlink(&redirected, &embedded).unwrap();
+    let failed = wheat(&workspace, &stores, &["status"]);
+    assert!(
+        !failed.status.success(),
+        "followed a redirected embedded store"
+    );
+    assert!(
+        !index.exists(),
+        "opening the redirected store recreated its index"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("embedded Wheat store"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_store_index_refuses_redirected_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = root.path().join("stores");
+    let workspace = root.path().join("workspace");
+    ok(
+        root.path(),
+        &stores,
+        &["init", "--store-in-workspace", workspace.to_str().unwrap()],
+    );
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        workspace.join(".wheat/store/frontiers.sqlite-wal"),
+    )
+    .unwrap();
+
+    let failed = wheat(&workspace, &stores, &["status"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("invalid Wheat store index entry"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_store_packed_locator_refuses_redirected_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = root.path().join("stores");
+    let workspace = root.path().join("workspace");
+    ok(
+        root.path(),
+        &stores,
+        &["init", "--store-in-workspace", workspace.to_str().unwrap()],
+    );
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        workspace.join(".wheat/store/storage/packed/catalog-locator.sqlite3-wal"),
+    )
+    .unwrap();
+
+    let failed = wheat(&workspace, &stores, &["status"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("invalid private Wheat store file"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}

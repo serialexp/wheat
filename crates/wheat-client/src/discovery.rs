@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::outcome::CliFailure;
-use crate::workspace_metadata::{StoreMetadata, WorkspaceMetadata};
+use crate::sys::{self, verified_path};
+use crate::workspace_metadata::{StoreMetadata, WORKSPACE_STORE_DIR, WorkspaceMetadata};
 
 /// The workspace at `workspace`, checked against an explicit store when one was given.
 pub fn resolve_context(
@@ -83,8 +84,23 @@ pub fn discover_workspace(start: &Path) -> Result<ResolvedWorkspace> {
                 )
             }
             Ok(metadata) if metadata.is_dir() => {
-                let workspace = WorkspaceMetadata::read(candidate)?;
-                let store_root = canonical_store_path(&workspace.store.path)?;
+                let root = sys::open_directory(candidate)?;
+                let directory = sys::open_directory_at(&root, ".wheat")?;
+                let workspace = WorkspaceMetadata::read_from_control(&directory, candidate)?;
+                let embedded = control.join(WORKSPACE_STORE_DIR);
+                let store_root = if workspace.store.path == embedded {
+                    let store = sys::open_directory_at(&directory, WORKSPACE_STORE_DIR)
+                        .with_context(|| {
+                            format!(
+                                "open embedded Wheat store {} without following links",
+                                embedded.display()
+                            )
+                        })?;
+                    verified_path::verify_directory(&store, &embedded)?;
+                    embedded
+                } else {
+                    canonical_store_path(&workspace.store.path)?
+                };
                 let store = StoreMetadata::read(&store_root)?;
                 if store.store_id != workspace.store.store_id {
                     bail!(

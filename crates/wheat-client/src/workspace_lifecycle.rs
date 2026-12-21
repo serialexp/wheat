@@ -114,8 +114,22 @@ impl NewStore {
         })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Verify the caller-owned destination before handing it to path-only
+    /// store backends. Their subsequent calls require a cooperative namespace.
+    pub fn verified_root(&self) -> Result<&Path> {
+        let owned = self
+            .made_root
+            .as_ref()
+            .context("new store was not created")?;
+        if let Some(control) = &self.made_control {
+            let path = self
+                .root
+                .parent()
+                .context("embedded store has no control directory")?;
+            sys::verified_path::verify_directory(&control.directory, path)?;
+        }
+        sys::verified_path::verify_directory(&owned.directory, &self.root)?;
+        Ok(&self.root)
     }
 
     /// Creates the store's empty directory, refusing one that already exists, which
@@ -184,15 +198,15 @@ pub fn init(workspace_root: &Path, location: StoreLocation<'_>) -> Result<Initia
     ensure_fresh_workspace(workspace_root)?;
     let mut store = NewStore::place(workspace_root, location)?;
     store.create()?;
-    let initialized = init_at(workspace_root, store.root())?;
+    let initialized = init_at(workspace_root, &store)?;
     store.keep();
     Ok(initialized)
 }
 
-fn init_at(workspace_root: &Path, store_root: &Path) -> Result<Initialized> {
-    let store_root = store_root.to_path_buf();
+fn init_at(workspace_root: &Path, new_store: &NewStore) -> Result<Initialized> {
+    let store_root = new_store.verified_root()?.to_path_buf();
     crate::local::initialize(&store_root)?;
-    let store = StoreMetadata::create(&store_root)?;
+    let store = StoreMetadata::create(new_store.verified_root()?)?;
     let canonical_store = canonical_store_path(&store_root)?;
     let repository = crate::local::open(&store_root)?;
     let resolved = crate::local::runtime()?.block_on(crate::frontier_service::resolve(
@@ -541,6 +555,7 @@ mod tests {
         fs::rename(&root, &moved).unwrap();
         fs::create_dir(&root).unwrap();
         fs::write(root.join("outside"), b"keep").unwrap();
+        assert!(store.verified_root().is_err());
         drop(store);
         assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep");
         assert!(moved.is_dir());

@@ -18,6 +18,7 @@ Last updated: 2026-12-21
 
 ### Outstanding
 
+- [ ] **Private namespace verification.** Check the identity and layout of control and store directories at every handoff to path-only writers.
 - [ ] **Linux casefold and Windows.** Exercise the supported native policies on a casefold-enabled Linux volume and validate the Windows backend before enabling it.
 
 ## Why this exists
@@ -69,6 +70,48 @@ phase. The executor checks the exact source or destination spelling in one scan
 per affected parent, authenticates the bytes, and verifies the resulting names
 in a second scan before ordinary batched installs begin. Nothing is staged or
 exchanged for a spelling-only operation. If the user has already respelled an unchanged leaf, the journal records a non-mutating adoption: the old spelling must be an alias and must not exist as an exact entry, and the new spelling and content must match the pinned values. Recovery repeats these checks before advancing the pin.
+
+## Cooperative private namespace
+
+`.wheat` is Wheat-owned control state, not tracked input. Only Wheat and trusted
+maintenance tools may write there; maintenance must quiesce Wheat first. The
+same contract applies to an explicitly selected external store and to a
+Wheat-owned private store stage. Tracked files, history, ignore rules, and URLs
+do not grant write authority in these namespaces. A checkout supplied by someone
+else is not permission to use their prebuilt `.wheat` or store configuration.
+The caller must choose a trusted store and control area; in particular this is
+not a sandbox against another process with the same user's write permissions.
+
+At a path-only handoff, open the selected directory without following links in
+Wheat-owned components; compare its identity with an already held handle when
+one exists. Verify known input and output entries before invoking the writer.
+Run relative to a held directory where the API supports it. Keep the selected
+path stable throughout a path-only backend's use: the initial checks cannot rule
+out ABA substitution, later descendant replacement, or Git-configured helpers.
+Wheat locks coordinate Wheat writers, not unrelated OS processes.
+
+- **Workspace cache:** open through the held `.wheat` handle, check the main
+  database and existing sidecars, use SQLite NOFOLLOW and check database and
+  directory identity. SQLite still needs a pathname while it opens WAL/SHM.
+- **New embedded store and normal store opens:** check the new store against the
+  creation handle, and resolve discovered `.wheat/store` from the opened control
+  directory. Verify the store layout and SQLite index entries before handing
+  paths to the packed store, publication and index backends. Internals of an
+  initialized store remain trusted private state; do not recursively scan the
+  store at open.
+- **Git projection:** check the private projection directory components before
+  handing the path to Git. The bare repo's contents/configuration and the local
+  Git environment remain trusted; this is not a tracked-workspace write API.
+  Submodule checkout instead runs with the open private stage as the child's
+  working directory and publishes with handle-relative rename.
+- **Store stages:** publication and cleanup use the held directory; APIs that
+  take a pathname must check that it still names the held private stage before
+  writing. Unrecognized stage entries are not authority to delete or publish.
+- **Other child processes:** mirror clone writes to process scratch; source Git
+  reads are read-only. Credential helpers are explicitly configured executables
+  with inherited cwd/environment, not sandboxed delegated filesystem APIs.
+  Wheat does not currently launch an editor, checkout archive extractor, or
+  workspace hook.
 
 ## Verification boundary
 

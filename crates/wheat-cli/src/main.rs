@@ -3162,7 +3162,7 @@ fn native_clone(
     // connect, authenticate, fetch, validate or set up the workspace leaves no store.
     let mut new_store = workspace_lifecycle::NewStore::place(&workspace_root, location)?;
     new_store.create()?;
-    let store_root = new_store.root().to_path_buf();
+    let store_root = new_store.verified_root()?.to_path_buf();
 
     let objects = wheat_store::PackedObjectStore::open(store_root.join("storage"))?;
     let heads = wheat_store::LocalPublicationStore::new(store_root.join("repository.head"));
@@ -3205,6 +3205,7 @@ fn native_clone(
         generation: remote_state.generation,
         envelope: remote_state.envelope,
     };
+    new_store.verified_root()?;
     heads.initialize(head)?;
 
     // Write store metadata.

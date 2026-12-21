@@ -68,8 +68,11 @@ pub async fn inspect(
     store_root: &Path,
     effective_view: ViewId,
 ) -> Result<ConflictDocument> {
-    let index =
-        ConflictIndex::open(&store_root.join(CONFLICT_INDEX_FILE)).map_err(index_failure)?;
+    let index = ConflictIndex::open(&crate::local::checked_index_path(
+        store_root,
+        CONFLICT_INDEX_FILE,
+    )?)
+    .map_err(index_failure)?;
     inspect_store(
         &repository.objects,
         &repository.content,
