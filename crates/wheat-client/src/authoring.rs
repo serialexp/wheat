@@ -108,7 +108,7 @@ pub fn add(
     let paths = match request.paths {
         AddPaths::Modified => {
             let scan = workspace_scan::scan_locked(
-                &context.root,
+                &workspace_lock,
                 &local,
                 &context.workspace,
                 0,
@@ -123,9 +123,13 @@ pub fn add(
             }
             resolved
         }
-        AddPaths::Listed(arguments) => {
-            expand_listed(&context.root, &local, &context.workspace, &arguments)?
-        }
+        AddPaths::Listed(arguments) => expand_listed(
+            &context.root,
+            &workspace_lock,
+            &local,
+            &context.workspace,
+            &arguments,
+        )?,
     };
 
     let expected = local.heads.read()?;
@@ -301,6 +305,7 @@ pub fn add(
 /// up by a directory. An argument that names nothing is refused.
 fn expand_listed(
     root: &Path,
+    lock: &materialization::WorkspaceLock,
     local: &crate::local::LocalRepository,
     workspace: &WorkspaceMetadata,
     arguments: &[String],
@@ -321,23 +326,12 @@ fn expand_listed(
             continue;
         }
         materialization::validate_path(path).map_err(|_| invalid())?;
-        refuse_inside_nested_repository(root, path)?;
-        match std::fs::symlink_metadata(root.join(path)) {
-            Ok(metadata) if metadata.is_dir() => directories.push(path.to_owned()),
-            Ok(_) => {
+        match classify_listed(lock.root(), path)? {
+            Some(crate::sys::EntryKind::Directory) => directories.push(path.to_owned()),
+            Some(_) => {
                 paths.insert(path.to_owned());
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                missing.push(path.to_owned());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspect workspace path {path:?}"));
-            }
+            None => missing.push(path.to_owned()),
         }
     }
     if directories.is_empty() && missing.is_empty() {
@@ -350,7 +344,7 @@ fn expand_listed(
         TreePathFilter::new(directories.iter().chain(&missing).cloned())
     };
     let scan = workspace_scan::scan_locked(
-        root,
+        lock,
         local,
         workspace,
         0,
@@ -360,7 +354,9 @@ fn expand_listed(
     // A tracked submodule is added as the commit checked out there, which the scan
     // reports; any other nested repository is Git's, not Wheat's.
     for directory in directories.iter().filter(|directory| !directory.is_empty()) {
-        if !scan.submodule_paths.contains(directory) && is_nested_repository(root, directory)? {
+        if !scan.submodule_paths.contains(directory)
+            && is_nested_repository(lock.root(), directory)?
+        {
             return Err(CliFailure::invalid(format!(
                 "{directory} is a nested Git repository; Wheat does not track its files"
             )));
@@ -387,7 +383,8 @@ fn expand_listed(
         .map(|(content, path)| (content.as_str(), path.clone()));
     let mut ignore = wheat_ignore::stack::IgnoreStack::new(global, &[]);
     for directory in &directories {
-        let Some(walk) = workspace_walk::walk_below(
+        let Some(walk) = workspace_walk::walk_below_in(
+            lock.root(),
             root,
             &scan.tracked_paths,
             &scan.submodule_paths,
@@ -428,26 +425,51 @@ fn expand_listed(
     Ok(paths.into_iter().collect())
 }
 
-/// Refuses a path inside a nested Git repository, a submodule's checkout among them:
-/// its files are Git's, and Wheat never stages them.
-fn refuse_inside_nested_repository(root: &Path, path: &str) -> Result<()> {
-    let ancestors =
-        std::iter::successors(path.rsplit_once('/').map(|(parent, _)| parent), |path| {
-            path.rsplit_once('/').map(|(parent, _)| parent)
-        });
-    for ancestor in ancestors {
-        if is_nested_repository(root, ancestor)? {
+/// Classify an explicit path while refusing to enter a nested checkout.
+fn classify_listed(root: &std::fs::File, path: &str) -> Result<Option<crate::sys::EntryKind>> {
+    use crate::sys::{self, EntryKind};
+    let mut current = None;
+    let mut prefix_len = 0;
+    let mut parts = path.split('/').peekable();
+    while let Some(name) = parts.next() {
+        let parent = current.as_ref().unwrap_or(root);
+        let kind = sys::entry_kind_at(parent, name)
+            .with_context(|| format!("inspect workspace path {path:?}"))?;
+        if parts.peek().is_none() {
+            return Ok(kind);
+        }
+        prefix_len += name.len();
+        let prefix = &path[..prefix_len];
+        prefix_len += 1;
+        let child = match kind {
+            Some(EntryKind::Directory) => sys::open_directory_at(parent, name)
+                .with_context(|| format!("open workspace directory {prefix:?}"))?,
+            Some(EntryKind::Symlink) => {
+                return Err(CliFailure::invalid(format!(
+                    "{path} has a symlink ancestor {prefix}"
+                )));
+            }
+            _ => return Ok(None),
+        };
+        if workspace_walk::has_git_control(&child, prefix)? {
             return Err(CliFailure::invalid(format!(
-                "{path} is inside the nested Git repository {ancestor}; Wheat does not track its files"
+                "{path} is inside the nested Git repository {prefix}; Wheat does not track its files"
             )));
         }
+        current = Some(child);
     }
-    Ok(())
+    unreachable!("validated nonempty path")
 }
 
-fn is_nested_repository(root: &Path, path: &str) -> Result<bool> {
-    wheat_git::submodule::has_git_control(&root.join(path))
-        .with_context(|| format!("inspect workspace directory {path:?}"))
+fn is_nested_repository(root: &std::fs::File, path: &str) -> Result<bool> {
+    let mut stats = crate::workspace_files::WorkspaceStats::from_root(root)?;
+    let Some(leaf) = stats.open_leaf(Path::new(path))? else {
+        return Ok(false);
+    };
+    let Some(child) = leaf.open_directory()? else {
+        return Ok(false);
+    };
+    workspace_walk::has_git_control(&child, path)
 }
 
 /// `paths` for a message: the first few, then how many more.

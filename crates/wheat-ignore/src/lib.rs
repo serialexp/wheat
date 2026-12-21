@@ -24,7 +24,7 @@
 //! let mut stack = IgnoreStack::new(global_ref, &[]);
 //!
 //! // Push directory rules during traversal.
-//! // stack.push_directory(workspace_root);
+//! // stack.push_directory(|| workspace_root.to_owned(), read_open_leaf)?;
 //! // let result = stack.is_ignored("target", true);
 //! ```
 

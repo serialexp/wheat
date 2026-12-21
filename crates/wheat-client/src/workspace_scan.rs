@@ -14,10 +14,11 @@ use wheat_store::{
 
 use crate::{
     local::LocalRepository,
+    materialization::WorkspaceLock,
     stat_cache::{Observed, StatCache},
     workspace_files::{
-        FileStamp, SAMPLED_FILE_BYTES, WorkspaceFileError, WorkspaceStats,
-        absent_where_shape_changed, analyze_workspace_file, sample_workspace_file,
+        FileStamp, SAMPLED_FILE_BYTES, WorkspaceFileError, WorkspaceLeaf, WorkspaceStats,
+        absent_where_shape_changed,
     },
     workspace_metadata::WorkspaceMetadata,
 };
@@ -99,17 +100,37 @@ pub fn scan(
     filter: &TreePathFilter,
     ids: ContentIds,
 ) -> Result<WorkspaceScan> {
-    let lock = crate::materialization::WorkspaceLock::acquire(workspace_root)?;
+    let lock = WorkspaceLock::acquire(workspace_root)?;
+    scan_recover_locked(
+        workspace_root,
+        &lock,
+        repository,
+        workspace,
+        max_inline_text_bytes,
+        filter,
+        ids,
+    )
+}
+
+pub(crate) fn scan_recover_locked(
+    workspace_root: &Path,
+    lock: &WorkspaceLock,
+    repository: &LocalRepository,
+    workspace: &WorkspaceMetadata,
+    max_inline_text_bytes: usize,
+    filter: &TreePathFilter,
+    ids: ContentIds,
+) -> Result<WorkspaceScan> {
     let runtime = crate::local::runtime()?;
     let mut workspace = workspace.clone();
     runtime.block_on(crate::materialization::recover_locked(
         workspace_root,
-        &lock,
+        lock,
         repository,
         &mut workspace,
     ))?;
     scan_locked(
-        workspace_root,
+        lock,
         repository,
         &workspace,
         max_inline_text_bytes,
@@ -124,7 +145,7 @@ pub fn scan(
 /// again; nor is its baseline when it is unchanged.
 #[tracing::instrument(name = "workspace_scan", level = "debug", skip_all)]
 pub fn scan_locked(
-    workspace_root: &Path,
+    lock: &WorkspaceLock,
     repository: &LocalRepository,
     workspace: &WorkspaceMetadata,
     max_inline_text_bytes: usize,
@@ -177,14 +198,13 @@ pub fn scan_locked(
         Ok::<_, anyhow::Error>((current_label_binding, files))
     })?;
 
-    let mut cache = StatCache::open(workspace_root)?;
+    let mut cache = StatCache::open_in(lock.control())?;
     let mut reads = ScanReads::default();
     let mut changes = Vec::new();
     let mut tracked_paths = std::collections::BTreeSet::new();
     let mut submodule_paths = std::collections::BTreeSet::new();
     let check = tracing::debug_span!("check_tracked_files").entered();
-    let mut stats = WorkspaceStats::new(workspace_root)
-        .with_context(|| format!("open workspace {}", workspace_root.display()))?;
+    let mut stats = WorkspaceStats::from_root(lock.root()).context("retain workspace root")?;
     for file in files {
         tracked_paths.insert(file.path.clone());
         if file.value.kind == FileKind::GitSubmodule {
@@ -194,18 +214,23 @@ pub fn scan_locked(
             continue;
         }
         let path = Path::new(&file.path);
-        let stat = stats.stat(path);
+        let inspect = || format!("inspect tracked workspace path {}", file.path);
+        let leaf = absent_where_shape_changed(stats.open_leaf(path)).with_context(inspect)?;
+        let stat = leaf.as_ref().map_or(Ok(None), WorkspaceLeaf::stat);
         if file.value.kind == FileKind::GitSubmodule
             && matches!(stat, Err(WorkspaceFileError::LeafIsDirectory))
         {
-            changes.extend(scan_submodule(
-                workspace_root,
-                repository,
-                &file.path,
-                file.value,
-                &mut reads,
-            )?);
-            continue;
+            let checkout = leaf
+                .as_ref()
+                .expect("directory was stat'd")
+                .open_directory()
+                .with_context(inspect)?;
+            if let Some(checkout) = checkout {
+                changes.extend(scan_submodule(
+                    &checkout, repository, &file.path, file.value, &mut reads,
+                )?);
+                continue;
+            }
         }
         let stamp = absent_where_shape_changed(stat)
             .with_context(|| format!("inspect tracked workspace path {}", file.path))?;
@@ -244,7 +269,7 @@ pub fn scan_locked(
                 }
             } else if ids == ContentIds::Optional
                 && samples_differ(
-                    workspace_root,
+                    leaf.as_ref().expect("stamp came from the opened leaf"),
                     path,
                     &stamp,
                     &cached_stamp,
@@ -270,13 +295,16 @@ pub fn scan_locked(
             }
         }
         let (baseline, baseline_bytes) = read_baseline(repository, file.value, &mut reads)?;
-        let observed = absent_where_shape_changed(analyze_workspace_file(
-            workspace_root,
-            Path::new(&file.path),
-            MAX_WORKSPACE_FILE_BYTES,
-            max_inline_text_bytes,
-        ))
-        .with_context(|| format!("inspect tracked workspace path {}", file.path))?;
+        let observed = if stamp.is_some() {
+            absent_where_shape_changed(
+                leaf.as_ref()
+                    .expect("stamp came from the opened leaf")
+                    .analyze(MAX_WORKSPACE_FILE_BYTES, max_inline_text_bytes),
+            )
+            .with_context(inspect)?
+        } else {
+            None
+        };
         let Some(observed) = observed else {
             let baseline_commit = submodule_commit(&baseline, &baseline_bytes);
             let baseline_text = inline_text(baseline.text, baseline_bytes, max_inline_text_bytes);
@@ -362,13 +390,13 @@ pub fn scan_locked(
 /// the commit its checkout holds. A directory that is not a checkout yet, or one whose
 /// `HEAD` names no commit, is the submodule left uninitialized: unchanged, as in Git.
 fn scan_submodule(
-    workspace_root: &Path,
+    checkout: &std::fs::File,
     repository: &LocalRepository,
     path: &str,
     baseline: FileValue,
     reads: &mut ScanReads,
 ) -> Result<Option<ScannedChange>> {
-    let Some(commit) = crate::submodules::checkout_commit(workspace_root, path)? else {
+    let Some(commit) = crate::submodules::checkout_commit_in(checkout, path)? else {
         return Ok(None);
     };
     let content = wheat_core::VerifiedContent::new(commit.as_slice()).id();
@@ -439,7 +467,7 @@ fn is_unchanged(cached: &Observed, baseline: FileValue) -> bool {
 /// `stamp`, is shown modified by its length or its samples, which were recorded when
 /// it held the baseline. False when that cannot be told without reading it whole.
 fn samples_differ(
-    root: &Path,
+    leaf: &WorkspaceLeaf<'_>,
     path: &Path,
     stamp: &FileStamp,
     cached_stamp: &FileStamp,
@@ -462,7 +490,8 @@ fn samples_differ(
         return Ok(true);
     }
     reads.files_sampled += 1;
-    let now = sample_workspace_file(root, path, stamp)
+    let now = leaf
+        .sample(stamp)
         .with_context(|| format!("sample tracked workspace path {}", path.display()))?;
     Ok(now.is_some_and(|now| now != samples))
 }
@@ -519,12 +548,12 @@ fn inline_text(text: Option<bool>, bytes: Option<Vec<u8>>, limit: usize) -> Opti
 
 /// Fails when the workspace has tracked edits that weren't captured.
 pub fn ensure_workspace_clean_locked(
-    root: &Path,
+    lock: &WorkspaceLock,
     repository: &LocalRepository,
     workspace: &WorkspaceMetadata,
 ) -> Result<()> {
     let scan = scan_locked(
-        root,
+        lock,
         repository,
         workspace,
         0,

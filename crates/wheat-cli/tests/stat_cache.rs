@@ -250,3 +250,21 @@ fn a_long_file_whose_samples_changed_is_modified_without_reading_it() {
     assert_eq!(changed(&touched), Vec::<&str>::new());
     assert_eq!(counted(touched.reads), reads(1, 1, 1));
 }
+#[cfg(unix)]
+#[test]
+fn redirected_stat_clock_does_not_modify_its_referent() {
+    use std::os::unix::fs::symlink;
+    let (root, config) = workspace(&[("a", b"one\n")]);
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("sentinel");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let clock = root.path().join(".wheat/stat.clock");
+    match fs::remove_file(&clock) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => panic!("remove previous clock: {error}"),
+    }
+    symlink(&sentinel, &clock).unwrap();
+    ok(root.path(), config.path(), &["status"]);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+}

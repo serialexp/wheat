@@ -266,14 +266,23 @@ fn apply_side(
     Ok(())
 }
 
-pub fn preflight_workspaces(store_root: &Path) -> Result<Vec<(PathBuf, WorkspaceMetadata)>> {
+pub(crate) fn preflight_workspaces(store_root: &Path) -> Result<Vec<(PathBuf, WorkspaceMetadata)>> {
     let store = crate::workspace_metadata::StoreMetadata::read(store_root)?;
     let registry = WorkspaceRegistry::new(store_root, store.store_id)?;
     authenticated_registry(&registry, store_root, store.store_id)?
         .into_iter()
         .map(|pin| {
-            let metadata = WorkspaceMetadata::read(&pin.workspace_path)?;
+            let root = crate::sys::open_directory(&pin.workspace_path)?;
+            let control = crate::sys::open_directory_at(&root, ".wheat")?;
+            let metadata = WorkspaceMetadata::read_from_control(&control, &pin.workspace_path)?;
             authenticate(&metadata, &pin, store_root, store.store_id)?;
+            ensure!(
+                !crate::materialization::journal_exists(&control)?,
+                crate::outcome::CliFailure::stale(format!(
+                    "workspace {} has an unresolved materialization; recover it before squashing",
+                    pin.workspace_path.display()
+                ))
+            );
             Ok((pin.workspace_path, metadata))
         })
         .collect()

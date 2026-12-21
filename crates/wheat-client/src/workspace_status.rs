@@ -7,8 +7,8 @@ use wheat_core::{ViewId, diff_model::DiffDescriptor};
 use crate::{
     discovery::resolve_context,
     local::open,
+    materialization::WorkspaceLock,
     rewrite_transaction::StoreOperationGuard,
-    workspace_metadata::WorkspaceMetadata,
     workspace_scan::{self, ContentIds, WorkspaceScan},
     workspace_walk::{self, UntrackedClassification, WorkspaceWalkResult},
 };
@@ -24,9 +24,11 @@ pub fn read(
     let mut context = resolve_context(workspace, explicit_store)?;
     let local = open(&context.store_root)?;
     let _operation = StoreOperationGuard::acquire(&context.store_root, &local)?;
-    context.workspace = WorkspaceMetadata::read(&context.root)?;
-    let scan = workspace_scan::scan(
+    let lock = WorkspaceLock::acquire(&context.root)?;
+    context.workspace = lock.read_metadata(&context.root)?;
+    let scan = workspace_scan::scan_recover_locked(
         &context.root,
+        &lock,
         &local,
         &context.workspace,
         0,
@@ -38,14 +40,16 @@ pub fn read(
         .as_ref()
         .map(|(content, path)| (content.as_str(), path.clone()));
     let mut ignore_stack = wheat_ignore::stack::IgnoreStack::new(global_ref, &[]);
-    let walk = workspace_walk::walk_workspace(
+    let walk = workspace_walk::walk_below_in(
+        lock.root(),
         &context.root,
         &scan.tracked_paths,
         &scan.submodule_paths,
         &mut ignore_stack,
         workspace_walk::WalkLimits::default(),
+        "",
     )?;
-    Ok(WorkspaceStatus::from_scan(scan, Some(walk)))
+    Ok(WorkspaceStatus::from_scan(scan, walk))
 }
 
 #[derive(Debug, Serialize)]

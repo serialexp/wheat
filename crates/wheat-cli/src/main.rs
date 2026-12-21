@@ -2118,7 +2118,7 @@ fn switch_workspace(
         &mut context.workspace,
     ))?;
     selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
-    ensure_workspace_clean_locked(&context.root, &repository, &context.workspace)?;
+    ensure_workspace_clean_locked(&lock, &repository, &context.workspace)?;
     let (label, resolved) = match to {
         SwitchTo::Label { label, frontier } => {
             let resolved =
@@ -2257,7 +2257,7 @@ fn integrate_workspace(
         &mut context.workspace,
     ))?;
     selection_recovery::recover(&context.root, &lock, &repository, &mut context.workspace)?;
-    ensure_workspace_clean_locked(&context.root, &repository, &context.workspace)?;
+    ensure_workspace_clean_locked(&lock, &repository, &context.workspace)?;
 
     let label = context.workspace.followed_label(command)?.to_owned();
     let listed = runtime.block_on(frontier_service::list(&repository, &label))?;

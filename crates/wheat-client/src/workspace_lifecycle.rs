@@ -18,11 +18,14 @@ use crate::{
     workspace_registry::WorkspaceRegistry,
 };
 
+// Remove transaction debris and caches before detaching the metadata. Keep the
+// lock name until last so ordinary Wheat callers cannot enter during cleanup.
+const TRANSACTIONS: &str = "materialization-transactions";
 const OWNED_CONTROL_ENTRIES: &[&str] = &[
+    TRANSACTIONS,
+    "materialization.json",
     WORKSPACE_METADATA_FILE,
     "workspace.lock",
-    "materialization.json",
-    "materialization-transactions",
 ];
 
 /// A repository `init` created.
@@ -52,9 +55,30 @@ pub enum StoreLocation<'a> {
 pub struct NewStore {
     root: PathBuf,
     /// The `.wheat` directory made to hold an in-workspace store.
-    made_control: Option<PathBuf>,
-    /// Whether [`Self::create`] made `root`, so everything in it is this store's.
-    made_root: bool,
+    made_control: Option<OwnedDirectory>,
+    /// The private store held until the initial operation finishes.
+    made_root: Option<OwnedDirectory>,
+}
+
+struct OwnedDirectory {
+    parent: fs::File,
+    name: std::ffi::OsString,
+    directory: fs::File,
+}
+
+impl OwnedDirectory {
+    fn create(parent: fs::File, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        let directory = sys::make_owned_directory_at(&parent, name, 0o755)?;
+        Ok(Self {
+            parent,
+            name: name.to_owned(),
+            directory,
+        })
+    }
+
+    fn remove(self) -> std::io::Result<()> {
+        wheat_store::remove_staged_directory(&self.parent, &self.name, &self.directory)
+    }
 }
 
 impl NewStore {
@@ -66,23 +90,25 @@ impl NewStore {
             StoreLocation::Explicit(store) => Self {
                 root: store.to_path_buf(),
                 made_control: None,
-                made_root: false,
+                made_root: None,
             },
             StoreLocation::Home => Self {
                 root: crate::discovery::allocate_store_root()?,
                 made_control: None,
-                made_root: false,
+                made_root: None,
             },
             StoreLocation::InWorkspace => {
                 initialize_workspace_directory(workspace_root)?;
                 let control = workspace_root.join(".wheat");
-                fs::create_dir(&control).with_context(|| {
-                    format!("create workspace control directory {}", control.display())
-                })?;
+                let owned =
+                    OwnedDirectory::create(sys::open_directory(workspace_root)?, ".wheat".as_ref())
+                        .with_context(|| {
+                            format!("create workspace control directory {}", control.display())
+                        })?;
                 Self {
                     root: control.join(WORKSPACE_STORE_DIR),
-                    made_control: Some(control),
-                    made_root: false,
+                    made_control: Some(owned),
+                    made_root: None,
                 }
             }
         })
@@ -95,9 +121,23 @@ impl NewStore {
     /// Creates the store's empty directory, refusing one that already exists, which
     /// then belongs to this store until [`Self::keep`].
     pub fn create(&mut self) -> Result<()> {
-        match fs::create_dir(&self.root) {
-            Ok(()) => {
-                self.made_root = true;
+        let name = self
+            .root
+            .file_name()
+            .context("store path has no directory name")?;
+        let parent = match &self.made_control {
+            Some(control) => control.directory.try_clone()?,
+            None => {
+                let parent = self
+                    .root
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                sys::open_directory(parent.unwrap_or_else(|| Path::new(".")))?
+            }
+        };
+        match OwnedDirectory::create(parent, name) {
+            Ok(owned) => {
+                self.made_root = Some(owned);
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -115,18 +155,25 @@ impl NewStore {
     /// The workspace was made: keep the store.
     pub fn keep(mut self) -> PathBuf {
         self.made_control = None;
-        self.made_root = false;
+        self.made_root = None;
         std::mem::take(&mut self.root)
     }
 }
 
 impl Drop for NewStore {
     fn drop(&mut self) {
-        if self.made_root {
-            let _ = fs::remove_dir_all(&self.root);
+        if let Some(root) = self.made_root.take()
+            && let Err(error) = root.remove()
+        {
+            // The root may have been replaced under an in-workspace control
+            // directory. Never fall back to removing it via that directory.
+            tracing::warn!(%error, root = %self.root.display(), "left failed store initialization in place");
+            return;
         }
-        if let Some(control) = self.made_control.take() {
-            let _ = fs::remove_dir_all(control);
+        if let Some(control) = self.made_control.take()
+            && let Err(error) = control.remove()
+        {
+            tracing::warn!(%error, root = %self.root.display(), "left failed workspace initialization in place");
         }
     }
 }
@@ -298,7 +345,7 @@ pub fn unregister(workspace: &Path, explicit_store: Option<&Path>) -> Result<Suc
             && metadata.store.store_id == context.workspace.store.store_id,
         "workspace identity changed before unregister"
     );
-    if holds_store(&context.root) {
+    if sys::entry_kind_at(lock.control(), WORKSPACE_STORE_DIR)?.is_some() {
         return Err(CliFailure::invalid(format!(
             "this workspace keeps its own store in .wheat/{WORKSPACE_STORE_DIR}, which \
              unregistering would delete with the workspace's control directory; delete the \
@@ -321,7 +368,7 @@ pub fn unregister(workspace: &Path, explicit_store: Option<&Path>) -> Result<Suc
     // Remove the authenticated local attachment first. A crash before pin removal leaks a
     // conservative stale pin, which is safe; the inverse ordering could leave a live workspace
     // unpinned and let a future collector reclaim its selected history.
-    remove_control_directory(&context.root, lock.control())?;
+    remove_control_directory(lock.root(), lock.control())?;
     registry.remove(metadata.workspace_id, metadata.registration_token)?;
 
     Success::new(
@@ -337,17 +384,14 @@ pub fn unregister(workspace: &Path, explicit_store: Option<&Path>) -> Result<Suc
     )
 }
 
-/// Whether the workspace at `root` keeps its own store (`--store-in-workspace`).
-fn holds_store(root: &Path) -> bool {
-    root.join(".wheat").join(WORKSPACE_STORE_DIR).exists()
-}
-
 fn ensure_control_directory_owned(control: &fs::File) -> Result<()> {
     for name in sys::read_open_directory(control)? {
         let name = name?.into_string().map_err(|_| {
             anyhow::anyhow!("workspace control directory contains a non-UTF-8 name")
         })?;
-        if !OWNED_CONTROL_ENTRIES.contains(&name.as_str()) {
+        if !OWNED_CONTROL_ENTRIES.contains(&name.as_str())
+            && !crate::stat_cache::is_cache_entry(&name)
+        {
             bail!("workspace control directory contains unknown entry {name}");
         }
         let kind = sys::entry_kind_at(control, &name)?
@@ -356,7 +400,7 @@ fn ensure_control_directory_owned(control: &fs::File) -> Result<()> {
             kind != EntryKind::Symlink,
             "workspace control entry {name} is a symlink"
         );
-        if name == "materialization-transactions" {
+        if name == TRANSACTIONS {
             ensure!(
                 kind == EntryKind::Directory,
                 "materialization transaction path is not a directory"
@@ -376,24 +420,28 @@ fn ensure_control_directory_owned(control: &fs::File) -> Result<()> {
     Ok(())
 }
 
-fn remove_control_directory(root: &Path, control: &fs::File) -> Result<()> {
-    for name in [
-        "materialization-transactions",
-        "materialization.json",
-        WORKSPACE_METADATA_FILE,
-        "workspace.lock",
-    ] {
-        unlink_control_entry(control, name, name == "materialization-transactions")?;
+fn remove_control_directory(root: &fs::File, control: &fs::File) -> Result<()> {
+    let verify = || -> Result<()> {
+        let current = sys::open_directory_at(root, ".wheat")?;
+        ensure!(
+            sys::same_file(&current.metadata()?, &control.metadata()?),
+            "workspace control directory changed during unregister"
+        );
+        Ok(())
+    };
+    verify()?;
+    for name in crate::stat_cache::cache_entries() {
+        unlink_control_entry(control, name, false)?;
     }
-    // The name must still resolve to the directory held by the lock; otherwise a concurrent rename
-    // occurred and removing by path could detach an unrelated replacement.
-    let current = fs::File::open(root.join(".wheat"))?;
-    ensure!(
-        sys::same_file(&current.metadata()?, &control.metadata()?),
-        "workspace control directory changed during unregister"
-    );
-    fs::remove_dir(root.join(".wheat"))?;
-    sys::sync_directory(&fs::File::open(root)?)?;
+    for &name in OWNED_CONTROL_ENTRIES {
+        unlink_control_entry(control, name, name == TRANSACTIONS)?;
+    }
+    // POSIX unlinkat cannot consume an open directory directly. Check the
+    // final name in the held parent; the workspace lock excludes other Wheat
+    // writers, not an unrelated process racing this final name lookup.
+    verify()?;
+    sys::remove_directory_at(root, ".wheat")?;
+    sys::sync_directory(root)?;
     Ok(())
 }
 
@@ -432,6 +480,30 @@ pub fn initialize_workspace_directory(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unregister_refuses_a_replaced_control_entry_without_touching_either_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join(".wheat");
+        let moved = tmp.path().join("original-control");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join(WORKSPACE_METADATA_FILE), b"original").unwrap();
+        let root = sys::open_directory(tmp.path()).unwrap();
+        let control = sys::open_directory_at(&root, ".wheat").unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join(WORKSPACE_METADATA_FILE), b"replacement").unwrap();
+        assert!(remove_control_directory(&root, &control).is_err());
+        assert_eq!(
+            fs::read(original.join(WORKSPACE_METADATA_FILE)).unwrap(),
+            b"replacement"
+        );
+        assert_eq!(
+            fs::read(moved.join(WORKSPACE_METADATA_FILE)).unwrap(),
+            b"original"
+        );
+    }
+
     #[test]
     fn a_new_store_dropped_before_keep_removes_what_it_created() {
         let temporary = tempfile::tempdir().unwrap();
@@ -457,6 +529,21 @@ mod tests {
         );
         drop(store);
         assert_eq!(fs::read(root.join("someone-elses")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_new_store_drop_does_not_remove_a_replacement_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("store");
+        let moved = temporary.path().join("moved");
+        let mut store = NewStore::place(temporary.path(), StoreLocation::Explicit(&root)).unwrap();
+        store.create().unwrap();
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("outside"), b"keep").unwrap();
+        drop(store);
+        assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep");
+        assert!(moved.is_dir());
     }
 
     #[test]

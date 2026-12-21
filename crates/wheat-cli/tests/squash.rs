@@ -658,3 +658,26 @@ async fn squash_stops_at_a_checkpoint_another_workspace_holds() {
     ok(wheat(&workspace, &config, &["validate"]));
     ok(wheat(&second, &config, &["status"]));
 }
+
+#[test]
+fn squash_refuses_a_dangling_journal_in_a_registered_workspace() {
+    let (_temp, workspace, config) = setup();
+    three_checkpoints(&workspace, &config);
+    let second = workspace.with_file_name("second");
+    ok(wheat(
+        &workspace,
+        &config,
+        &[
+            "clone",
+            workspace.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    ));
+    let journal = second.join(".wheat/materialization.json");
+    std::os::unix::fs::symlink("not-a-journal", &journal).unwrap();
+    let output = wheat(&workspace, &config, &["change", "squash"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unresolved materialization"), "{stderr}");
+    assert!(journal.is_symlink());
+}

@@ -5,7 +5,7 @@
 //! ones, and within a single file the last matching line wins. Negation
 //! patterns (`!`) re-include previously excluded paths.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::pattern::{IgnorePattern, parse_ignore_file};
 
@@ -121,20 +121,29 @@ impl IgnoreStack {
     /// Looks for `.wheatignore` first; falls back to `.gitignore` if no
     /// `.wheatignore` exists. Records the fallback for diagnostics.
     ///
-    /// `dir_path` is the absolute filesystem path of the directory.
-    pub fn push_directory(&mut self, dir_path: &Path) {
-        self.current_depth += 1;
-
-        let wheatignore = dir_path.join(".wheatignore");
-        let gitignore = dir_path.join(".gitignore");
-
-        let (content, source) = if let Ok(content) = std::fs::read_to_string(&wheatignore) {
-            (content, IgnoreSource::Wheatignore(wheatignore))
-        } else if let Ok(content) = std::fs::read_to_string(&gitignore) {
+    /// `dir_path` is used only for diagnostics. `read` must read the named leaf
+    /// from the directory being entered and return `None` only when it is absent.
+    /// A read failure leaves the stack unchanged.
+    pub fn push_directory<E>(
+        &mut self,
+        dir_path: impl FnOnce() -> PathBuf,
+        mut read: impl FnMut(&str) -> Result<Option<String>, E>,
+    ) -> Result<(), E> {
+        let source = if let Some(content) = read(".wheatignore")? {
+            Some((
+                content,
+                IgnoreSource::Wheatignore(dir_path().join(".wheatignore")),
+            ))
+        } else if let Some(content) = read(".gitignore")? {
+            let gitignore = dir_path().join(".gitignore");
             self.gitignore_fallbacks.push(gitignore.clone());
-            (content, IgnoreSource::GitignoreFallback(gitignore))
+            Some((content, IgnoreSource::GitignoreFallback(gitignore)))
         } else {
-            return; // No ignore file in this directory.
+            None
+        };
+        self.current_depth += 1;
+        let Some((content, source)) = source else {
+            return Ok(());
         };
 
         let patterns = parse_ignore_file(&content, self.layers.len());
@@ -145,6 +154,7 @@ impl IgnoreStack {
                 depth: self.current_depth,
             });
         }
+        Ok(())
     }
 
     /// Pop all layers for the most recently pushed directory.
@@ -201,6 +211,37 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    fn push_directory(stack: &mut IgnoreStack, path: &std::path::Path) {
+        stack
+            .push_directory(
+                || path.to_owned(),
+                |name| match std::fs::read_to_string(path.join(name)) {
+                    Ok(content) => Ok(Some(content)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error),
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_push_leaves_the_parent_layer_active() {
+        let mut stack = make_stack(&[]);
+        stack
+            .push_directory(PathBuf::new, |_| Ok::<_, ()>(Some("*.tmp".to_owned())))
+            .unwrap();
+        assert_eq!(
+            stack.push_directory(PathBuf::new, |name| {
+                assert_eq!(name, ".wheatignore");
+                Err("unreadable")
+            }),
+            Err("unreadable")
+        );
+        assert!(stack.is_ignored("tmp/file.tmp", false).is_ignored());
+        stack.pop_directory();
+        assert!(!stack.is_ignored("tmp/file.tmp", false).is_ignored());
+    }
+
     fn make_stack(excludes: &[String]) -> IgnoreStack {
         IgnoreStack::new(None, excludes)
     }
@@ -248,7 +289,7 @@ mod tests {
         fs::write(root.join(".wheatignore"), "*.log\n").unwrap();
 
         let mut stack = make_stack(&[]);
-        stack.push_directory(root);
+        push_directory(&mut stack, root);
 
         assert!(stack.is_ignored("debug.log", false).is_ignored());
         assert!(!stack.is_ignored("main.rs", false).is_ignored());
@@ -267,7 +308,7 @@ mod tests {
         fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
 
         let mut stack = make_stack(&[]);
-        stack.push_directory(root);
+        push_directory(&mut stack, root);
 
         assert!(stack.is_ignored("target", true).is_ignored());
         assert!(stack.is_ignored("node_modules", true).is_ignored());
@@ -285,7 +326,7 @@ mod tests {
         fs::write(root.join(".wheatignore"), "*.tmp\n").unwrap();
 
         let mut stack = make_stack(&[]);
-        stack.push_directory(root);
+        push_directory(&mut stack, root);
 
         assert!(!stack.is_ignored("debug.log", false).is_ignored());
         assert!(stack.is_ignored("scratch.tmp", false).is_ignored());
@@ -305,10 +346,10 @@ mod tests {
         fs::write(sub.join(".wheatignore"), "!important.txt\n").unwrap();
 
         let mut stack = make_stack(&[]);
-        stack.push_directory(root);
+        push_directory(&mut stack, root);
         assert!(stack.is_ignored("sub/important.txt", false).is_ignored());
 
-        stack.push_directory(&sub);
+        push_directory(&mut stack, &sub);
         // The nested file negates *.txt for important.txt.
         assert!(matches!(
             stack.is_ignored("sub/important.txt", false),
@@ -326,7 +367,7 @@ mod tests {
         fs::write(root.join(".wheatignore"), "*.txt\n!README.txt\n").unwrap();
 
         let mut stack = make_stack(&[]);
-        stack.push_directory(root);
+        push_directory(&mut stack, root);
 
         assert!(stack.is_ignored("notes.txt", false).is_ignored());
         assert!(matches!(

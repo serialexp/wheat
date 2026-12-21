@@ -13,15 +13,19 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    io::Write as _,
+    fs::File,
+    io::{self, Write as _},
     path::Path,
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, ffi, params};
 use wheat_core::{ContentId, FileKind};
 
-use crate::workspace_files::{FileSamples, FileStamp};
+use crate::{
+    sys,
+    workspace_files::{FileSamples, FileStamp},
+};
 
 const SCHEMA_VERSION: i64 = 1;
 const SCHEMA: &str = include_str!("stat_cache_sql/schema.sql");
@@ -34,6 +38,20 @@ const DELETE: &str = include_str!("stat_cache_sql/delete.sql");
 pub(crate) const STAT_CACHE_FILE: &str = "stat.sqlite";
 /// The file whose mtime gives the filesystem's time at the start of a read.
 const CLOCK_FILE: &str = "stat.clock";
+const DB_FILES: [&str; 4] = [
+    STAT_CACHE_FILE,
+    "stat.sqlite-wal",
+    "stat.sqlite-shm",
+    "stat.sqlite-journal",
+];
+pub(crate) fn cache_entries() -> impl Iterator<Item = &'static str> {
+    [CLOCK_FILE].into_iter().chain(DB_FILES)
+}
+
+pub(crate) fn is_cache_entry(name: &str) -> bool {
+    cache_entries().any(|entry| entry == name)
+}
+
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What status found in a leaf.
@@ -52,6 +70,8 @@ pub(crate) struct Observed {
 /// written by [`StatCache::finish`].
 pub(crate) struct StatCache {
     connection: Connection,
+    control: File,
+    parent: std::path::PathBuf,
     /// The filesystem's time when the read started, in nanoseconds.
     clock_ns: i64,
     entries: HashMap<String, (FileStamp, Observed)>,
@@ -59,35 +79,35 @@ pub(crate) struct StatCache {
 }
 
 impl StatCache {
-    /// Opens the cache of the workspace at `root`, creating it when missing, loads its
-    /// entries, and takes the filesystem's time for the read about to start.
+    /// Open from the control directory held by the workspace operation.
     #[tracing::instrument(name = "stat_cache_open", level = "debug", skip_all)]
-    pub(crate) fn open(root: &Path) -> Result<Self> {
-        let control = root.join(".wheat");
-        let path = control.join(STAT_CACHE_FILE);
-        let opened = connect(&path).and_then(|connection| {
+    pub(crate) fn open_in(control: &File) -> Result<Self> {
+        let parent = sys::verified_path::verified_directory(control)?;
+        let opened = connect(control, &parent).and_then(|connection| {
             let entries = load(&connection)?;
             Ok((connection, entries))
         });
         let (connection, entries) = match opened {
             Ok(opened) => opened,
-            Err(_) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut file = path.as_os_str().to_owned();
-                    file.push(suffix);
-                    match std::fs::remove_file(&file) {
+            Err(error) if corrupt(&error) => {
+                sys::verified_path::verify_directory(control, &parent)?;
+                for name in DB_FILES {
+                    match sys::remove_file_at(control, name) {
                         Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error).context("cannot reset the stat cache"),
                     }
                 }
-                let connection = connect(&path).context("cannot open the stat cache")?;
+                let connection = connect(control, &parent).context("cannot open the stat cache")?;
                 (connection, HashMap::new())
             }
+            Err(error) => return Err(error).context("cannot open the stat cache"),
         };
         Ok(Self {
             connection,
-            clock_ns: filesystem_clock(&control.join(CLOCK_FILE))?,
+            control: control.try_clone()?,
+            parent,
+            clock_ns: filesystem_clock(control).unwrap_or(i64::MIN),
             entries,
             pending: Vec::new(),
         })
@@ -110,6 +130,12 @@ impl StatCache {
     /// other paths are dropped once they outnumber the tracked ones.
     #[tracing::instrument(name = "stat_cache_finish", level = "debug", skip_all)]
     pub(crate) fn finish(mut self, tracked: Option<&BTreeSet<String>>) -> Result<()> {
+        if self.pending.is_empty()
+            && tracked.is_none_or(|tracked| self.entries.len() <= 2 * tracked.len() + 1024)
+        {
+            return Ok(());
+        }
+        sys::verified_path::verify_directory(&self.control, &self.parent)?;
         let transaction = self.connection.transaction()?;
         {
             let mut put = transaction.prepare_cached(PUT)?;
@@ -192,8 +218,71 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Option<(FileStamp, Observed)>> {
     )))
 }
 
-fn connect(path: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open(path)?;
+fn corrupt(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+fn connect(control: &File, parent: &Path) -> Result<Connection> {
+    // The stock SQLite VFS needs a pathname for the main database and sidecars.
+    // Open/check the main entry through the held directory first. Check existing
+    // sidecars through that same directory. The private control namespace must
+    // remain under cooperative control while SQLite uses it: these checks do
+    // not promise protection against concurrent ABA substitution by non-Wheat
+    // writers during VFS calls.
+    let expected = sys::open_file_at(control, STAT_CACHE_FILE, sys::OpenFile::LOCK)?;
+    anyhow::ensure!(
+        sys::verified_path::single_link(&expected)?,
+        "invalid stat cache file"
+    );
+    for name in &DB_FILES[1..] {
+        match sys::open_file_at(control, name, sys::OpenFile::READ) {
+            Ok(file) => anyhow::ensure!(
+                sys::verified_path::single_link(&file)?,
+                "invalid stat cache sidecar {name}"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error).with_context(|| format!("open stat cache sidecar {name}"));
+            }
+        }
+    }
+    sys::verified_path::verify_directory(control, parent)?;
+    let connection = Connection::open_with_flags(
+        parent.join(STAT_CACHE_FILE),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    sys::verified_path::verify_directory(control, parent)?;
+    let current = sys::open_file_at(control, STAT_CACHE_FILE, sys::OpenFile::READ)?;
+    anyhow::ensure!(
+        sys::same_file(&expected.metadata()?, &current.metadata()?),
+        "stat cache file changed during open"
+    );
+    let mut moved: std::ffi::c_int = 1;
+    // SAFETY: the connection is held and used on this thread; HAS_MOVED takes
+    // a pointer to a writable int and does not retain it.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            connection.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::from_mut(&mut moved).cast(),
+        )
+    };
+    anyhow::ensure!(
+        rc == ffi::SQLITE_OK && moved == 0,
+        "SQLite opened a displaced stat cache file"
+    );
+    // Close our main-file descriptors before executing SQL: POSIX close can
+    // release process-wide advisory locks on the inode.
+    drop(current);
+    drop(expected);
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -206,19 +295,16 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// The filesystem's time now, in nanoseconds: the mtime a write to `path` gets. It
-/// comes from the same clock as the workspace files' mtimes, which the process's
-/// clock need not agree with (a network filesystem's server sets them).
-fn filesystem_clock(path: &Path) -> Result<i64> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .context("cannot write the stat cache's clock")?;
+/// File mtimes and the cache clock come from the same filesystem. If the clock
+/// cannot be written safely, callers don't record results from this scan.
+fn filesystem_clock(control: &File) -> Result<i64> {
+    let mut file = sys::open_file_at(control, CLOCK_FILE, sys::OpenFile::LOCK)?;
+    anyhow::ensure!(
+        sys::verified_path::single_link(&file)?,
+        "invalid stat cache clock"
+    );
     file.write_all(b"stat cache clock\n")?;
-    let modified = file.metadata()?;
-    Ok(mtime_ns(&modified))
+    Ok(mtime_ns(&file.metadata()?))
 }
 
 #[cfg(unix)]
@@ -249,5 +335,42 @@ fn kind_of(code: i64) -> Option<FileKind> {
         2 => Some(FileKind::Symlink),
         3 => Some(FileKind::GitSubmodule),
         _ => None,
+    }
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn cache_remains_with_the_opened_control_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let control = temp.path().join(".wheat");
+        let moved = temp.path().join("original");
+        fs::create_dir(&control).unwrap();
+        let opened = sys::open_directory(&control).unwrap();
+        fs::rename(&control, &moved).unwrap();
+        fs::create_dir(&control).unwrap();
+        StatCache::open_in(&opened).unwrap().finish(None).unwrap();
+        assert!(moved.join(STAT_CACHE_FILE).is_file());
+        assert!(fs::read_dir(control).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn redirected_database_and_sidecars_are_not_opened_or_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let control = temp.path().join(".wheat");
+        fs::create_dir(&control).unwrap();
+        let opened = sys::open_directory(&control).unwrap();
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"keep me").unwrap();
+        for name in DB_FILES {
+            let link = control.join(name);
+            symlink(&outside, &link).unwrap();
+            assert!(StatCache::open_in(&opened).is_err(), "accepted {name}");
+            assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+            assert!(link.is_symlink(), "removed redirected {name}");
+            fs::remove_file(link).unwrap();
+        }
     }
 }

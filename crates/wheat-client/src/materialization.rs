@@ -648,7 +648,7 @@ impl WorkspaceLock {
         WorkspaceMetadata::read_from_control(self.control(), root)
     }
 
-    fn root(&self) -> &File {
+    pub(crate) fn root(&self) -> &File {
         &self.root
     }
 
@@ -2726,7 +2726,7 @@ fn decode_progress_record(
     Ok(fields)
 }
 
-fn journal_exists(control: &File) -> Result<bool> {
+pub(crate) fn journal_exists(control: &File) -> Result<bool> {
     leaf_exists(control, JOURNAL_NAME)
 }
 

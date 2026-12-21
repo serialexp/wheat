@@ -284,13 +284,6 @@ async fn plan<O: ImmutableObjectStore>(
                 root.display()
             ))
         );
-        ensure!(
-            !root.join(".wheat/materialization.json").exists(),
-            CliFailure::stale(format!(
-                "workspace {} has an unresolved materialization; recover it before squashing",
-                root.display()
-            ))
-        );
         roots.insert(metadata.basis);
         roots.insert(metadata.observed_label_binding);
         roots.extend(metadata.selected_frontier);

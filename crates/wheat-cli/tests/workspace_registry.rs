@@ -61,6 +61,8 @@ fn local_clone_reuses_store_lists_workspaces_and_unregister_preserves_files() {
     assert_eq!(rows.iter().filter(|row| row["current"] == true).count(), 1);
     assert!(rows.iter().all(|row| row["status"] == "attached"));
 
+    ok(&first, &stores, &["status"]);
+    assert!(first.join(".wheat/stat.sqlite").is_file());
     ok(&first, &stores, &["workspace", "unregister"]);
     assert!(!first.join(".wheat").exists());
     assert_eq!(

@@ -6,6 +6,8 @@
 
 use std::{fs::File, io};
 
+pub(crate) mod verified_path;
+
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
@@ -449,6 +451,10 @@ mod posix {
     pub fn open_directory_at(directory: &File, name: &str) -> io::Result<File> {
         let mut scratch = [0; 256];
         let name = component_c_string(name, &mut scratch)?;
+        open_directory_component(directory, &name)
+    }
+
+    fn open_directory_component(directory: &File, name: &CStr) -> io::Result<File> {
         owned(unsafe {
             libc::openat(
                 directory.as_raw_fd(),
@@ -456,6 +462,24 @@ mod posix {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         })
+    }
+
+    pub(crate) fn make_owned_directory_at(
+        directory: &File,
+        name: &std::ffi::OsStr,
+        mode: u32,
+    ) -> io::Result<File> {
+        let bytes = name.as_encoded_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name = c_string(bytes)?;
+        check(unsafe {
+            libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), mode as libc::mode_t)
+        })?;
+        // The destination parent is chosen by the caller and assumed to be
+        // under cooperative control during mkdir/open. Never follow a link.
+        open_directory_component(directory, &name)
     }
 
     /// Opens `name` in `directory`. A FIFO does not block the open.
@@ -646,6 +670,30 @@ mod posix {
         Ok(())
     }
 
+    /// Visits UTF-8 names and their no-follow directory bit. Only filesystems
+    /// that omit d_type need a second (descriptor-relative) lookup.
+    pub(crate) fn visit_workspace_directory(
+        directory: &File,
+        mut visit: impl FnMut(&str, bool) -> bool,
+    ) -> io::Result<()> {
+        let mut cursor = DirectoryNames::open(directory)?;
+        while let Some((name, kind)) = cursor.next_entry()? {
+            let Some(name) = name.to_str() else { continue };
+            let is_directory = match kind {
+                libc::DT_DIR => true,
+                libc::DT_UNKNOWN => match entry_kind_at(directory, name)? {
+                    Some(kind) => kind == EntryKind::Directory,
+                    None => continue, // Removed since enumeration.
+                },
+                _ => false,
+            };
+            if !visit(name, is_directory) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     struct DirectoryNames(std::ptr::NonNull<libc::DIR>);
 
     impl DirectoryNames {
@@ -660,6 +708,10 @@ mod posix {
         }
 
         fn next_name(&mut self) -> io::Result<Option<&OsStr>> {
+            Ok(self.next_entry()?.map(|(name, _)| name))
+        }
+
+        fn next_entry(&mut self) -> io::Result<Option<(&OsStr, u8)>> {
             loop {
                 // At EOF readdir returns null without setting errno. An entry
                 // is borrowed from the stream until the next call to readdir.
@@ -680,7 +732,7 @@ mod posix {
                 }
                 let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                 if name != b"." && name != b".." {
-                    return Ok(Some(OsStr::from_bytes(name)));
+                    return Ok(Some((OsStr::from_bytes(name), unsafe { (*entry).d_type })));
                 }
             }
         }
@@ -814,6 +866,14 @@ mod unsupported {
         unsupported()
     }
 
+    pub(crate) fn make_owned_directory_at(
+        _: &File,
+        _: &std::ffi::OsStr,
+        _: u32,
+    ) -> io::Result<File> {
+        unsupported()
+    }
+
     pub fn symlink_at(_target: &[u8], _directory: &File, _name: &str) -> io::Result<()> {
         unsupported()
     }
@@ -836,6 +896,13 @@ mod unsupported {
         _destination: &File,
         _destination_name: &str,
         _how: Rename,
+    ) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub(crate) fn visit_workspace_directory(
+        _directory: &File,
+        _visit: impl FnMut(&str, bool) -> bool,
     ) -> io::Result<()> {
         unsupported()
     }

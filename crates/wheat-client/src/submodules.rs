@@ -5,7 +5,7 @@
 //! Git checkout Wheat never reads files from. Its value is the commit that checkout
 //! holds, so moving the checkout to another commit changes the entry, as in Git.
 
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -22,7 +22,8 @@ use crate::{
     materialization::{self, WorkspaceLock},
     outcome::CliFailure,
     rewrite_transaction::StoreOperationGuard,
-    workspace_files::{WorkspaceFileError, read_workspace_file},
+    sys::{self, verified_path},
+    workspace_files::{WorkspaceFileError, WorkspaceStats},
 };
 
 /// The file that says where each submodule comes from.
@@ -151,7 +152,7 @@ pub fn update(
             .and_then(|bytes| gix::ObjectId::try_from(bytes.as_slice()).ok())
             .with_context(|| format!("submodule entry {path:?} is not a Git commit id"))?;
         let entry = gitmodules.iter().find(|entry| entry.path == path);
-        let action = plan(&context.root, &path, commit, entry, request)?;
+        let action = plan(lock.root(), &path, commit, entry, request)?;
         planned.push(Planned {
             path,
             commit,
@@ -185,7 +186,7 @@ pub fn update(
 
 /// What updating the submodule at `path` does, from the workspace as it is.
 fn plan(
-    root: &Path,
+    root: &File,
     path: &str,
     commit: gix::ObjectId,
     entry: Option<&GitmoduleEntry>,
@@ -196,12 +197,17 @@ fn plan(
     };
     let refuse =
         |why: &str| CliFailure::invalid(format!("refusing to check out submodule {path}: {why}"));
-    match read_workspace_file(root, Path::new(path), 0) {
+    let mut stats = WorkspaceStats::from_root(root)?;
+    let leaf = stats.open_leaf(Path::new(path))?;
+    match leaf.as_ref().map_or(Ok(None), |leaf| leaf.stat()) {
         Ok(None) => {}
         Err(WorkspaceFileError::LeafIsDirectory) => {
-            match checkout_head(&root.join(path))
-                .with_context(|| format!("inspect the submodule checkout at {path}"))?
-            {
+            let directory = leaf
+                .as_ref()
+                .expect("directory was stat'd")
+                .open_directory()?
+                .with_context(|| format!("submodule directory {path} disappeared"))?;
+            match checkout_head_in(&directory, path)? {
                 CheckoutHead::Commit(found) if found == commit => {
                     return Ok(Action::Report(SubmoduleOutcome::Current));
                 }
@@ -216,15 +222,20 @@ fn plan(
                     ));
                 }
                 CheckoutHead::NotACheckout => {
-                    let mut entries = std::fs::read_dir(root.join(path))
+                    let mut entries = sys::read_open_directory(&directory)
                         .with_context(|| format!("list submodule directory {path}"))?;
-                    if entries.next().is_some() {
+                    if entries
+                        .next()
+                        .transpose()
+                        .with_context(|| format!("list submodule directory {path}"))?
+                        .is_some()
+                    {
                         return Err(refuse("its directory is not empty"));
                     }
                 }
             }
         }
-        Ok(Some(_)) | Err(WorkspaceFileError::TooLarge { .. }) => {
+        Ok(Some(_)) => {
             return Err(refuse("a file is in its place"));
         }
         Err(error) => {
@@ -240,12 +251,39 @@ fn plan(
 /// submodule entry holds; `None` when the directory is not a Git checkout or its
 /// `HEAD` names no commit yet, which is the submodule not initialized.
 pub fn checkout_commit(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
-    match checkout_head(&root.join(path))
-        .with_context(|| format!("inspect the submodule checkout at {path}"))?
-    {
+    let mut stats = WorkspaceStats::new(root)?;
+    let Some(leaf) = stats.open_leaf(Path::new(path))? else {
+        return Ok(None);
+    };
+    let Some(directory) = leaf.open_directory()? else {
+        return Ok(None);
+    };
+    checkout_commit_in(&directory, path)
+}
+
+pub(crate) fn checkout_commit_in(directory: &File, path: &str) -> Result<Option<Vec<u8>>> {
+    match checkout_head_in(directory, path)? {
         CheckoutHead::Commit(oid) => Ok(Some(oid.as_bytes().to_vec())),
         CheckoutHead::NotACheckout | CheckoutHead::Unborn => Ok(None),
     }
+}
+
+fn checkout_head_in(directory: &File, display: &str) -> Result<CheckoutHead> {
+    let context = || format!("inspect the submodule checkout at {display}");
+    if sys::entry_kind_at(directory, ".git")
+        .with_context(context)?
+        .is_none()
+    {
+        return Ok(CheckoutHead::NotACheckout);
+    }
+    // gix only accepts a pathname and may re-resolve it during this read-only
+    // operation. Linked gitdirs/commondirs can intentionally point elsewhere.
+    // Check the checkout identity on either side of that API boundary; this
+    // does not sandbox gix or rule out transient replacement during its reads.
+    let path = verified_path::verified_directory(directory).with_context(context)?;
+    let head = checkout_head(&path);
+    verified_path::verify_directory(directory, &path).with_context(context)?;
+    head.with_context(context)
 }
 
 /// A submodule entry's pinned commit as hex, for display.

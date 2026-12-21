@@ -35,6 +35,14 @@ the same commit.
 
 ## Found while adding Git submodules (2026-12-07)
 
+- [ ] **Confine Git subprocess writes during submodule checkout.** Workspace
+  planning opens the submodule parent without following links; the subsequent
+  checkout still hands a pathname to Git. The filesystem source guard checks
+  direct Rust calls, not transitive I/O in that process. Stage the checkout
+  privately and publish it relative to the held workspace parent without
+  replacing an unrecognized entry. Test parent replacement between planning
+  and publication.
+
 - [ ] **Recovering a materialization whose plan dropped satisfied installs.**
   `preflight_materialization` (`crates/wheat-client/src/materialization.rs`) drops the
   installs the workspace already satisfies, and the journal records what is left. But

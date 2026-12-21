@@ -1,6 +1,6 @@
 //! File I/O for loading ignore rules from disk.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Resolve the user-global ignore file path.
 ///
@@ -28,15 +28,4 @@ pub fn read_global_ignore() -> Option<(String, PathBuf)> {
     let path = global_ignore_path()?;
     let content = std::fs::read_to_string(&path).ok()?;
     Some((content, path))
-}
-
-/// Try to read an ignore file at the given path.
-///
-/// Returns `None` if the file does not exist. Propagates other I/O errors.
-pub fn read_ignore_file(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
 }

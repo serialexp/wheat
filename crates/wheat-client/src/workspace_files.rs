@@ -216,6 +216,8 @@ pub fn analyze_workspace_file(
     platform::analyze(root, &components, byte_limit, retain_limit)
 }
 
+pub(crate) use platform::Leaf as WorkspaceLeaf;
+
 /// Stats a workspace's leaves one after another without reading them. The
 /// directories above a leaf stay open for the next one, so leaves in the same
 /// directory cost one stat each: give them in tree order. A directory renamed while
@@ -232,11 +234,26 @@ impl WorkspaceStats {
         })
     }
 
+    pub(crate) fn from_root(root: &File) -> Result<Self, WorkspaceFileError> {
+        Ok(Self {
+            directories: platform::Directories::from_root(root)?,
+        })
+    }
+
+    pub(crate) fn open_leaf(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<WorkspaceLeaf<'_>>, WorkspaceFileError> {
+        self.directories.open_leaf(&validate_path(path)?)
+    }
+
     /// The stamp of the leaf at `path`; `None` when it is missing. A directory or
     /// special file there is refused as [`analyze_workspace_file`] refuses it.
     pub fn stat(&mut self, path: &Path) -> Result<Option<FileStamp>, WorkspaceFileError> {
-        let components = validate_path(path)?;
-        self.directories.stat(&components)
+        match self.open_leaf(path)? {
+            Some(leaf) => leaf.stat(),
+            None => Ok(None),
+        }
     }
 }
 
@@ -561,6 +578,48 @@ mod platform {
         open: Vec<(OsString, File)>,
     }
 
+    enum Parent<'a> {
+        Cached(&'a File),
+        Deep(File),
+    }
+
+    pub(crate) struct Leaf<'a> {
+        parent: Parent<'a>,
+        name: CString,
+    }
+
+    impl Leaf<'_> {
+        fn parent(&self) -> &File {
+            match &self.parent {
+                Parent::Cached(file) => file,
+                Parent::Deep(file) => file,
+            }
+        }
+
+        pub(crate) fn stat(&self) -> Result<Option<FileStamp>, WorkspaceFileError> {
+            stat_at(self.parent(), &self.name)
+        }
+
+        pub(crate) fn analyze(
+            &self,
+            limit: usize,
+            retain_limit: usize,
+        ) -> Result<Option<CanonicalWorkspaceFile>, WorkspaceFileError> {
+            analyze_leaf(self.parent().as_raw_fd(), &self.name, limit, retain_limit)
+        }
+
+        pub(crate) fn sample(
+            &self,
+            stamp: &FileStamp,
+        ) -> Result<Option<FileSamples>, WorkspaceFileError> {
+            sample_at(self.parent(), &self.name, stamp)
+        }
+
+        pub(crate) fn open_directory(&self) -> Result<Option<File>, WorkspaceFileError> {
+            open_directory(self.parent(), OsStr::from_bytes(self.name.as_bytes()))
+        }
+    }
+
     impl Directories {
         pub(super) fn new(root: &Path) -> Result<Self, WorkspaceFileError> {
             Ok(Self {
@@ -569,10 +628,17 @@ mod platform {
             })
         }
 
-        pub(super) fn stat(
+        pub(super) fn from_root(root: &File) -> Result<Self, WorkspaceFileError> {
+            Ok(Self {
+                root: root.try_clone()?,
+                open: Vec::new(),
+            })
+        }
+
+        pub(super) fn open_leaf(
             &mut self,
             components: &[&OsStr],
-        ) -> Result<Option<FileStamp>, WorkspaceFileError> {
+        ) -> Result<Option<Leaf<'_>>, WorkspaceFileError> {
             let (name, parents) = components.split_last().expect("validated nonempty path");
             let kept = self
                 .open
@@ -606,12 +672,14 @@ mod platform {
                 };
                 deep = Some(directory);
             }
-            stat_at(deep.as_ref().unwrap_or(cached), name)
+            Ok(Some(Leaf {
+                parent: deep.map_or(Parent::Cached(cached), Parent::Deep),
+                name: c_name(name)?,
+            }))
         }
     }
 
-    fn stat_at(directory: &File, name: &OsStr) -> Result<Option<FileStamp>, WorkspaceFileError> {
-        let name = c_name(name)?;
+    fn stat_at(directory: &File, name: &CString) -> Result<Option<FileStamp>, WorkspaceFileError> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         if unsafe {
             libc::fstatat(
@@ -646,6 +714,14 @@ mod platform {
             return Ok(None);
         };
         let name = c_name(components.last().expect("validated nonempty path"))?;
+        sample_at(&directory, &name, stamp)
+    }
+
+    fn sample_at(
+        directory: &File,
+        name: &CString,
+        stamp: &FileStamp,
+    ) -> Result<Option<FileSamples>, WorkspaceFileError> {
         let fd = unsafe {
             libc::openat(
                 directory.as_raw_fd(),
@@ -1186,10 +1262,38 @@ mod platform {
             Ok(Self)
         }
 
-        pub(super) fn stat(
+        pub(super) fn from_root(_root: &File) -> Result<Self, WorkspaceFileError> {
+            unsupported()
+        }
+
+        pub(super) fn open_leaf(
             &mut self,
             _components: &[&OsStr],
-        ) -> Result<Option<FileStamp>, WorkspaceFileError> {
+        ) -> Result<Option<Leaf<'_>>, WorkspaceFileError> {
+            unsupported()
+        }
+    }
+
+    pub(crate) struct Leaf<'a>(std::marker::PhantomData<&'a File>);
+
+    impl Leaf<'_> {
+        pub(crate) fn stat(&self) -> Result<Option<FileStamp>, WorkspaceFileError> {
+            unsupported()
+        }
+        pub(crate) fn analyze(
+            &self,
+            _limit: usize,
+            _retain_limit: usize,
+        ) -> Result<Option<CanonicalWorkspaceFile>, WorkspaceFileError> {
+            unsupported()
+        }
+        pub(crate) fn sample(
+            &self,
+            _stamp: &FileStamp,
+        ) -> Result<Option<FileSamples>, WorkspaceFileError> {
+            unsupported()
+        }
+        pub(crate) fn open_directory(&self) -> Result<Option<File>, WorkspaceFileError> {
             unsupported()
         }
     }
@@ -1288,6 +1392,27 @@ mod tests {
         assert!(unsupported(
             observe_workspace_file(root.path(), path, 64).unwrap_err()
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_leaf_analysis_and_samples_keep_the_stat_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("sub");
+        std::fs::create_dir(&original).unwrap();
+        let bytes = vec![0; SAMPLED_FILE_BYTES as usize];
+        std::fs::write(original.join("file"), &bytes).unwrap();
+        let mut stats = WorkspaceStats::new(root.path()).unwrap();
+        let leaf = stats.open_leaf(Path::new("sub/file")).unwrap().unwrap();
+        let stamp = leaf.stat().unwrap().unwrap();
+        std::fs::rename(&original, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("file"), b"replacement").unwrap();
+        let analysis = leaf.analyze(bytes.len(), 0).unwrap().unwrap();
+        assert_eq!(analysis.bytes, bytes.len());
+        assert_eq!(analysis.stamp, Some(stamp));
+        let samples = leaf.sample(&stamp).unwrap().unwrap();
+        assert_eq!(analysis.samples, Some(samples));
     }
 
     #[cfg(unix)]
