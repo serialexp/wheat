@@ -272,12 +272,14 @@ pub(crate) struct Cursor<'a, S, C: Collection> {
 
 /// A post-order, context-aware radix traversal used by repository verification.
 ///
-/// Every node is read through [`Store::read_at`], so its structural constraints are
-/// checked at its actual key position. Callers can prune a subtree only after a
-/// receipt for this exact reconstructed prefix and external validation context.
+/// Children are announced before loading. Pruning requires a completed receipt
+/// for the ID, incoming prefix (including the parent edge), and external context.
+/// Unpruned nodes are shape-checked at the prefix's length; the root is always
+/// checked at construction.
 pub(crate) struct ContextWalk<'a, S, C: Collection> {
     store: Store<'a, S, C>,
     stack: Vec<ContextFrame<C>>,
+    pending: Option<(C::Id, usize)>,
     key: Vec<u8>,
     prefix_len: usize,
 }
@@ -559,6 +561,7 @@ where
                 yielded_value: false,
                 announced: false,
             }],
+            pending: None,
             key: vec![0; C::Key::LEN],
             prefix_len: 0,
         })
@@ -1527,12 +1530,16 @@ fn diff_buckets<C: Collection>(
 }
 
 impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
+    /// The bytes through the incoming edge for the current announcement or completion.
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.key[..self.prefix_len]
     }
 
     /// Skip the subtree announced by the immediately preceding [`ContextWalkStep::Node`].
     pub(crate) fn prune(&mut self) {
+        if self.pending.take().is_some() {
+            return;
+        }
         let frame = self
             .stack
             .last()
@@ -1553,6 +1560,18 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
     }
 
     async fn next_inner(&mut self) -> Result<Option<ContextWalkStep<C>>, Error> {
+        if let Some((id, position)) = self.pending.take() {
+            let node = self.store.read_at(id, position).await?;
+            self.stack.push(ContextFrame {
+                id,
+                node,
+                position,
+                child_index: 0,
+                entry_index: 0,
+                yielded_value: false,
+                announced: true,
+            });
+        }
         loop {
             let Some(frame) = self.stack.last_mut() else {
                 return Ok(None);
@@ -1563,6 +1582,7 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
 
             if !frame.announced {
                 frame.announced = true;
+                self.prefix_len = frame.position;
                 return Ok(Some(ContextWalkStep::Node { id: frame.id }));
             }
             if !frame.yielded_value {
@@ -1586,18 +1606,9 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
                     let id = frame.node.children[frame.child_index].1;
                     frame.child_index += 1;
                     self.key[end] = ce;
-                    let position = end + 1;
-                    let node = self.store.read_at(id, position).await?;
-                    self.stack.push(ContextFrame {
-                        id,
-                        node,
-                        position,
-                        child_index: 0,
-                        entry_index: 0,
-                        yielded_value: false,
-                        announced: false,
-                    });
-                    continue;
+                    self.prefix_len = end + 1;
+                    self.pending = Some((id, self.prefix_len));
+                    return Ok(Some(ContextWalkStep::Node { id }));
                 }
                 (Some(_), Some(_)) => {
                     // Entry first — its discriminating byte < child edge.
@@ -1614,18 +1625,9 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
                     let id = frame.node.children[frame.child_index].1;
                     frame.child_index += 1;
                     self.key[end] = ce;
-                    let position = end + 1;
-                    let node = self.store.read_at(id, position).await?;
-                    self.stack.push(ContextFrame {
-                        id,
-                        node,
-                        position,
-                        child_index: 0,
-                        entry_index: 0,
-                        yielded_value: false,
-                        announced: false,
-                    });
-                    continue;
+                    self.prefix_len = end + 1;
+                    self.pending = Some((id, self.prefix_len));
+                    return Ok(Some(ContextWalkStep::Node { id }));
                 }
                 (None, Some(_)) => {
                     let (suffix, value) = &frame.node.entries[frame.entry_index];
@@ -1639,8 +1641,8 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
                 }
                 (None, None) => {
                     let id = frame.id;
+                    self.prefix_len = frame.position;
                     self.stack.pop();
-                    self.prefix_len = end;
                     return Ok(Some(ContextWalkStep::Complete { id }));
                 }
             }
@@ -2006,6 +2008,95 @@ mod paired_context_tests {
         bytes[0] = first;
         bytes[15] = last;
         ChangeId::from_bytes(bytes)
+    }
+
+    #[tokio::test]
+    async fn context_walk_prunes_only_the_receipted_child_occurrence_before_loading() {
+        use crate::StoredObject;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountsReads(ObjectStoreAdapter, AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl ImmutableObjectStore for CountsReads {
+            async fn get(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.get(id).await
+            }
+            async fn put_if_absent(
+                &self,
+                id: ObjectId,
+                bytes: &[u8],
+            ) -> Result<(), ObjectStoreError> {
+                self.0.put_if_absent(id, bytes).await
+            }
+            async fn exists_many(&self, ids: &[ObjectId]) -> Result<Vec<bool>, ObjectStoreError> {
+                self.0.exists_many(ids).await
+            }
+        }
+
+        let objects = CountsReads(
+            ObjectStoreAdapter::new(Arc::new(InMemory::new()), "context-receipts"),
+            AtomicUsize::new(0),
+        );
+        let store = Store::<_, RevisionCollection>::new(&objects);
+        let value = RevisionId::from_digest([1; 32]);
+        let child = store
+            .write(Node {
+                prefix: vec![0; 14],
+                value: None,
+                children: vec![],
+                entries: vec![(vec![1], value), (vec![2], value), (vec![3], value)],
+            })
+            .await
+            .unwrap();
+        let first = store
+            .write(Node {
+                prefix: vec![],
+                value: None,
+                children: vec![(7, child)],
+                entries: vec![(change(8, 1).as_bytes().to_vec(), value)],
+            })
+            .await
+            .unwrap();
+        let second = store
+            .write(Node {
+                prefix: vec![],
+                value: None,
+                children: vec![(7, child), (9, child)],
+                entries: vec![],
+            })
+            .await
+            .unwrap();
+        let mut walk = store.context_walk(first).await.unwrap();
+        let mut receipt = None;
+        while let Some(step) = walk.next().await.unwrap() {
+            if matches!(step, ContextWalkStep::Complete { id } if id == child) {
+                receipt = Some(walk.prefix().to_vec());
+            }
+        }
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt, [7]);
+
+        objects.1.store(0, Ordering::Relaxed);
+        let mut walk = store.context_walk(second).await.unwrap();
+        let mut seen = Vec::new();
+        while let Some(step) = walk.next().await.unwrap() {
+            match step {
+                ContextWalkStep::Node { id } if id == child && walk.prefix() == receipt => {
+                    walk.prune();
+                    assert_eq!(
+                        objects.1.load(Ordering::Relaxed),
+                        1,
+                        "only the root was loaded"
+                    );
+                }
+                ContextWalkStep::Entry { key, .. } => seen.push(key),
+                _ => {}
+            }
+        }
+        assert_eq!(seen, [change(9, 1), change(9, 2), change(9, 3)]);
+        assert_eq!(objects.1.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
