@@ -257,9 +257,10 @@ impl RepositoriesDirectory {
             .child(OsStr::new(NETWORKS))?
             .child(OsStr::new(&source.network.simple().to_string()))?
             .child(OsStr::new(HEADS))?;
-        heads.mkdir(OsStr::new(&location.repository.simple().to_string()))?;
-        // The head payload API opens the private UUID-named directory by path.
-        network.publications(location.repository).initialize(head)?;
+        let id = location.repository.simple().to_string();
+        heads.mkdir(OsStr::new(&id))?;
+        let repository = heads.child(OsStr::new(&id))?;
+        crate::publication::initialize_unpublished(&repository, OsStr::new(HEAD_FILE), head)?;
         heads.sync()?;
         write_location(lock.parent(), &target_parent, target_repo, location)?;
         Ok(PlacedRepository { location, head })

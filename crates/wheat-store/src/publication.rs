@@ -10,7 +10,10 @@ use wheat_core::{
     StoreRecordError, decode_repository_head, encode_repository_head,
 };
 
-use crate::{Durability, directory_fs::PrivateDirectory};
+use crate::{
+    Durability,
+    directory_fs::{Directory, PrivateDirectory},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepositoryHead {
@@ -253,6 +256,26 @@ impl LocalPublicationStore {
     }
 }
 
+/// Initializes an unpublished, exclusively created repository head directory.
+/// Its name record is not visible yet, so no reader can require a lock or an
+/// atomic replacement. The caller must sync the directory containing this one
+/// before publishing the name record.
+pub(crate) fn initialize_unpublished(
+    directory: &Directory,
+    name: &std::ffi::OsStr,
+    initial: RepositoryHead,
+) -> Result<(), PublicationError> {
+    let bytes =
+        encode_repository_head(&initial.record(Vec::new())).map_err(PublicationError::Encode)?;
+    let mut file = directory.create_file(name)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    directory.sync()?;
+    #[cfg(target_os = "macos")]
+    file.sync_all()?;
+    Ok(())
+}
+
 impl PublicationStore for LocalPublicationStore {
     fn read(&self) -> Result<RepositoryHead, PublicationError> {
         self.with_lock(|| self.read_unlocked())
@@ -286,6 +309,30 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unpublished_head_is_initialized_only_in_the_held_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let nominal = temp.path().join("repo");
+        let moved = temp.path().join("moved");
+        fs::create_dir(&nominal).unwrap();
+        let directory = Directory::open(&nominal).unwrap();
+        fs::rename(&nominal, &moved).unwrap();
+        fs::create_dir(&nominal).unwrap();
+        let name = std::ffi::OsStr::new("repository.head");
+        initialize_unpublished(&directory, name, head(0)).unwrap();
+        assert_eq!(
+            LocalPublicationStore::new(moved.join(name)).read().unwrap(),
+            head(0)
+        );
+        assert!(!nominal.join(name).exists());
+        assert!(initialize_unpublished(&directory, name, head(1)).is_err());
+        assert_eq!(
+            LocalPublicationStore::new(moved.join(name)).read().unwrap(),
+            head(0)
+        );
+    }
 
     fn head(generation: u64) -> RepositoryHead {
         RepositoryHead {
