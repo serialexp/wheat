@@ -1263,3 +1263,32 @@ async fn a_change_missing_from_the_change_map_is_refused() {
         Err(ExportError::UnknownChange(change)) if change == ChangeId::from_bytes([2; 16])
     ));
 }
+
+#[test]
+fn export_dedup_reports_a_pack_index_failure_instead_of_writing_a_duplicate() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = gix::init_bare(directory.path()).unwrap();
+    let pack = repo.objects.store_ref().path().join("pack");
+    let index = pack.join("pack-fixture.idx");
+    fs::write(&index, b"invalid index").unwrap();
+    fs::write(index.with_extension("pack"), b"not read").unwrap();
+    let commit = gix::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
+    let annotation = LabelAnnotation {
+        message: "Release".into(),
+        tagger: Actor {
+            name: "A".into(),
+            email: "a@example.com".into(),
+        },
+        tagged_at: Timestamp::default(),
+    };
+
+    let error = write_tag(&repo, commit, "v1", &annotation).unwrap_err();
+    assert!(matches!(error, ExportError::Git(message) if message.contains("pack-fixture.idx")));
+
+    fs::remove_file(index).unwrap();
+    let tag = write_tag(&repo, commit, "v1", &annotation).unwrap();
+    assert_eq!(repo.find_tag(tag).unwrap().id, tag);
+    assert_eq!(write_tag(&repo, commit, "v1", &annotation).unwrap(), tag);
+}

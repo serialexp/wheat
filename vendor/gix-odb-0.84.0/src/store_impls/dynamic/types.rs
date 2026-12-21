@@ -155,6 +155,10 @@ impl<T: Clone> OnDiskFile<T> {
         matches!(self.state, OnDiskFileState::Loaded(_) | OnDiskFileState::Garbage(_))
     }
 
+    fn is_missing(&self) -> bool {
+        matches!(self.state, OnDiskFileState::Missing)
+    }
+
     /// Return true if we are to be collected as garbage
     pub fn is_disposable(&self) -> bool {
         matches!(self.state, OnDiskFileState::Garbage(_) | OnDiskFileState::Missing)
@@ -296,6 +300,13 @@ impl IndexAndPacks {
         match self {
             Self::Index(bundle) => bundle.index.is_loaded(),
             Self::MultiIndex(bundle) => bundle.multi_index.is_loaded(),
+        }
+    }
+
+    pub(crate) fn index_is_missing(&self) -> bool {
+        match self {
+            Self::Index(bundle) => bundle.index.is_missing(),
+            Self::MultiIndex(bundle) => bundle.multi_index.is_missing(),
         }
     }
 

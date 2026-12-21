@@ -173,6 +173,8 @@ pub struct Store {
     alloc_limit_bytes: Option<usize>,
     /// The compression level to use when writing loose objects.
     loose_compression: gix_zlib::Compression,
+    #[cfg(test)]
+    after_missing_index: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Create a new cached handle to the object store with support for additional options.

@@ -162,9 +162,10 @@ where
             }
 
             for lodb in snapshot.loose_dbs.iter() {
-                // TODO: remove this double-lookup once the borrow checker allows it.
-                if lodb.contains(id) {
-                    return lodb.try_header(id).map(|opt| opt.map(Into::into)).map_err(Into::into);
+                if lodb.try_contains(id)?
+                    && let Some(header) = lodb.try_header(id)?
+                {
+                    return Ok(Some(header.into()));
                 }
             }
 

@@ -7,7 +7,7 @@ use crate::store::{handle, load_index};
 pub(crate) mod error {
     use crate::{loose, pack};
 
-    /// Returned by [`Handle::try_find()`][gix_pack::Find::try_find()]
+    /// Returned when finding an object or checking its existence.
     #[derive(thiserror::Error, Debug)]
     #[expect(missing_docs)]
     pub enum Error {
@@ -289,7 +289,7 @@ where
 
             for lodb in snapshot.loose_dbs.iter() {
                 // TODO: remove this double-lookup once the borrow checker allows it.
-                if lodb.contains(id) {
+                if lodb.try_contains(id)? {
                     return lodb
                         .try_find(id, buffer)
                         .map(|obj| obj.map(|obj| (obj, None)))
@@ -310,14 +310,10 @@ where
     pub(crate) fn clear_cache(&self) {
         self.packed_object_count.borrow_mut().take();
     }
-}
-
-impl<S> gix_pack::Find for super::Handle<S>
-where
-    S: Deref<Target = super::Store> + Clone,
-{
-    // TODO: probably make this method fallible, but that would mean its own error type.
-    fn contains(&self, id: &gix_hash::oid) -> bool {
+    /// Check whether `id` is present in a loaded or discoverable pack index or as a loose object file.
+    /// Unlike the bool-only upstream traits, this reports I/O errors rather than treating them as absence.
+    /// Object data is not read or validated.
+    pub fn try_contains(&self, id: &gix_hash::oid) -> Result<bool, Error> {
         let mut snapshot = self.snapshot.borrow_mut();
         loop {
             for (idx, index) in snapshot.indices.iter().enumerate() {
@@ -325,25 +321,34 @@ where
                     if idx != 0 {
                         snapshot.indices.swap(0, idx);
                     }
-                    return true;
+                    return Ok(true);
                 }
             }
 
             for lodb in snapshot.loose_dbs.iter() {
-                if lodb.contains(id) {
-                    return true;
+                if lodb.try_contains(id)? {
+                    return Ok(true);
                 }
             }
 
-            match self.store.load_one_index(self.index_ctx(snapshot.marker)) {
-                Ok(Some(new_snapshot)) => {
+            match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
+                Some(new_snapshot) => {
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }
-                Ok(None) => return false, // nothing more to load, or our refresh mode doesn't allow disk refreshes
-                Err(_) => return false, // something went wrong, nothing we can communicate here with this trait. TODO: Maybe that should change?
+                None => return Ok(false),
             }
         }
+    }
+}
+
+impl<S> gix_pack::Find for super::Handle<S>
+where
+    S: Deref<Target = super::Store> + Clone,
+{
+    fn contains(&self, id: &gix_hash::oid) -> bool {
+        // The upstream trait cannot report errors; use try_contains when absence matters.
+        self.try_contains(id).unwrap_or(false)
     }
 
     fn try_find_cached<'a>(

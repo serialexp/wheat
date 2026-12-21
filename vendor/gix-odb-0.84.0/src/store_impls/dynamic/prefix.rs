@@ -1,7 +1,5 @@
 use std::{collections::HashSet, ops::Deref};
 
-use gix_object::Exists;
-
 use crate::store::{Handle, load_index};
 
 ///
@@ -66,7 +64,7 @@ pub mod disambiguate {
     #[derive(thiserror::Error, Debug)]
     #[expect(missing_docs)]
     pub enum Error {
-        #[error("An error occurred while trying to determine if a full hash contained in the object database")]
+        #[error("An error occurred while checking if a full hash is in the object database: {0}")]
         Contains(#[from] crate::store::find::Error),
         #[error(transparent)]
         Lookup(#[from] super::lookup::Error),
@@ -106,7 +104,7 @@ where
     ) -> Result<Option<gix_hash::Prefix>, disambiguate::Error> {
         let max_hex_len = candidate.id().kind().len_in_hex();
         if candidate.hex_len() == max_hex_len {
-            return Ok(self.exists(candidate.id()).then(|| candidate.to_prefix()));
+            return Ok(self.try_contains(candidate.id())?.then(|| candidate.to_prefix()));
         }
 
         while candidate.hex_len() != max_hex_len {

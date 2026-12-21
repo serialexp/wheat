@@ -704,10 +704,7 @@ fn write_tree<'a, O: ImmutableObjectStore>(
             });
         }
         entries.sort();
-        let oid = git
-            .write_object(&gix::objs::Tree { entries })
-            .map(|id| id.into())
-            .map_err(git_error)?;
+        let oid = write_git_object(git, gix::objs::Tree { entries })?;
         cache.trees.insert(tree_id, oid);
         Ok(oid)
     })
@@ -856,17 +853,18 @@ fn write_commit(
     } else {
         message
     };
-    git.write_object(&gix::objs::Commit {
-        tree,
-        parents: parent.into_iter().collect(),
-        author,
-        committer,
-        encoding: None,
-        message: BString::from(message),
-        extra_headers: Vec::new(),
-    })
-    .map(|id| id.into())
-    .map_err(git_error)
+    write_git_object(
+        git,
+        gix::objs::Commit {
+            tree,
+            parents: parent.into_iter().collect(),
+            author,
+            committer,
+            encoding: None,
+            message: BString::from(message),
+            extra_headers: Vec::new(),
+        },
+    )
 }
 
 /// Write the annotated tag object `name` for `commit` from a label's stored annotation.
@@ -884,16 +882,17 @@ pub fn write_tag(
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    git.write_object(&gix::objs::Tag {
-        target: commit,
-        target_kind: gix::objs::Kind::Commit,
-        name: BString::from(name),
-        tagger: Some(signature(&annotation.tagger, annotation.tagged_at)),
-        message: BString::from(message),
-        signature: None,
-    })
-    .map(|id| id.into())
-    .map_err(git_error)
+    write_git_object(
+        git,
+        gix::objs::Tag {
+            target: commit,
+            target_kind: gix::objs::Kind::Commit,
+            name: BString::from(name),
+            tagger: Some(signature(&annotation.tagger, annotation.tagged_at)),
+            message: BString::from(message),
+            signature: None,
+        },
+    )
 }
 
 fn signature(actor: &Actor, timestamp: Timestamp) -> gix::actor::Signature {
@@ -907,6 +906,32 @@ fn signature(actor: &Actor, timestamp: Timestamp) -> gix::actor::Signature {
     }
 }
 
+/// Match gix's write-side deduplication without its bool-only ODB existence check.
+fn write_git_object(
+    git: &gix::Repository,
+    object: impl gix::objs::WriteTo,
+) -> Result<gix::ObjectId, ExportError> {
+    let mut buf = git.empty_reusable_buffer();
+    object.write_to(&mut *buf).map_err(git_error)?;
+    write_git_object_bytes(git, object.kind(), &buf)
+}
+
+fn write_git_object_bytes(
+    git: &gix::Repository,
+    kind: gix::objs::Kind,
+    bytes: &[u8],
+) -> Result<gix::ObjectId, ExportError> {
+    use gix::objs::Write;
+
+    let id = gix::objs::compute_hash(git.object_hash(), kind, bytes).map_err(git_error)?;
+    if git.objects.try_contains(&id).map_err(git_error)? {
+        return Ok(id);
+    }
+    git.objects
+        .write_buf_with_known_id(kind, bytes, id)
+        .map_err(git_error)
+}
+
 /// Writes `id`, `length` bytes long, to Git as a blob. A blob stored in chunks streams
 /// from the store into the object database a chunk at a time; a shorter one is read
 /// whole, as Git's own writer wants it, and not written again when Git has it.
@@ -918,10 +943,7 @@ fn write_blob(
 ) -> Result<gix::ObjectId, ExportError> {
     if length <= CHUNKED_CONTENT_THRESHOLD {
         let bytes = content.get(id)?;
-        return git
-            .write_object(&gix::objs::Blob { data: bytes })
-            .map(gix::Id::detach)
-            .map_err(git_error);
+        return write_git_object_bytes(git, gix::objs::Kind::Blob, &bytes);
     }
     let mut reader = content.reader(id)?;
     gix::objs::Write::write_stream(&git.objects, gix::objs::Kind::Blob, length, &mut reader)

@@ -2,7 +2,7 @@ use std::{cmp::Ordering, collections::HashSet, io, path::PathBuf};
 
 use crate::store_impls::loose::{HEADER_MAX_SIZE, Store, hash_path};
 
-/// Returned by [`Store::try_find()`]
+/// Returned by [`Store::try_find()`], [`Store::try_header()`] and [`Store::try_contains()`].
 #[derive(thiserror::Error, Debug)]
 #[expect(missing_docs)]
 pub enum Error {
@@ -29,10 +29,25 @@ pub enum Error {
 impl Store {
     const OPEN_OR_MAP_ACTION: &'static str = "open or map";
 
-    /// Returns true if the given id is contained in our repository.
-    pub fn contains(&self, id: &gix_hash::oid) -> bool {
+    /// Check whether `id` has a loose object file, without reading its contents.
+    /// Only a missing path or a non-file at the object path is treated as absence.
+    pub fn try_contains(&self, id: &gix_hash::oid) -> Result<bool, Error> {
         debug_assert_eq!(self.object_hash, id.kind());
-        hash_path(id, self.path.clone()).is_file()
+        let path = hash_path(id, self.path.clone());
+        match path.metadata() {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(Error::Io {
+                source,
+                action: "inspect",
+                path,
+            }),
+        }
+    }
+
+    /// Best-effort existence check. Use [`Self::try_contains()`] to distinguish an I/O error from absence.
+    pub fn contains(&self, id: &gix_hash::oid) -> bool {
+        self.try_contains(id).unwrap_or(false)
     }
 
     /// Given a `prefix`, find an object that matches it uniquely within this loose object

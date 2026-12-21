@@ -139,7 +139,16 @@ impl super::Store {
                 .expect("current index refers to a populated slot");
             let loaded = match files.load_index(self.object_hash, self.alloc_limit_bytes) {
                 Ok(()) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    #[cfg(test)]
+                    {
+                        let on_missing = self.after_missing_index.lock().take();
+                        if let Some(on_missing) = on_missing {
+                            on_missing();
+                        }
+                    }
+                    false
+                }
                 Err(source) => {
                     return Err(Error::OpenIndex {
                         path: files.index_path().into(),
@@ -231,9 +240,10 @@ impl super::Store {
         let mut idx_by_index_path: BTreeMap<_, _> = index
             .slot_indices
             .iter()
-            .filter_map(|&idx| {
+            .enumerate()
+            .filter_map(|(position, &idx)| {
                 let f = &self.files[idx];
-                Option::as_ref(&f.files.load()).map(|f| (f.index_path().to_owned(), idx))
+                Option::as_ref(&f.files.load()).map(|f| (f.index_path().to_owned(), (idx, position)))
             })
             .collect();
 
@@ -246,9 +256,10 @@ impl super::Store {
 
         // Figure out this number based on what we see while handling the existing indices
         let mut num_loaded_indices = 0;
+        let mut rearmed_index = false;
         for (index_info, mtime) in indices_by_modification_time.into_iter().map(|(a, b, _)| (a, b)) {
             match idx_by_index_path.remove(index_info.path()) {
-                Some(slot_idx) => {
+                Some((slot_idx, position)) => {
                     let slot = &self.files[slot_idx];
                     let files_guard = slot.files.load();
                     let files =
@@ -266,7 +277,14 @@ impl super::Store {
                         // packs and indices are immutable, so no need to check modification times. Unchanged multi-pack indices also
                         // are handled like this just to be sure they are in the desired state. For these, the only way this could happen
                         // is if somebody deletes and then puts back
-                        if Self::assure_slot_matches_index(&write, slot, index_info, mtime, index.generation) {
+                        if files.index_is_missing() {
+                            // Rewind the old cursor as we rearm the slot, even if
+                            // refresh later fails to allocate a new inventory.
+                            // A changed slot map starts with a fresh cursor.
+                            index.next_index_to_load.fetch_min(position, Ordering::Relaxed);
+                            rearmed_index = true;
+                        }
+                        if Self::assure_slot_matches_index(&write, slot, index_info, index.generation) {
                             num_loaded_indices += 1;
                         }
                         new_slot_map_indices.push(slot_idx);
@@ -284,7 +302,7 @@ impl super::Store {
             .map_or(0, |idx| (idx + 1) % self.files.len());
         let mut num_indices_checked = 0;
         let mut needs_generation_change = false;
-        let mut slot_indices_to_remove: Vec<_> = idx_by_index_path.into_values().collect();
+        let mut slot_indices_to_remove: Vec<_> = idx_by_index_path.into_values().map(|(idx, _)| idx).collect();
         while let Some((mut index_info, mtime, move_from_slot_idx)) = index_paths_to_add.pop_front() {
             'increment_slot_index: loop {
                 if num_indices_checked == self.files.len() {
@@ -415,15 +433,13 @@ impl super::Store {
         }
 
         let new_index = self.index.load();
-        Ok(if index.state_id() == new_index.state_id() {
-            // there was no change, and nothing was loaded in the meantime, reflect that in the return value to not get into loops.
-            None
-        } else {
-            if load_new_index {
-                self.load_next_index(&write, &new_index)?;
-            }
-            Some(self.collect_snapshot())
-        })
+        let inventory_changed = !Arc::ptr_eq(&index, &new_index);
+        let loaded = load_new_index
+            && (inventory_changed || rearmed_index)
+            && self.load_next_index(&write, &new_index)?;
+        // If a rearmed index disappeared again, don't refresh indefinitely in
+        // this lookup: return None unless we made actual progress.
+        Ok((inventory_changed || loaded).then(|| self.collect_snapshot()))
     }
 
     pub(crate) fn collect_indices_and_mtime_sorted_by_size(
@@ -591,7 +607,6 @@ impl super::Store {
         _lock: &parking_lot::MutexGuard<'_, ()>,
         slot: &MutableIndexAndPack,
         index_info: Either,
-        mtime: SystemTime,
         current_generation: Generation,
     ) -> bool {
         match Option::as_ref(&slot.files.load()) {
@@ -611,11 +626,9 @@ impl super::Store {
                         .as_mut()
                         .expect("BUG: cannot change from something to nothing, would be race");
                     files_mut.put_back();
-                    debug_assert_eq!(
-                        files_mut.mtime(),
-                        mtime,
-                        "BUG: we can only put back files that didn't obviously change"
-                    );
+                    // A single-pack index can be restored with a new mtime.
+                    // Only a multi-pack index needs to match its old mtime,
+                    // and consolidation has already filtered out changed ones.
                     // Safety: can't race as we hold the lock, must be set before replacing the data.
                     // NOTE that we don't change the generation as it's still the very same index we talk about, it doesn't change
                     // identity.
@@ -728,3 +741,6 @@ impl Ord for Either {
         self.path().cmp(other.path())
     }
 }
+
+#[cfg(all(test, feature = "sha1"))]
+mod tests;
