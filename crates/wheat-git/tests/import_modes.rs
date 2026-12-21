@@ -814,6 +814,92 @@ async fn atomic_import_propagates_git_source_io_and_can_be_retried() {
         .unwrap();
 }
 
+// The target is reachable only through the annotated tag, so lookup on `main`
+// succeeds and cannot produce the error we expect from either importer.
+#[cfg(unix)]
+#[tokio::test]
+async fn annotated_tag_target_io_is_fatal_to_staged_and_direct_import() {
+    use wheat_git::{ImportError, import_repository};
+
+    let history = fixture();
+    let target = git(
+        history.path(),
+        &["commit-tree", "HEAD^{tree}", "-m", "tag target"],
+    );
+    git(
+        history.path(),
+        &["tag", "-a", "release", "-m", "release", &target],
+    );
+    git(
+        history.path(),
+        &["tag", "-a", "noncommit", "-m", "tree tag", "HEAD^{tree}"],
+    );
+    // Packed tags remember the peeled ID; the importer must still look up
+    // that object, even though reading the reference itself succeeds.
+    git(history.path(), &["pack-refs", "--all"]);
+    let target_path = history
+        .path()
+        .join(".git/objects")
+        .join(&target[..2])
+        .join(&target[2..]);
+    let saved = target_path.with_extension("saved");
+    std::fs::rename(&target_path, &saved).unwrap();
+    symlink(target_path.file_name().unwrap(), &target_path).unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let objects = PackedObjectStore::open(root.path().join("storage")).unwrap();
+    let content = objects.content_store();
+    let journal = root.path().join("import.sqlite");
+    let options = StageImportOptions::default();
+    let staged = stage_import(history.path(), &journal, &objects, &content, None, &options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(staged, StagedImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::ELOOP)),
+        "{staged:?}"
+    );
+    assert!(!journal.exists());
+    let direct = import_repository(history.path(), &content).unwrap_err();
+    assert!(
+        matches!(direct, ImportError::GitSourceIo(ref io) if io.source.raw_os_error() == Some(libc::ELOOP)),
+        "{direct:?}"
+    );
+
+    // A genuinely absent object (unlike the loop) can be skipped. Use a
+    // separate journal so restoring the target cannot change its pinned refs.
+    std::fs::remove_file(&target_path).unwrap();
+    let absent_journal = root.path().join("absent.sqlite");
+    let staged = stage_import(
+        history.path(),
+        &absent_journal,
+        &objects,
+        &content,
+        None,
+        &options,
+    )
+    .await
+    .unwrap();
+    assert!(!staged.branches.contains_key("refs/tags/release"));
+    let direct = import_repository(history.path(), &content).unwrap();
+    assert!(!direct.branches.contains_key("refs/tags/release"));
+
+    std::fs::rename(saved, target_path).unwrap();
+    let staged = stage_import(history.path(), &journal, &objects, &content, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.branches["refs/tags/release"].source_oid,
+        oid_bytes(&target)
+    );
+    assert!(!staged.branches.contains_key("refs/tags/noncommit"));
+    let direct = import_repository(history.path(), &content).unwrap();
+    assert_eq!(
+        direct.branches["refs/tags/release"].tip,
+        direct.commits[&oid_bytes(&target)]
+    );
+    assert!(!direct.branches.contains_key("refs/tags/noncommit"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn packed_git_source_does_not_keep_descriptors_per_pack() {
