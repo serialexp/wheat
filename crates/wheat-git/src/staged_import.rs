@@ -222,6 +222,8 @@ pub enum StagedImportError {
     #[error("Git import failed: {0}")]
     Git(String),
     #[error(transparent)]
+    GitSourceIo(#[from] crate::GitSourceIo),
+    #[error(transparent)]
     Content(#[from] ContentStoreError),
     #[error("edit capture failed for Git commit {commit} at {path}: {source}")]
     EditCapture {
@@ -872,7 +874,7 @@ pub(super) fn pinned_refs(
             if out.len() >= max_refs {
                 return Err(StagedImportError::TooManyRefs { limit: max_refs });
             }
-            let mut reference = reference.map_err(git_error_local)?;
+            let mut reference = reference.map_err(|error| git_error_ref(error.as_ref()))?;
             let name = reference
                 .name()
                 .as_bstr()
@@ -884,14 +886,9 @@ pub(super) fn pinned_refs(
             // For annotated tags the OID points at a tag object, not a
             // commit. Try to peel through to the commit; skip if the
             // target is a non-commit (e.g. a tag pointing at a tree).
-            let commit_oid = match git.find_object(oid) {
-                Ok(obj) => match obj.peel_to_kind(gix::object::Kind::Commit) {
-                    Ok(commit) => commit.id,
-                    Err(_) => continue, // skip non-commit targets
-                },
-                Err(_) => continue, // skip unresolvable refs
-            };
-            out.insert(name, commit_oid);
+            if let Some(commit_oid) = crate::ref_commit(git, oid).map_err(git_error_local)? {
+                out.insert(name, commit_oid);
+            }
         }
         Ok(())
     };
@@ -1275,12 +1272,20 @@ fn byte_range(range: std::ops::Range<usize>) -> ByteRange {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn git_error_local(e: impl std::fmt::Display) -> StagedImportError {
-    StagedImportError::Git(e.to_string())
+fn git_error_local(e: impl std::error::Error + 'static) -> StagedImportError {
+    git_error_ref(&e)
+}
+
+fn git_error_ref(e: &(dyn std::error::Error + 'static)) -> StagedImportError {
+    match crate::GitSourceIo::from_error(e) {
+        Some(io) => io.into(),
+        None => StagedImportError::Git(e.to_string()),
+    }
 }
 fn convert_import_error(e: crate::ImportError) -> StagedImportError {
     match e {
         crate::ImportError::InvalidUtf8(x) => StagedImportError::InvalidUtf8(x),
+        crate::ImportError::GitSourceIo(error) => error.into(),
         other => StagedImportError::Git(other.to_string()),
     }
 }

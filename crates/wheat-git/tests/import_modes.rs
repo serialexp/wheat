@@ -60,6 +60,9 @@ fn fixture() -> tempfile::TempDir {
 fn repeated_edit_fixture(commits: usize) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     git(root.path(), &["init", "-b", "main"]);
+    // Keep the long fixture's object layout deterministic across Git versions.
+    git(root.path(), &["config", "maintenance.auto", "false"]);
+    git(root.path(), &["config", "gc.auto", "0"]);
     let mut content = (0..256)
         .map(|line| format!("line {line:04}: unchanged fixture content\n"))
         .collect::<String>();
@@ -704,4 +707,194 @@ async fn atomic_finalization_failure_removes_its_private_stage_and_leaves_no_des
         .filter(|name| name.contains("wheat-stage-") && name.ends_with(".tmp"))
         .collect::<Vec<_>>();
     assert!(leftovers.is_empty(), "private stages remain: {leftovers:?}");
+}
+
+// nextest gives this test its own process: the descriptor limit and the opened
+// /dev/null files must not be shared with other tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_index_lookup_distinguishes_descriptor_pressure_from_absence() {
+    let repo = fixture();
+    git(repo.path(), &["repack", "-ad"]);
+    let packed_id = git(repo.path(), &["rev-parse", "HEAD"]);
+    let packed_id = gix::ObjectId::from_hex(packed_id.as_bytes()).unwrap();
+    // The workspace file is already packed; write a different object to make a
+    // loose lookup initialize the pack inventory without loading its index.
+    std::fs::write(repo.path().join("loose"), b"loose sentinel\n").unwrap();
+    let loose_id = git(repo.path(), &["hash-object", "-w", "loose"]);
+    let loose_id = gix::ObjectId::from_hex(loose_id.as_bytes()).unwrap();
+    let mut git = gix::open(repo.path()).unwrap();
+    git.objects.refresh_never();
+    git.find_blob(loose_id).unwrap();
+
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls receive an initialized rlimit in live storage.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+        0
+    );
+    let low_limit = libc::rlimit {
+        rlim_cur: 64.min(original.rlim_cur),
+        ..original
+    };
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low_limit) },
+        0
+    );
+    let mut held = Vec::new();
+    loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => held.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                break;
+            }
+        }
+    }
+    let under_pressure = git.find_commit(packed_id);
+    drop(held);
+    // SAFETY: restore the previously retrieved limit without changing its hard bound.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+        0
+    );
+    let after_release = git.find_commit(packed_id);
+    let error = under_pressure.unwrap_err();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    loop {
+        let current = cause.expect("packed index should report the original EMFILE");
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            assert_eq!(io.raw_os_error(), Some(libc::EMFILE));
+            break;
+        }
+        cause = current.source();
+    }
+    assert_eq!(after_release.unwrap().id, packed_id);
+    let absent = gix::ObjectId::null(packed_id.kind());
+    assert!(
+        matches!(git.find_object(absent), Err(gix::object::find::existing::Error::NotFound { oid }) if oid == absent)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn atomic_import_propagates_git_source_io_and_can_be_retried() {
+    let history = fixture();
+    git(history.path(), &["repack", "-ad"]);
+    let pack = std::fs::read_dir(history.path().join(".git/objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "pack")
+        })
+        .unwrap();
+    let saved = pack.with_extension("saved");
+    std::fs::rename(&pack, &saved).unwrap();
+    symlink(pack.file_name().unwrap(), &pack).unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("atomic");
+    let error = atomic_import(history.path(), &destination, "refs/heads/main")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AtomicImportError::Stage(StagedImportError::GitSourceIo(ref io))
+        if io.source.raw_os_error() == Some(libc::ELOOP)),
+        "{error:?}"
+    );
+    assert!(!destination.exists());
+
+    std::fs::rename(saved, pack).unwrap();
+    atomic_import(history.path(), &destination, "refs/heads/main")
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_git_source_does_not_keep_descriptors_per_pack() {
+    const PACKS: usize = 48;
+    let history = fixture();
+    git(history.path(), &["repack", "-ad"]);
+    let mut ids = Vec::with_capacity(PACKS);
+    for number in 0..PACKS {
+        std::fs::write(
+            history.path().join("pack-fixture"),
+            format!("blob {number}\n"),
+        )
+        .unwrap();
+        let oid = git(history.path(), &["hash-object", "-w", "pack-fixture"]);
+        let pack_stem = history.path().join(".git/objects/pack/pack");
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(history.path())
+            .arg("pack-objects")
+            .arg(pack_stem)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{oid}").unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::remove_file(
+            history
+                .path()
+                .join(".git/objects")
+                .join(&oid[..2])
+                .join(&oid[2..]),
+        )
+        .unwrap();
+        ids.push(gix::ObjectId::from_hex(oid.as_bytes()).unwrap());
+    }
+
+    let descriptor_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = descriptor_count();
+    let git = gix::open(history.path()).unwrap();
+    for (number, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            git.find_blob(id).unwrap().data,
+            format!("blob {number}\n").as_bytes()
+        );
+        assert_eq!(
+            descriptor_count(),
+            before,
+            "pack {number} retained a descriptor"
+        );
+    }
+    let metrics = git.objects.store_ref().metrics();
+    assert_eq!(metrics.open_reachable_packs, PACKS);
+}
+
+#[test]
+fn packed_lookup_refreshes_after_discovered_index_disappears() {
+    let history = fixture();
+    git(history.path(), &["repack", "-ad"]);
+    let id = git(history.path(), &["rev-parse", "HEAD"]);
+    let id = gix::ObjectId::from_hex(id.as_bytes()).unwrap();
+    let pack_dir = history.path().join(".git/objects/pack");
+    let index = std::fs::read_dir(&pack_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+        .unwrap();
+    let repo = gix::open(history.path()).unwrap();
+    // Populate the inventory, not the mmaps. The first lookup should observe
+    // the removed index and refresh, as it would after Git replaced a pack.
+    let store = repo.objects.store_ref();
+    store.alternate_db_paths().unwrap();
+    assert_eq!(store.metrics().open_reachable_indices, 0);
+    let replacement = pack_dir.join("pack-replacement.idx");
+    std::fs::rename(
+        index.with_extension("pack"),
+        replacement.with_extension("pack"),
+    )
+    .unwrap();
+    std::fs::rename(index, replacement).unwrap();
+    assert_eq!(repo.find_commit(id).unwrap().id, id);
 }

@@ -202,6 +202,8 @@ pub struct ImportResult {
 pub enum ImportError {
     #[error("Git import failed: {0}")]
     Git(String),
+    #[error(transparent)]
+    GitSourceIo(#[from] GitSourceIo),
     #[error("content retention failed")]
     Content(#[from] ContentStoreError),
     #[error("edit capture failed: {0}")]
@@ -425,7 +427,7 @@ fn ref_tips(
                     maximum: limits.max_branches,
                 });
             }
-            let mut reference = reference.map_err(git_error)?;
+            let mut reference = reference.map_err(|error| git_error_ref(error.as_ref()))?;
             let name = reference
                 .name()
                 .as_bstr()
@@ -434,14 +436,9 @@ fn ref_tips(
                 .to_owned();
             let oid = reference.peel_to_id().map_err(git_error)?.detach();
             // Peel through annotated tags to the underlying commit.
-            let commit_oid = match git.find_object(oid) {
-                Ok(obj) => match obj.peel_to_kind(gix::object::Kind::Commit) {
-                    Ok(commit) => commit.id,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
-            out.insert(name, commit_oid);
+            if let Some(commit_oid) = ref_commit(git, oid).map_err(git_error)? {
+                out.insert(name, commit_oid);
+            }
         }
         Ok(())
     };
@@ -818,6 +815,87 @@ fn timestamp(signature: gix::actor::SignatureRef<'_>) -> Result<Timestamp, Impor
     })
 }
 
-fn git_error(error: impl std::fmt::Display) -> ImportError {
-    ImportError::Git(error.to_string())
+/// An operating-system error while reading the Git import source.
+#[derive(Debug, Error)]
+#[error("Git source I/O failed: {context}")]
+pub struct GitSourceIo {
+    context: String,
+    #[source]
+    pub source: std::io::Error,
+}
+
+impl GitSourceIo {
+    /// Describe the Git source operation that failed and retain the original I/O cause.
+    pub fn new(context: String, source: std::io::Error) -> Self {
+        Self { context, source }
+    }
+
+    fn from_error(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let mut cause = Some(error);
+        let mut outer_io = None;
+        while let Some(current) = cause {
+            // gix::open::Error::Io is transparent, so its source() can skip
+            // the io::Error wrapper (and with it, a raw OS error number).
+            let io = match current.downcast_ref::<gix::open::Error>() {
+                Some(gix::open::Error::Io(io)) => Some(io),
+                _ => current.downcast_ref::<std::io::Error>(),
+            };
+            if let Some(io) = io {
+                if io.kind() != std::io::ErrorKind::Other {
+                    outer_io = Some(io);
+                }
+                if let Some(code) = io.raw_os_error() {
+                    return Some(Self::new(
+                        error.to_string(),
+                        std::io::Error::from_raw_os_error(code),
+                    ));
+                }
+                // `io::Error::other` can wrap a typed gitoxide error; look for
+                // its underlying OS error before accepting this wrapper.
+                cause = io
+                    .get_ref()
+                    .map(|inner| inner as &(dyn std::error::Error + 'static));
+            } else {
+                cause = current.source();
+            }
+        }
+        outer_io.map(|io| {
+            Self::new(
+                error.to_string(),
+                std::io::Error::new(io.kind(), io.to_string()),
+            )
+        })
+    }
+}
+
+// A non-commit ref or a genuinely missing object can be skipped. An I/O
+// failure must never silently remove a branch from the pinned snapshot.
+fn ref_commit(
+    git: &gix::Repository,
+    oid: gix::ObjectId,
+) -> Result<Option<gix::ObjectId>, gix::object::peel::to_kind::Error> {
+    use gix::object::{find::existing::Error as FindError, peel::to_kind::Error};
+    let object = match git.find_object(oid) {
+        Ok(object) => object,
+        Err(FindError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match object.peel_to_kind(gix::object::Kind::Commit) {
+        Ok(commit) => Ok(Some(commit.id)),
+        Err(Error::NotFound { .. } | Error::FindExistingObject(FindError::NotFound { .. })) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn git_error(error: impl std::error::Error + 'static) -> ImportError {
+    git_error_ref(&error)
+}
+
+fn git_error_ref(error: &(dyn std::error::Error + 'static)) -> ImportError {
+    match GitSourceIo::from_error(error) {
+        Some(io) => io.into(),
+        None => ImportError::Git(error.to_string()),
+    }
 }

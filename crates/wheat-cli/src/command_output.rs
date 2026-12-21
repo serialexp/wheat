@@ -11,8 +11,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use wheat_core::RepositoryError;
 use wheat_git::{
-    AtomicImportError, ImportError, StagedImportError, bridge::BridgeError, export::ExportError,
-    pull::PullError, push::PushError,
+    AtomicImportError, FinalizeImportError, ImportError, StagedImportError, bridge::BridgeError,
+    export::ExportError, pull::PullError, push::PushError,
 };
 use wheat_store::{
     ContentStoreError, ObjectStoreError, PublicationError, RepositoryMutationError,
@@ -551,6 +551,7 @@ fn classify(error: &Error) -> Classification {
                 ImportError::InvalidUtf8(_) => class("input", "invalid_git_import", false, 2),
                 ImportError::CommitCycle => class("integrity", "corrupt_git_history", false, 6),
                 ImportError::Git(_) => class("input", "invalid_git_repository", false, 2),
+                ImportError::GitSourceIo(_) => class("io", "git_source_io", true, 8),
                 ImportError::Content(_) | ImportError::EditCapture(_) | ImportError::Wheat(_) => {
                     continue;
                 }
@@ -581,6 +582,7 @@ fn classify(error: &Error) -> Classification {
                 }
                 StagedImportError::InvalidUtf8(_) => class("input", "invalid_git_import", false, 2),
                 StagedImportError::Git(_) => class("input", "invalid_git_repository", false, 2),
+                StagedImportError::GitSourceIo(_) => class("io", "git_source_io", true, 8),
                 StagedImportError::TooManyRefs { .. } | StagedImportError::FileTooLarge { .. } => {
                     class("limit", "limit_exceeded", false, 5)
                 }
@@ -603,6 +605,11 @@ fn classify(error: &Error) -> Classification {
                 | StagedImportError::EditCapture { .. }
                 | StagedImportError::Writer(_) => continue,
             };
+        }
+        if let Some(FinalizeImportError::GitSourceIo(_)) =
+            cause.downcast_ref::<FinalizeImportError>()
+        {
+            return class("io", "git_source_io", true, 8);
         }
         if let Some(export) = cause.downcast_ref::<ExportError>() {
             return match export {
@@ -860,6 +867,29 @@ mod tests {
         assert_eq!(classified.code, "stale_state");
         assert!(classified.retryable);
         assert_eq!(classified.exit, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_descriptor_pressure_classifies_as_retryable_io() {
+        let pressure = || {
+            wheat_git::GitSourceIo::new(
+                "loading pack index".to_owned(),
+                std::io::Error::from_raw_os_error(libc::EMFILE),
+            )
+        };
+        for error in [
+            Error::from(ImportError::from(pressure())),
+            Error::from(AtomicImportError::Stage(pressure().into())),
+            Error::from(AtomicImportError::Finalize(pressure().into())),
+        ] {
+            let classified = classify(&error);
+            assert_eq!(
+                (classified.category, classified.code, classified.exit),
+                ("io", "git_source_io", 8)
+            );
+            assert!(classified.retryable);
+        }
     }
 
     /// A mutation wraps model errors transparently, which hides them from the error

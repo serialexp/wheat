@@ -57,6 +57,8 @@ pub enum FinalizeImportError {
     InvalidViewLabelManifest(String),
     #[error("Git import failed: {0}")]
     Git(String),
+    #[error(transparent)]
+    GitSourceIo(#[from] crate::GitSourceIo),
 }
 
 /// A boundary entered while finalizing a staged import.
@@ -321,7 +323,11 @@ where
         .ok_or_else(|| FinalizeImportError::UnfinishedWorkingBranch(working_branch.to_owned()))?;
 
     // Re-pin and hold exclusive ownership from this point through head initialization.
-    let git = gix::open(git_path).map_err(|e| FinalizeImportError::Git(e.to_string()))?;
+    let git =
+        gix::open(git_path).map_err(|error| match crate::GitSourceIo::from_error(&error) {
+            Some(io) => io.into(),
+            None => FinalizeImportError::Git(error.to_string()),
+        })?;
     let pinned = pinned_refs(&git, options.limits.max_refs)?;
     let snapshot = snapshot_bytes(&git, git_path, &pinned)?;
     let journal = if durable_journal {
@@ -366,7 +372,10 @@ where
             };
             let commit = git
                 .find_commit(gix::ObjectId::from_bytes_or_panic(&oid))
-                .map_err(|e| bad(e.to_string()))?;
+                .map_err(|error| match crate::GitSourceIo::from_error(&error) {
+                    Some(io) => io.into(),
+                    None => bad(error.to_string()),
+                })?;
             let parents = commit
                 .parent_ids()
                 .map(|id| id.detach())

@@ -7,6 +7,7 @@ members = ["crates/*"]
 exclude = [
     "crates/wheat-core/generated",
     "crates/wheat-protocol/generated",
+    "vendor/gix-odb-0.84.0",
     "vendor/gix-pack-0.74.2",
 ]
 resolver = "2"
@@ -57,6 +58,8 @@ uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 # Delta decoding with bounded peak memory for large deltified Git objects. See
 # `vendor/gix-pack-0.74.2/PATCHES.md` and `NOTICE.md`.
 [patch.crates-io]
+# Preserve pack-index I/O errors and leave failed loads retryable.
+gix-odb = { path = "vendor/gix-odb-0.84.0" }
 gix-pack = { path = "vendor/gix-pack-0.74.2" }
 
 # Debuginfo is reduced to `line-tables-only` for dev and test builds. File and line
