@@ -1,8 +1,201 @@
 # Exact inventory: file relative to crates/, qualified enclosing scope, source expression.
 # Each row permits one occurrence; duplicates are intentional and counted.
 # A reason applies only to the exact adjacent rows, never an entire function or file.
-# Trust assumptions: store payload roots and private unpublished stages are under
-# cooperative control. These exceptions do not make path access race-proof.
+# Trust assumptions: store payload roots, private unpublished stages and benchmark
+# scratch/fixtures rely on cooperative control. Private means controlled by the tool
+# and cooperating processes, not a defense against a hostile same-user process or
+# pathname replacement. These exceptions do not make path access race-proof.
+# Measure the developer-selected corpus/fixture tree; enumeration and leaf measurements are read-only and rely on cooperative control of the tree.
+wheat-bench/src/corpus/fixture.rs	directory_size	fs::read_dir(directory)
+wheat-bench/src/corpus/fixture.rs	directory_size	fs::symlink_metadata(entry.path())
+# Tests the already obtained no-follow metadata, not a Path method.
+wheat-bench/src/corpus/fixture.rs	directory_size	metadata.is_dir()
+wheat-bench/src/corpus/fixture.rs	directory_size	metadata.is_file()
+# This unqualified Unix symlink constructor creates a controlled benchmark fixture link. The source scanner sees the import declaration rather than resolving its call.
+wheat-bench/src/corpus/mod.rs	<module>	symlink
+# Canonicalize the explicitly selected Git corpus source as a read-only discovery operation.
+wheat-bench/src/corpus/mod.rs	run	fs::canonicalize(source)
+# Read preimages and edit/restore selected regular/executable files and fixed synthetic paths in the benchmark-created working fixture, not the selected source corpus; assumes a trusted developer-selected corpus and cooperative fixture control.
+wheat-bench/src/corpus/mod.rs	run	fs::read(&readme)
+wheat-bench/src/corpus/mod.rs	run	fs::read(&regular)
+wheat-bench/src/corpus/mod.rs	run	fs::read(&executable)
+wheat-bench/src/corpus/mod.rs	run	fs::write(&readme, &readme_preimage)
+wheat-bench/src/corpus/mod.rs	run	fs::write(&regular, b"Wheat profile descendant value\n")
+wheat-bench/src/corpus/mod.rs	run	fs::write( workspace.join("wheat-profile-added"), b"descendant addition\n", )
+wheat-bench/src/corpus/mod.rs	run	fs::write(&regular, b"Wheat profile revised ancestor value\n")
+wheat-bench/src/corpus/mod.rs	run	fs::write(&readme, &readme_preimage)
+wheat-bench/src/corpus/mod.rs	run	fs::write(&regular, &regular_preimage)
+wheat-bench/src/corpus/mod.rs	run	fs::write(&executable, &executable_preimage)
+wheat-bench/src/corpus/mod.rs	run	fs::metadata(&executable)
+wheat-bench/src/corpus/mod.rs	run	fs::set_permissions(&executable, permissions)
+wheat-bench/src/corpus/mod.rs	run	fs::remove_file(&symlink_path)
+wheat-bench/src/corpus/mod.rs	run	fs::remove_file(workspace.join("wheat-profile-added"))
+wheat-bench/src/corpus/mod.rs	run	workspace.join("wheat-profile-added").is_file()
+# Verify content, permissions, link text and presence in the benchmark-generated comparison clone.
+wheat-bench/src/corpus/mod.rs	run	fs::read(clone.join(&selected.regular))
+wheat-bench/src/corpus/mod.rs	run	fs::metadata(clone.join(&selected.executable))
+wheat-bench/src/corpus/mod.rs	run	fs::read_link(clone.join("wheat-profile-link"))
+wheat-bench/src/corpus/mod.rs	run	fs::read(clone.join("wheat-profile-added"))
+# Append benchmark measurements to the explicitly selected output pathname.
+wheat-bench/src/corpus/mod.rs	append	fs::OpenOptions::new() .append(true) .open(path)
+# Developer benchmark result history selected by the tool; read or publish measurements at this cooperative output root.
+wheat-bench/src/history.rs	Results::read	fs::read_to_string(path)
+wheat-bench/src/history.rs	Results::save	fs::create_dir_all(&directory)
+wheat-bench/src/history.rs	Results::save	fs::write(&dated, &text)
+wheat-bench/src/history.rs	Results::save	fs::write(directory.join("latest.tsv"), &text)
+# Read Linux CPU identification via a fixed procfs path, not an input-derived pathname.
+wheat-bench/src/host.rs	cpu_model	std::fs::read_to_string("/proc/cpuinfo")
+# Check that the benchmark-selected executable path names a file before launching it.
+wheat-bench/src/lib.rs	wheat_binary	wheat.is_file()
+# Provision the benchmark scratch root selected by the tool; operator controls its parent.
+wheat-bench/src/lib.rs	scratch_root	fs::create_dir_all(&root)
+# Write the benchmark report at the configured output destination.
+wheat-bench/src/lib.rs	publish	fs::write(&destination.report, report.canonical_json()?)
+# Benchmark launcher exchanges timing/exit information through its per-operation report file.
+wheat-bench/src/measure.rs	time	std::fs::write(report, serde_json::to_vec(&launched)?)
+wheat-bench/src/measure.rs	run_capturing	std::fs::read(report.path())
+# Measure or reset this process’s Linux peak RSS using fixed procfs paths.
+wheat-bench/src/measure.rs	high_water_mark_bytes	std::fs::read_to_string("/proc/self/status")
+wheat-bench/src/measure.rs	reset_high_water_mark	std::fs::write("/proc/self/clear_refs", "5")
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/blame.rs	measure_blames	fs::create_dir_all(root)
+# Remove the benchmark-produced auxiliary index to reset the isolated measurement fixture.
+wheat-bench/src/quick/blame.rs	measure_blames	fs::remove_file(&index_file)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/bootstrap_validate.rs	measure_history	fs::create_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/browse_history.rs	measure_pages	fs::create_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/client_history.rs	measure_history	fs::create_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/conflicts.rs	measure_conflicts	fs::create_dir_all(root)
+# Remove the benchmark-produced auxiliary index to reset the isolated measurement fixture.
+wheat-bench/src/quick/conflicts.rs	measure_conflicts	fs::remove_file(&index_file)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/content_gc.rs	measure	fs::create_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/content_gc.rs	measure	fs::remove_dir_all(root)
+# Measure on-disk content storage in a fixture created and controlled by this benchmark.
+wheat-bench/src/quick/content_large_blob.rs	directory_bytes	std::fs::read_dir(&directory)
+# Inspect the enumerated entry’s file type, not a Path query.
+wheat-bench/src/quick/content_large_blob.rs	directory_bytes	entry.file_type()?.is_dir()
+# Measure on-disk content storage in a fixture created and controlled by this benchmark.
+wheat-bench/src/quick/content_large_blob.rs	directory_bytes	entry.metadata()
+# Read CPU topology from fixed-format Linux sysfs paths, not a workspace.
+wheat-bench/src/quick/cpus.rs	physical_cores	fs::read_to_string(format!("{topology}/{name}"))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/fetch_incremental.rs	History::revise	std::fs::write(self.writer.root.join(&path), format!("revised {change}\n"))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/git_pull_incremental.rs	run	fs::create_dir_all(&side_context.scratch)
+wheat-bench/src/quick/git_pull_incremental.rs	pull_side	fs::create_dir_all(&source)
+# Measure generated receipt size inside the benchmark’s private fixture store.
+wheat-bench/src/quick/head_receipts.rs	run	std::fs::metadata(&path)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/import_finalize.rs	run	fs::create_dir_all(&git_root)
+# Build or serve LFS test objects inside the benchmark-owned payload directory; names are generated object IDs or staging names.
+wheat-bench/src/quick/import_lfs.rs	LfsStore::new	fs::create_dir_all(&root)
+wheat-bench/src/quick/import_lfs.rs	LfsStore::add	fs::File::create(&staging)
+wheat-bench/src/quick/import_lfs.rs	LfsStore::add	fs::File::open(&staging)
+wheat-bench/src/quick/import_lfs.rs	LfsStore::add	fs::rename(&staging, self.root.join(hex::encode(oid)))
+wheat-bench/src/quick/import_lfs.rs	LfsStore::resolve	fs::File::open(self.root.join(request.pointer.oid_hex()))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::create_dir_all(root.join("assets"))
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::write(root.join("README"), "pointers\n")
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::write( root.join(format!("assets/{index:05}.bin")), object.pointer(), )
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::create_dir_all(root.join("copies"))
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::write( root.join(format!("copies/{index:05}.bin")), object.pointer(), )
+wheat-bench/src/quick/import_lfs.rs	build_git_history	fs::write(root.join("README"), "pointers, twice\n")
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/import_resume_wide.rs	build_git_history	fs::create_dir_all(root)
+wheat-bench/src/quick/import_resume_wide.rs	build_git_history	fs::create_dir_all(path.parent().expect("files live in a directory"))
+wheat-bench/src/quick/import_resume_wide.rs	build_git_history	fs::write(&path, format!("file {index}\n"))
+wheat-bench/src/quick/import_resume_wide.rs	build_git_history	fs::write(root.join(file_path(0)), "file 0, changed\n")
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/increment_validate.rs	measure_history	fs::create_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/label_frontiers.rs	measure_history	fs::create_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/label_move.rs	measure	std::fs::create_dir_all(&root)
+wheat-bench/src/quick/label_move.rs	measure	std::fs::create_dir_all(&side.stores)
+wheat-bench/src/quick/label_move.rs	measure	std::fs::read_to_string(reader.workspace.join("moved.txt"))
+wheat-bench/src/quick/label_move.rs	write	std::fs::write(workspace.join(path), contents)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/large_file.rs	allow_file	fs::write( root.join(".wheat.json"), format!(r#"{{"format":"wheat-repository","version":1,"max_file_bytes":{length}}}"#), )
+# Deliberately alter a benchmark fixture file or timestamp to exercise file-change detection.
+wheat-bench/src/quick/large_file.rs	flip_byte	fs::OpenOptions::new().read(true).write(true).open(path)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/large_file.rs	file_id	fs::File::open(path)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/large_file_git.rs	run	fs::create_dir_all(&remote)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/materialize_wide.rs	build_git_history	fs::create_dir_all(root)
+wheat-bench/src/quick/materialize_wide.rs	write_files	fs::create_dir_all(path.parent().expect("files live in a directory"))
+wheat-bench/src/quick/materialize_wide.rs	write_files	fs::write(&path, file_contents(index, version))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/mirror.rs	measure	std::fs::create_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/mirror.rs	measure	std::fs::remove_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/network_import.rs	measure_import	std::fs::create_dir(target.root())
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/packed_append.rs	run	std::fs::metadata(root.path().join("packed/active.segment"))
+# Inspect packed payload layout or size in the benchmark-created store.
+wheat-bench/src/quick/packed_open.rs	run	std::fs::read_dir(storage.join("content-generations"))
+# Inspect the enumerated entry’s file type, not a Path query.
+wheat-bench/src/quick/packed_open.rs	run	generation.file_type()?.is_dir()
+# Inspect packed payload layout or size in the benchmark-created store.
+wheat-bench/src/quick/packed_open.rs	run	std::fs::read_dir(generation.path())
+wheat-bench/src/quick/packed_open.rs	run	std::fs::metadata(&path)
+# Deliberately corrupt a fixture generation payload to exercise reopening; never production storage.
+wheat-bench/src/quick/packed_open.rs	run	File::options() .write(true) .open(&path)
+# Inspect packed payload layout or size in the benchmark-created store.
+wheat-bench/src/quick/packed_open.rs	run	storage.join("content-generations/checked").is_file()
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/path_history.rs	measure_paths	fs::create_dir_all(root)
+# Remove the benchmark-produced auxiliary index to reset the isolated measurement fixture.
+wheat-bench/src/quick/path_history.rs	measure_paths	fs::remove_file(&index_file)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/publish_content.rs	run	fs::read(reader.join(&paths[last]))
+wheat-bench/src/quick/publish_content.rs	write_noise	fs::create_dir_all(parent)
+wheat-bench/src/quick/publish_content.rs	write_noise	fs::File::create(path)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/publish_contention.rs	Level::run	std::fs::create_dir_all(&scratch)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/remote_latency.rs	run	fs::create_dir_all(parent)
+wheat-bench/src/quick/remote_latency.rs	run	fs::write(&path, format!("small file {index}\n").repeat(4))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/revision_merge.rs	Change::create	fs::create_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/server_restore.rs	measure	std::fs::remove_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/server_stage.rs	measure	std::fs::create_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/server_stage.rs	measure	std::fs::remove_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/snapshot_export.rs	measure_size	std::fs::remove_dir_all(root.join("source").join("content"))
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/state_scan.rs	measure	fs::create_dir_all(root)
+# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
+wheat-bench/src/quick/state_scan.rs	measure	fs::remove_dir_all(root)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/status_scale.rs	run	fs::File::options() .write(true) .open(root.join("long.bin"))
+# Deliberately alter a benchmark fixture file or timestamp to exercise file-change detection.
+wheat-bench/src/quick/status_scale.rs	set_mtime	fs::File::options() .write(true) .open(path)
+# Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/structure_gc.rs	measure	fs::create_dir_all(root)
+# Write the synthetic author identity inside the benchmark’s private config root.
+wheat-bench/src/quick/workspace.rs	Workspace::configure	fs::create_dir_all(config.join("wheat"))
+wheat-bench/src/quick/workspace.rs	Workspace::configure	fs::write( config.join("wheat/config.json"), r#"{"format":"wheat-config","version":1,"actor":{"name":"Wheat Bench","email":"wheat-bench@example.invalid"}}"#, )
+# Read and remove benchmark-generated store-I/O counters at the fixture’s diagnostic output path.
+wheat-bench/src/quick/workspace.rs	Workspace::counted_in_stores	fs::read(&stats)
+wheat-bench/src/quick/workspace.rs	Workspace::counted_in_stores	fs::remove_file(&stats)
+# Populate or verify files inside a benchmark-created, cooperatively controlled workspace fixture.
+wheat-bench/src/quick/workspace.rs	Workspace::write	fs::create_dir_all(parent)
+wheat-bench/src/quick/workspace.rs	Workspace::write	fs::write(&path, contents)
+wheat-bench/src/quick/workspace.rs	Workspace::read	fs::read_to_string(&path)
+# Read-only discovery: distinguish existing caller-selected store/source paths before passing them to the import boundary.
+wheat-cli/src/main.rs	import	store_root.exists()
+wheat-cli/src/main.rs	import	local_source.exists()
 # Personal or trusted store configuration selected by the caller; config lock, reads and atomic write durability are not workspace-relative.
 wheat-client/src/authoring_metadata.rs	set	fs::create_dir_all(parent)
 wheat-client/src/authoring_metadata.rs	set	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(lock_path)
@@ -203,6 +396,13 @@ wheat-client/src/workspace_files.rs	platform::stream	opened.is_file()
 wheat-client/src/workspace_files.rs	platform::open_regular	file.metadata()
 # Tests existing Metadata/FileType (not a Path query).
 wheat-client/src/workspace_files.rs	platform::open_regular	opened.is_file()
+# Open a validated single leaf relative to an already-open workspace directory, with O_NOFOLLOW and explicit descriptor flags.
+wheat-client/src/workspace_files.rs	platform::analyze_leaf	libc::openat( directory, name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
+wheat-client/src/workspace_files.rs	platform::sample_at	libc::openat( directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
+wheat-client/src/workspace_files.rs	platform::observe_leaf	libc::openat( directory, name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
+wheat-client/src/workspace_files.rs	platform::open_directory	libc::openat( directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
+wheat-client/src/workspace_files.rs	platform::stream	libc::openat( directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
+wheat-client/src/workspace_files.rs	platform::open_regular	libc::openat( directory, name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC, )
 # Read-only discovery probes the explicitly selected workspace root and control entry before descriptor-relative control reads.
 wheat-client/src/workspace_lifecycle.rs	workspace_status	path.exists()
 wheat-client/src/workspace_lifecycle.rs	workspace_status	fs::symlink_metadata(&control)
@@ -248,8 +448,42 @@ wheat-client/src/workspace_registry_service.rs	pin_for	store_root .canonicalize(
 # Metadata from an already-open file handle; no fresh Path resolution.
 wheat-client/src/workspace_walk.rs	read_ignore_at	file.metadata()?.is_file()
 wheat-client/src/workspace_walk.rs	read_ignore_at	file.metadata()
+# Dispatch a desktop restore action, not a filesystem API.
+wheat-desktop/src/app.rs	App::activate	self.workspace.restore(&mut self.pending)
+# Dispatch a desktop restore action, not a filesystem API.
+wheat-desktop/src/workspace_screen.rs	WorkspaceScreen::draw_capture	self.restore(pending)
+# Git projection lock: provision the parent of the projection's sibling lock file, then open that lock. The projection and its parent must be under cooperative control; locking does not protect pathname resolution.
+wheat-git/src/bridge.rs	ProjectionLock::acquire	std::fs::create_dir_all(parent)
+wheat-git/src/bridge.rs	ProjectionLock::acquire	File::create(&lock_path)
+# Probe the selected bare projection root before opening it; provision its parent before initializing a missing projection. Neither operation is a workspace-relative traversal or an identity check.
+wheat-git/src/bridge.rs	open_or_initialize_bare	path.exists()
+wheat-git/src/bridge.rs	open_or_initialize_bare	std::fs::create_dir_all(parent)
+# Provision the parent of the caller-selected import journal (durable state or a private import stage), then open its sibling process lock. The journal namespace must be trusted and stable.
+wheat-git/src/journal.rs	ImportJournal::open_with_durability	std::fs::create_dir_all(parent)
+wheat-git/src/journal.rs	ImportJournal::open_with_durability	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(&lock_path)
+# SQLite requires the journal pathname and may open WAL/SHM sidecars there; the process lock coordinates cooperating importers, not directory replacement.
+wheat-git/src/journal.rs	ImportJournal::open_with_durability	Connection::open(path)
+# Read-only bare projection layout checks before handing the projection pathname to Git. These probes follow symlinks and do not pin the directory or its entries.
+wheat-git/src/push.rs	validate_projection	path.is_dir()
+wheat-git/src/push.rs	validate_projection	path.join("HEAD").is_file()
+wheat-git/src/push.rs	validate_projection	path.join("objects").is_dir()
+# Record the explicitly selected import source's canonical spelling and the opened Git repository's raw HEAD bytes for resume identity. This relies on a stable source namespace; a gix repository is not a held directory descriptor.
+wheat-git/src/staged_import.rs	snapshot_bytes	std::fs::canonicalize(supplied)
+wheat-git/src/staged_import.rs	snapshot_bytes	std::fs::read(git.path().join("HEAD"))
+# SQLite's empty filename selects a private temporary database deleted at close, not a caller-selected path or a workspace entry.
+wheat-git/src/staged_import/finalize/content_accumulator.rs	ContentAccumulator::new	Connection::open("")
+# Read-only .git leaf probe for checkout HEAD inspection; does not follow the leaf itself. The workspace caller checks the held checkout directory's identity across the pathname handoff; this is not race-free and does not confine gix's linked Git directory reads.
+wheat-git/src/submodule.rs	has_git_control	std::fs::symlink_metadata(directory.join(".git"))
 # Optional user-global ignore file from XDG_CONFIG_HOME/HOME. The workspace-local ignore rules are read separately through held directories.
 wheat-ignore/src/loader.rs	read_global_ignore	std::fs::read_to_string(&path)
+# Read the explicitly selected server configuration file in an operator-controlled namespace.
+wheat-server/src/config.rs	FileConfig::load	std::fs::metadata(path)
+wheat-server/src/config.rs	FileConfig::load	std::fs::read_to_string(path)
+# Probe configured server roots at startup before constructing storage or exchange services.
+wheat-server/src/main.rs	main	exchange_dir.is_dir()
+wheat-server/src/main.rs	main	repos_dir.is_dir()
+# Dispatch to the network repository opener using a repository name; storage owns path handling.
+wheat-server/src/registry.rs	Registry::get	opener.open(name)
 # Trusted auxiliary SQLite conflict index: configured path and its engine-owned sidecars, not a repository namespace publication.
 wheat-store/src/conflict_index.rs	ConflictIndex::open	std::fs::remove_file(&file)
 wheat-store/src/conflict_index.rs	ConflictIndex::connect	Connection::open(path)
@@ -553,3 +787,7 @@ wheat-store/src/repository_directory.rs	NameLock::identity	self.file.metadata()
 # SQLite API opens the path of an owned private tempfile; SQLite requires a pathname.
 wheat-store/src/snapshot.rs	ClosureWalk::new	Connection::open(file.path())
 wheat-store/src/verification_scratch.rs	VerificationScratch::new	Connection::open(file.path())
+# Write tracing output to the operator-selected diagnostic path, not a workspace-derived path.
+wheat-trace/src/lib.rs	SpanTrace::drop	File::create(path)
+# Inspect tracing span metadata, not a Path query.
+wheat-trace/src/lib.rs	Recorder::on_close	span.metadata()

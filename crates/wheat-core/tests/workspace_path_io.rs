@@ -4,6 +4,8 @@
 //! aliases, glob imports, and reexports are rejected at their declaration, even
 //! if unused. Method names shared with safe APIs are checked conservatively and
 //! disambiguated in the inventory. Descriptor I/O is encouraged, not forbidden.
+//! Scans workspace members' src/ and build.rs, not examples, integration tests,
+//! generated dependencies, or I/O performed inside external libraries/processes.
 
 use std::{
     collections::BTreeMap,
@@ -21,10 +23,37 @@ use syn::{
     visit::{self, Visit},
 };
 
-const CRATES: &[&str] = &["wheat-client", "wheat-ignore", "wheat-store"];
 const INVENTORY: &str = include_str!("workspace_path_io.tsv");
 const RAW_REEXPORT: &str = "raw path I/O reexport (export a boundary API instead)";
-const TEST_MODULE: &str = "wheat-store/src/packed/catalog_tests.rs";
+// Out-of-line test modules in src/ are skipped only while their declarations
+// remain test-only. Each tuple names the file, parent and declared module.
+const TEST_MODULES: &[(&str, &str, &str)] = &[
+    (
+        "wheat-core/src/edit_placement/tests.rs",
+        "wheat-core/src/edit_placement.rs",
+        "tests",
+    ),
+    (
+        "wheat-core/src/guarded/tests.rs",
+        "wheat-core/src/guarded/mod.rs",
+        "tests",
+    ),
+    (
+        "wheat-desktop/src/app_tests.rs",
+        "wheat-desktop/src/app.rs",
+        "tests",
+    ),
+    (
+        "wheat-store/src/packed/catalog_tests.rs",
+        "wheat-store/src/packed/mod.rs",
+        "catalog_tests",
+    ),
+    (
+        "wheat-trace/src/tests.rs",
+        "wheat-trace/src/lib.rs",
+        "tests",
+    ),
+];
 // Use the exact expression and enclosing scope as the key, and consume one
 // occurrence at a time. A neighboring call (even a duplicate) is not exempt.
 type Inventory<'a> = BTreeMap<&'a str, BTreeMap<&'a str, BTreeMap<&'a str, usize>>>;
@@ -44,20 +73,36 @@ fn backend(file: &str) -> bool {
 fn production_path_io_requires_an_explicit_boundary() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for krate in CRATES {
-        collect_sources(&crates.join(krate).join("src"), &mut files);
-        let build = crates.join(krate).join("build.rs");
+    // The root workspace uses `members = ["crates/*"]`.
+    for entry in fs::read_dir(&crates).unwrap() {
+        let member = entry.unwrap().path();
+        if !member.join("Cargo.toml").is_file() {
+            continue;
+        }
+        collect_sources(&member.join("src"), &mut files);
+        let build = member.join("build.rs");
         if build.is_file() {
             files.push(build);
         }
     }
     files.sort();
     assert!(files.len() > 100, "only found {} files", files.len());
-    // Do not silently keep skipping this file if its declaration becomes production.
-    let parent = fs::read_to_string(crates.join("wheat-store/src/packed/mod.rs")).unwrap();
-    let declaration = syn::parse_file(&parent).unwrap();
-    assert!(declaration.items.iter().any(|item| matches!(item, syn::Item::Mod(module)
-        if module.ident == "catalog_tests" && module.content.is_none() && test_only(&module.attrs))));
+    for &(file, parent, name) in TEST_MODULES {
+        assert!(
+            crates.join(file).is_file(),
+            "stale test-only module: {file}"
+        );
+        let source = fs::read_to_string(crates.join(parent)).unwrap();
+        let declaration = syn::parse_file(&source).unwrap();
+        assert!(
+            declaration
+                .items
+                .iter()
+                .any(|item| matches!(item, syn::Item::Mod(module)
+            if is_declared_test_module(module, parent, name, file))),
+            "{file} must remain a test-only module declared in {parent}"
+        );
+    }
 
     let mut allowed = Inventory::new();
     let mut reason = None;
@@ -74,9 +119,7 @@ fn production_path_io_requires_an_explicit_boundary() {
         };
         assert!(
             reason.is_some_and(|text| !text.trim().is_empty())
-                && CRATES.iter().any(|krate| file
-                    .split_once('/')
-                    .is_some_and(|(owner, _)| owner == *krate))
+                && !file.is_empty()
                 && !scope.is_empty()
                 && !call.is_empty(),
             "invalid path I/O inventory row: {line}"
@@ -98,7 +141,7 @@ fn production_path_io_requires_an_explicit_boundary() {
             .to_str()
             .unwrap()
             .replace('\\', "/");
-        if file == TEST_MODULE {
+        if TEST_MODULES.iter().any(|(test, _, _)| file == *test) {
             continue;
         }
         let in_backend = backend(&file);
@@ -136,6 +179,29 @@ fn production_path_io_requires_an_explicit_boundary() {
         unexpected.is_empty(),
         "path I/O outside an approved OS boundary:\n{unexpected}"
     );
+}
+
+fn is_declared_test_module(module: &syn::ItemMod, parent: &str, name: &str, file: &str) -> bool {
+    if module.ident != name || module.content.is_some() || !test_only(&module.attrs) {
+        return false;
+    }
+    let parent = Path::new(parent);
+    let directory = parent.parent().unwrap();
+    if let Some(attribute) = module
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("path"))
+    {
+        return matches!(&attribute.meta, Meta::NameValue(value)
+            if matches!(&value.value, syn::Expr::Lit(lit)
+                if matches!(&lit.lit, syn::Lit::Str(path) if directory.join(path.value()) == Path::new(file))));
+    }
+    let directory = match parent.file_stem().unwrap().to_str().unwrap() {
+        "mod" | "lib" | "main" => directory.to_owned(),
+        stem => directory.join(stem),
+    };
+    let file = Path::new(file);
+    file == directory.join(format!("{name}.rs")) || file == directory.join(name).join("mod.rs")
 }
 
 fn consume_allowance(allowed: &mut Inventory<'_>, file: &str, hit: &Hit) -> bool {
@@ -363,17 +429,36 @@ fn method_operation(name: &str, argc: usize) -> bool {
     (argc == 0 && path_method(name))
         || (argc == 1 && matches!(name, "open" | "create"))
         || matches!(name, "backup" | "restore")
+        || ambient_opener(name)
 }
 
 fn sensitive_import(parts: &[&str]) -> bool {
     matches!(
         parts,
         [
-            "std" | "tokio" | "rusqlite" | "libsqlite3_sys" | "os" | "unix" | "windows",
+            "std"
+                | "tokio"
+                | "rusqlite"
+                | "libsqlite3_sys"
+                | "fs_err"
+                | "cap_std"
+                | "libc"
+                | "os"
+                | "unix"
+                | "windows",
             "*"
-        ] | ["std" | "tokio" | "rusqlite" | "libsqlite3_sys"]
-            | [.., "os" | "unix" | "windows" | "fs" | "path" | "ffi"]
-            | [.., "os" | "unix" | "windows" | "fs" | "path" | "ffi", "*"]
+        ] | ["std" | "tokio" | "rusqlite" | "libsqlite3_sys" | "fs_err" | "cap_std" | "libc"]
+            | [.., "fs_err", "tokio"]
+            | [.., "fs_err", "tokio", "*"]
+            | [
+                ..,
+                "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi"
+            ]
+            | [
+                ..,
+                "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi",
+                "*"
+            ]
             | [
                 ..,
                 "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"
@@ -381,12 +466,39 @@ fn sensitive_import(parts: &[&str]) -> bool {
     )
 }
 
+fn ambient_opener(name: &str) -> bool {
+    matches!(
+        name,
+        "open_ambient_dir"
+            | "open_ambient"
+            | "open_ambient_with"
+            | "create_ambient"
+            | "create_ambient_dir_all"
+            | "open_parent_dir"
+    )
+}
+
 fn path_operation(parts: &[&str]) -> Option<&'static str> {
     let last = *parts.last()?;
     // When an operation can be obscured, its import is rejected at the source.
     // These prefixes cover transparent std/tokio imports and qualified paths.
-    if matches!(parts, [.., "fs", _]) && last.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+    if matches!(parts, [.., "fs" | "fs_err", _] | [.., "fs_err", "tokio", _])
+        && last.starts_with(|ch: char| ch.is_ascii_lowercase())
+    {
         return Some("filesystem path API");
+    }
+    if ambient_opener(last) {
+        return Some("ambient directory/file API");
+    }
+    // Even openat can consult ambient authority via AT_FDCWD or an absolute
+    // path. Distinguish descriptor-relative use in the exact inventory.
+    if matches!(parts, [.., "libc", _])
+        && matches!(
+            last,
+            "open" | "open64" | "openat" | "openat64" | "openat2" | "creat" | "creat64"
+        )
+    {
+        return Some("libc path-opening API");
     }
     let [.., owner, _] = parts else { return None };
     if (owner == &"File" && (last.starts_with("open") || last.starts_with("create")))
@@ -662,6 +774,20 @@ fn recognizes_qualified_free_functions_builders_and_path_methods() {
     let cases = [
         "::std::fs::copy(from, to)?",
         "tokio::fs::remove_file(path).await?",
+        "fs_err::read(path)?",
+        "fs_err::tokio::write(path, bytes).await?",
+        "fs_err::File::open(path)?",
+        "cap_std::fs::Dir::open_ambient_dir(path, ambient_authority())?",
+        "cap_std::fs_utf8::File::open_ambient_with(path, &options, ambient_authority())?",
+        "Dir::create_ambient_dir_all(path, ambient_authority())?",
+        "directory.open_parent_dir(ambient_authority())?",
+        "libc::open(path, flags)",
+        "libc::open64(path, flags)",
+        "libc::openat(directory, path, flags)",
+        "libc::openat64(directory, path, flags)",
+        "libc::openat2(directory, path, how, size)",
+        "libc::creat(path, mode)",
+        "libc::creat64(path, mode)",
         "std::os::unix::fs::symlink(from, to)?",
         "fs::File::create_new(path)?",
         "<fs::File>::open(path)?",
@@ -714,6 +840,14 @@ fn rejects_aliases_at_their_declaration_even_before_calls() {
         ),
         ("use std::fs::{self, read}; use fs::rename as mv;", 2),
         ("use std::fs::*;", 1),
+        ("use fs_err::{self as disk, read as get, *};", 3),
+        ("use fs_err::tokio as async_disk; use fs_err::tokio::*;", 2),
+        ("extern crate libc as posix; pub use libc::open64;", 2),
+        (
+            "use cap_std::fs_utf8 as capability; use cap_std::fs::Dir::open_ambient_dir as ambient;",
+            2,
+        ),
+        ("use libc::{self as posix, openat as open, *};", 3),
         ("use std::{self as platform, fs::{self as f}};", 2),
         ("use self::File as Local;", 1),
         ("use self::fs as disk;", 1),
@@ -766,6 +900,8 @@ fn keeps_platform_production_and_ignores_test_code_and_safe_calls() {
             let _ = Connection::open_in_memory();
             let _ = statement.exists(params![key]);
             let _ = std::io::Read::read(&mut fd, &mut bytes);
+            let _ = cap_std::fs::Dir::from_std_file(fd);
+            let _ = libc::fchdir(directory_fd);
         }
     "#;
     let hits = scan("fixture.rs", source);
@@ -777,17 +913,44 @@ fn keeps_platform_production_and_ignores_test_code_and_safe_calls() {
 }
 
 #[test]
+fn out_of_line_test_exclusion_requires_the_correct_cfg_and_file() {
+    let parent = "crate/src/panel.rs";
+    let file = "crate/src/panel_tests.rs";
+    for (declaration, expected) in [
+        (
+            r#"#[cfg(test)] #[path = "panel_tests.rs"] mod tests;"#,
+            true,
+        ),
+        (
+            r#"#[cfg(not(test))] #[path = "panel_tests.rs"] mod tests;"#,
+            false,
+        ),
+        (r#"#[cfg(test)] #[path = "other.rs"] mod tests;"#, false),
+        ("#[cfg(test)] mod tests;", false),
+        ("#[cfg(test)] mod tests {}", false),
+    ] {
+        let module = syn::parse_str(declaration).unwrap();
+        assert_eq!(
+            is_declared_test_module(&module, parent, "tests", file),
+            expected,
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
 fn looks_inside_macro_bodies_and_argument_tokens() {
     let hits = scan(
         "fixture.rs",
         r#"
         macro_rules! some_io {
             ($path:expr) => {{ std::fs::read($path)?; $path.exists(); }};
+            (native $path:expr) => {{ libc::openat(libc::AT_FDCWD, $path, flags); }};
         }
         fn example() { assert_eq!(File::open(path)?.metadata()?.len(), 0); }
     "#,
     );
-    assert_eq!(hits.len(), 4, "{hits:?}");
+    assert_eq!(hits.len(), 5, "{hits:?}");
 }
 #[test]
 fn exact_allowance_does_not_cover_duplicates_other_paths_or_scopes() {
