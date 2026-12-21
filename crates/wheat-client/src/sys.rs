@@ -61,6 +61,8 @@ impl OpenFile {
 pub enum Rename {
     /// Fail if the destination exists.
     NoReplace,
+    /// Atomically replace the destination if it exists.
+    Replace,
     /// Swap source and destination, both of which must exist.
     Exchange,
 }
@@ -77,6 +79,26 @@ pub fn sync_staged_batch(directory: &std::fs::File) -> io::Result<()> {
 }
 
 pub use wheat_store::sync_directory_handle as sync_directory;
+
+/// Flushes the device cache after directory metadata has been synced. `witness`
+/// must be an open regular file on the same filesystem as the directory.
+pub fn finish_directory_barrier(witness: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return posix::full_sync(witness);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = witness;
+        Ok(())
+    }
+}
+
+/// Makes an intent or terminal progress record durable before dependent changes.
+pub fn sync_transaction_progress(progress: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return posix::full_sync(progress);
+    #[cfg(not(target_os = "macos"))]
+    progress.sync_data()
+}
 
 /// Whether `error` says a directory could not be removed because it has entries.
 pub fn is_directory_not_empty(error: &io::Error) -> bool {
@@ -106,6 +128,16 @@ mod posix {
 
     use super::{Creation, EntryKind, OpenFile, Rename};
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn full_sync(file: &File) -> io::Result<()> {
+        loop {
+            let result = check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) });
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
+                return result;
+            }
+        }
+    }
+
     fn c_string(value: &[u8]) -> io::Result<CString> {
         CString::new(value)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte"))
@@ -128,7 +160,19 @@ mod posix {
     }
 
     pub fn open_directory(path: &Path) -> io::Result<File> {
-        let path = c_string(path.as_os_str().as_encoded_bytes())?;
+        // A trailing slash or `/.` would make the last real name an
+        // intermediate component, defeating the final-component no-follow.
+        let mut name = path.as_os_str().as_encoded_bytes();
+        while name.len() > 1 {
+            if let Some(prefix) = name.strip_suffix(b"/") {
+                name = prefix;
+            } else if let Some(prefix) = name.strip_suffix(b"/.") {
+                name = if prefix.is_empty() { b"/" } else { prefix };
+            } else {
+                break;
+            }
+        }
+        let path = c_string(name)?;
         owned(unsafe {
             libc::open(
                 path.as_ptr(),
@@ -252,6 +296,16 @@ mod posix {
     ) -> io::Result<()> {
         let source_name = c_string(source_name.as_bytes())?;
         let destination_name = c_string(destination_name.as_bytes())?;
+        if how == Rename::Replace {
+            return check(unsafe {
+                libc::renameat(
+                    source.as_raw_fd(),
+                    source_name.as_ptr(),
+                    destination.as_raw_fd(),
+                    destination_name.as_ptr(),
+                )
+            });
+        }
         #[cfg(target_os = "linux")]
         let result = unsafe {
             libc::syscall(
@@ -263,6 +317,7 @@ mod posix {
                 match how {
                     Rename::NoReplace => libc::RENAME_NOREPLACE,
                     Rename::Exchange => libc::RENAME_EXCHANGE,
+                    Rename::Replace => unreachable!(),
                 },
             )
         };
@@ -276,6 +331,7 @@ mod posix {
                 match how {
                     Rename::NoReplace => libc::RENAME_EXCL,
                     Rename::Exchange => libc::RENAME_SWAP,
+                    Rename::Replace => unreachable!(),
                 },
             )
         };
@@ -551,7 +607,13 @@ mod tests {
         assert!(open_file(&root.path().join("file-link"), OpenFile::READ).is_err());
         assert!(open_file(&root.path().join("file-link"), OpenFile::LOCK).is_err());
         assert!(open_directory_at(&directory, "directory-link").is_err());
-        assert!(open_directory(&root.path().join("directory-link")).is_err());
+        for spelling in ["directory-link", "directory-link/", "directory-link/./."] {
+            assert!(
+                open_directory(&root.path().join(spelling)).is_err(),
+                "{spelling}"
+            );
+        }
+        open_directory(&root.path().join("directory/./")).unwrap();
         // A lock file is created once and then reopened, never truncated.
         open_file(&root.path().join("lock"), OpenFile::LOCK).unwrap();
         fs::write(root.path().join("lock"), b"kept").unwrap();
@@ -602,6 +664,9 @@ mod tests {
         rename_at(&directory, "a", &directory, "c", Rename::NoReplace).unwrap();
         assert!(!root.path().join("a").exists());
         assert_eq!(fs::read(root.path().join("c")).unwrap(), b"b");
+        rename_at(&directory, "b", &directory, "c", Rename::Replace).unwrap();
+        assert!(!root.path().join("b").exists());
+        assert_eq!(fs::read(root.path().join("c")).unwrap(), b"a");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
