@@ -3,7 +3,6 @@
 //! `wheat` command can work in the same workspace while the window is open.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +12,7 @@ use wheat_client::authoring::{self, AddPaths, AddRequest, NewChange};
 use wheat_client::authoring_metadata::{MetadataArgs, UserConfig};
 use wheat_client::dot_git::DotGitGate;
 use wheat_client::squash_attribution::Coauthors;
+use wheat_client::workspace_files::{WorkspaceFileError, read_workspace_file};
 use wheat_client::{
     active_changes, frontier_service, history, squash, workspace_diff, workspace_lifecycle,
     workspace_status,
@@ -21,7 +21,7 @@ use wheat_core::diff_model::{
     DiffDocument, DiffLimits, DiffLineOperation, DiffPresentation, DiffText, FileChangeKind,
     FileDiff,
 };
-use wheat_core::{ChangeId, RevisionEdits, RevisionId, Timestamp, text_capture};
+use wheat_core::{ChangeId, FileKind, RevisionEdits, RevisionId, Timestamp, text_capture};
 use wheat_store::TreePathFilter;
 
 use crate::backend::{Backend, NewBase, Request, Target, Update, action_name};
@@ -33,7 +33,7 @@ use crate::model::{
 /// The most revisions one expand reads; a longer chain shows its newest.
 const MAX_REVISIONS: usize = 4096;
 /// The most of an untracked file read to show it.
-const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
+const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
 
 pub struct LiveBackend {
     workspace: PathBuf,
@@ -512,16 +512,24 @@ fn untracked_diff(root: &Path, path: &str) -> Result<Diff> {
             facts: vec![("path".into(), path.to_owned())],
         });
     }
-    let file = std::fs::File::open(root.join(path)).with_context(|| format!("open {path}"))?;
-    let size = file.metadata()?.len();
-    if size > MAX_UNTRACKED_BYTES {
+    let snapshot = match read_workspace_file(root, Path::new(path), MAX_UNTRACKED_BYTES) {
+        Err(WorkspaceFileError::TooLarge { limit }) => {
+            return Ok(Diff::Opaque {
+                kind: "untracked".into(),
+                facts: vec![("size".into(), format!("more than {limit} bytes"))],
+            });
+        }
+        result => result
+            .with_context(|| format!("read {path}"))?
+            .with_context(|| format!("untracked file {path} no longer exists"))?,
+    };
+    if snapshot.kind == FileKind::Symlink {
         return Ok(Diff::Opaque {
-            kind: "untracked".into(),
-            facts: vec![("size".into(), format!("{size} bytes"))],
+            kind: "symlink".into(),
+            facts: vec![("path".into(), path.to_owned())],
         });
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    file.take(MAX_UNTRACKED_BYTES).read_to_end(&mut bytes)?;
+    let bytes = snapshot.bytes;
     if text_capture::classify(&bytes) != text_capture::CaptureKind::Text {
         return Ok(Diff::Opaque {
             kind: "binary".into(),
@@ -799,6 +807,78 @@ mod tests {
         assert_eq!(revisions[1].actor, "Test");
         let diff = fixture.backend.revision_diff(&revisions[1].id);
         assert_eq!(texts(&diff, LineKind::Added), ["one"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_diff_does_not_follow_replaced_parent() {
+        let mut fixture = Fixture::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file.txt"), "outside\n").unwrap();
+        let parent = fixture.root.join("nested");
+        std::fs::create_dir(&parent).unwrap();
+        fixture.write("nested/file.txt", "inside\n");
+        assert!(listed(&fixture.load()).contains(&("nested/file.txt", FileCode::Untracked)));
+        assert_eq!(
+            texts(&fixture.workspace_diff("nested/file.txt"), LineKind::Added),
+            ["inside"]
+        );
+        std::fs::remove_file(parent.join("file.txt")).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+
+        let diff = fixture.workspace_diff("nested/file.txt");
+        assert!(matches!(diff, Diff::Failed(_)), "got {diff:?}");
+    }
+
+    #[test]
+    fn untracked_diff_rejects_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+
+        for path in ["../outside.txt", outside.to_str().unwrap()] {
+            let diff = untracked_diff(&root, path);
+            assert!(diff.is_err(), "{path}: got {diff:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_diff_describes_symlinks_without_showing_target_contents() {
+        let outside = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = outside.path().join("file.txt");
+        std::fs::write(&target, "outside\n").unwrap();
+        std::os::unix::fs::symlink(target, root.path().join("link")).unwrap();
+
+        let diff = untracked_diff(root.path(), "link").unwrap();
+        assert!(
+            matches!(&diff, Diff::Opaque { kind, .. } if kind == "symlink"),
+            "got {diff:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_diff_keeps_large_files_opaque() {
+        let root = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(root.path().join("large")).unwrap();
+        file.set_len(MAX_UNTRACKED_BYTES as u64).unwrap();
+        let diff = untracked_diff(root.path(), "large").unwrap();
+        assert!(
+            matches!(&diff, Diff::Opaque { kind, .. } if kind == "binary"),
+            "got {diff:?}"
+        );
+
+        file.set_len(MAX_UNTRACKED_BYTES as u64 + 1).unwrap();
+        let diff = untracked_diff(root.path(), "large").unwrap();
+        assert!(
+            matches!(&diff, Diff::Opaque { kind, .. } if kind == "untracked"),
+            "got {diff:?}"
+        );
     }
 
     #[test]
