@@ -451,9 +451,6 @@ wheat-client/src/workspace_walk.rs	read_ignore_at	file.metadata()
 wheat-desktop/src/app.rs	App::activate	self.workspace.restore(&mut self.pending)
 # Dispatch a desktop restore action, not a filesystem API.
 wheat-desktop/src/workspace_screen.rs	WorkspaceScreen::draw_capture	self.restore(pending)
-# Git projection lock: provision the parent of the projection's sibling lock file, then open that lock. The projection and its parent must be under cooperative control; locking does not protect pathname resolution.
-wheat-git/src/bridge.rs	ProjectionLock::acquire	std::fs::create_dir_all(parent)
-wheat-git/src/bridge.rs	ProjectionLock::acquire	File::create(&lock_path)
 # Probe the selected bare projection root before opening it; provision its parent before initializing a missing projection. Neither operation is a workspace-relative traversal or an identity check.
 wheat-git/src/bridge.rs	open_or_initialize_bare	path.exists()
 wheat-git/src/bridge.rs	open_or_initialize_bare	std::fs::create_dir_all(parent)

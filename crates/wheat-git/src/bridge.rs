@@ -7,7 +7,7 @@ use std::{
 
 use thiserror::Error;
 use wheat_core::{ChangeMapId, LabelAnnotation, ProjectedCommitSetId, ViewId};
-use wheat_store::{ContentStore, ImmutableObjectStore};
+use wheat_store::{ContentStore, ImmutableObjectStore, open_private_lock_file};
 
 use crate::{
     export::{
@@ -334,17 +334,13 @@ impl ProjectionLock {
         })?;
         let mut lock_name = file_name.to_os_string();
         lock_name.push(".lock");
-        let lock_path = projection.with_file_name(lock_name);
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| BridgeError::Lock {
+        let lock_path = projection.with_file_name(&lock_name);
+        let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+        let file =
+            open_private_lock_file(parent, &lock_name).map_err(|error| BridgeError::Lock {
                 path: lock_path.clone(),
                 message: error.to_string(),
             })?;
-        }
-        let file = File::create(&lock_path).map_err(|error| BridgeError::Lock {
-            path: lock_path.clone(),
-            message: error.to_string(),
-        })?;
         if let Err(error) = file.try_lock() {
             let message = match error {
                 std::fs::TryLockError::WouldBlock => {
@@ -388,7 +384,7 @@ pub(crate) fn open_or_initialize_bare(path: &Path) -> Result<gix::Repository, Br
 
 #[cfg(test)]
 mod tests {
-    use super::ProjectionLock;
+    use super::{BridgeError, ProjectionLock};
 
     #[test]
     fn lock_names_preserve_the_complete_projection_name() {
@@ -402,12 +398,47 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_exclusive_until_the_holder_drops() {
+    fn lock_is_exclusive_and_does_not_truncate_the_file() {
         let directory = tempfile::tempdir().unwrap();
         let projection = directory.path().join("projection.git");
+        let lock_path = directory.path().join("projection.git.lock");
+        let contents = b"existing lock contents";
+        std::fs::write(&lock_path, contents).unwrap();
+
         let first = ProjectionLock::acquire(&projection).unwrap();
-        assert!(ProjectionLock::acquire(&projection).is_err());
+        assert!(matches!(
+            ProjectionLock::acquire(&projection),
+            Err(BridgeError::Lock { path, message })
+                if path == lock_path && message == "another Wheat Git projection is already in progress"
+        ));
         drop(first);
-        ProjectionLock::acquire(&projection).unwrap();
+        drop(ProjectionLock::acquire(&projection).unwrap());
+        assert_eq!(std::fs::read(&lock_path).unwrap(), contents);
+    }
+
+    #[test]
+    fn lock_provisions_missing_parent_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("missing/nested");
+        let projection = parent.join("projection.git");
+        let _lock = ProjectionLock::acquire(&projection).unwrap();
+        assert!(parent.join("projection.git.lock").is_file());
+    }
+
+    #[test]
+    fn lock_rejects_a_directory_leaf_and_leaves_it_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let projection = directory.path().join("projection.git");
+        let lock_path = directory.path().join("projection.git.lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        let marker = lock_path.join("keep");
+        std::fs::write(&marker, b"untouched").unwrap();
+
+        assert!(matches!(
+            ProjectionLock::acquire(&projection),
+            Err(BridgeError::Lock { path, .. }) if path == lock_path
+        ));
+        assert!(lock_path.is_dir());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"untouched");
     }
 }

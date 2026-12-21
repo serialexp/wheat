@@ -797,6 +797,19 @@ impl PrivateDirectory {
     }
 }
 
+/// Opens or creates a private lock file without truncating it. The caller
+/// locks the returned handle. On Linux and macOS, `parent` is provisioned and
+/// held without following symlinks, and the leaf must be a singly linked
+/// regular file. Other platforms use the server backend's pathname fallback.
+pub fn open_private_lock_file(parent: &Path, name: &OsStr) -> io::Result<File> {
+    // Require the original name to be exactly one normal component; in
+    // particular, do not let an absolute name replace the portable parent.
+    if Path::new(name).file_name() != Some(name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    PrivateDirectory::open(parent, true)?.write_file(name, true)
+}
+
 /// Removes a private failed-init stage by its name under an open parent. A
 /// replacement directory is never traversed; an overdeep stage is left intact.
 /// Callers must prevent concurrent mutation of the stage itself.
@@ -812,5 +825,30 @@ pub fn remove_staged_directory(parent: &File, name: &OsStr, stage: &File) -> io:
     {
         let _ = (parent, name, stage);
         Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(test)]
+mod lock_file_tests {
+    use super::*;
+
+    #[test]
+    fn private_lock_file_rejects_non_leaf_names_before_provisioning() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("missing");
+        let absolute_name = directory.path().join("elsewhere.lock");
+        for name in [
+            OsStr::new(""),
+            OsStr::new("."),
+            OsStr::new(".."),
+            OsStr::new("child/lock"),
+            OsStr::new("lock/"),
+            absolute_name.as_os_str(),
+        ] {
+            let error = open_private_lock_file(&parent, name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        assert!(!parent.exists());
+        assert!(!absolute_name.exists());
     }
 }
