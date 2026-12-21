@@ -181,7 +181,7 @@ impl RepositoriesDirectory {
             self.network(location.network).root().to_path_buf(),
             Some(networks),
         )?;
-        let stage = NetworkDirectory::new(pending.directory().root());
+        let stage = NetworkDirectory::new(pending.verified_directory()?.root());
         fs::create_dir_all(stage.head_directory(location.repository))?;
         let head = initialize_empty(
             &stage.storage(),

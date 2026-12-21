@@ -121,7 +121,7 @@ impl RepositoriesDirectory {
             return Err(BundleError::Missing(network));
         }
         let pending = RepositoryDirectory::new(destination).begin_create()?;
-        let structure = pending.directory().root().join(STRUCTURE);
+        let structure = pending.verified_directory()?.root().join(STRUCTURE);
         let repositories = directory.repositories()?;
         let mut files = Vec::new();
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
@@ -199,10 +199,11 @@ impl StructureExport {
             repositories,
             files,
         } = self;
-        let stage = pending.directory().root().to_path_buf();
+        let stage = pending.verified_directory()?.root().to_path_buf();
         let structure = stage.join(STRUCTURE);
         let listing = copy_content(&stage, &structure, &repositories, content, limits).await?;
 
+        pending.verified_directory()?;
         validate(&stage, &structure, &listing.states).await?;
 
         // Opening the stores left files only a running store needs; they are not part
@@ -227,6 +228,7 @@ impl StructureExport {
             content_bytes: listing.bytes,
             content_chunks: listing.chunks,
         };
+        pending.verified_directory()?;
         write_new(&stage.join(MANIFEST), &encode_bundle_manifest(&manifest)?)?;
         pending.sync_stage()?;
         pending.install()?;

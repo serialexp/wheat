@@ -148,7 +148,7 @@ impl RepositoryDirectory {
         label: &str,
     ) -> Result<RepositoryHead, RepositoryDirectoryError> {
         let mut pending = self.begin_create()?;
-        let stage = pending.directory().clone();
+        let stage = pending.verified_directory()?;
         let head = initialize_empty(&stage.storage(), &stage.publications(), label).await?;
         pending.sync_stage()?;
         pending.install()?;
@@ -258,7 +258,7 @@ pub(crate) fn copy_files(
     destination: &RepositoryDirectory,
 ) -> Result<(), RepositoryDirectoryError> {
     let mut pending = destination.begin_create()?;
-    let stage = pending.directory().root().to_path_buf();
+    let stage = pending.verified_directory()?.root();
     for file in files {
         let target = stage.join(&file.path);
         if let Some(parent) = target.parent() {
@@ -405,23 +405,38 @@ impl PendingRepository {
         self.lock.parent()
     }
 
-    /// The stage, to build the repository in. Payload APIs still take paths;
-    /// callers must keep the store-owned stage private while they build it.
+    /// The stage's nominal location, for diagnostics and inspection only.
+    /// Use [`Self::verified_directory`] before a path-based payload operation.
     #[must_use]
     pub fn directory(&self) -> &RepositoryDirectory {
         &self.stage
+    }
+
+    /// Authenticate the stage pathname before a path-only backend uses it.
+    /// The private namespace must remain stable throughout that backend's work.
+    pub fn verified_directory(&self) -> Result<&RepositoryDirectory, RepositoryDirectoryError> {
+        let parent = Directory::open(&self.lock.path)?;
+        if !parent.matches(&self.stage_name, &self.stage_handle)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private stage pathname no longer names the opened directory",
+            )
+            .into());
+        }
+        Ok(&self.stage)
     }
 
     pub(crate) fn stage_handle(&self) -> &Directory {
         &self.stage_handle
     }
 
-    pub(crate) fn sync_stage(&self) -> io::Result<()> {
+    /// Makes the contents durable through the held stage handle. Call after closing writers.
+    pub fn sync_stage(&self) -> io::Result<()> {
         crate::durability::sync_staged_handle(&self.stage_handle)
     }
 
     /// Renames the stage into place, never over an existing directory. The caller
-    /// first closes the store and makes the stage durable (`sync_staged_directory`).
+    /// first closes the store and makes the stage durable ([`Self::sync_stage`]).
     pub fn install(&mut self) -> Result<(), RepositoryDirectoryError> {
         let parent = self.lock.parent();
         let destination = self.destination_parent.as_ref().unwrap_or(parent);

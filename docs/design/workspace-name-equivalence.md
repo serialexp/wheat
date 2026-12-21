@@ -14,11 +14,12 @@ Last updated: 2026-12-21
 - [x] **Retained siblings and manual leaves.** Include retained ancestors in collision checks even when their only delta is a removal; authenticate manual unchanged-leaf respelling on restart.
 - [x] **Cleanup ordering.** Verify process interruption and terminal-orphan restart after the journal-unlink barrier on APFS.
 
-- [x] **Differential coverage.** Fixed and extended seeded namespace transitions verified against simulated policies and real Linux and both APFS variants.
+- [x] **Differential coverage.** Fixed and extended seeded namespace transitions verified on Linux and both APFS variants. The model includes retained ancestors and mixed case/normalization boundaries. Native refusal checks that neither workspace metadata nor the durable registry pin advances; success checks that the registry pin advances and clears pending roots.
+
+- [x] **Private namespace verification.** Check the control and store identities and known entries at the path-only handoffs listed below. Publication and stage durability use held directory handles.
 
 ### Outstanding
 
-- [ ] **Private namespace verification.** Check the identity and layout of control and store directories at every handoff to path-only writers.
 - [ ] **Linux casefold and Windows.** Exercise the supported native policies on a casefold-enabled Linux volume and validate the Windows backend before enabling it.
 
 ## Why this exists
@@ -106,7 +107,11 @@ Wheat locks coordinate Wheat writers, not unrelated OS processes.
   working directory and publishes with handle-relative rename.
 - **Store stages:** publication and cleanup use the held directory; APIs that
   take a pathname must check that it still names the held private stage before
-  writing. Unrecognized stage entries are not authority to delete or publish.
+  writing. Repository creation and copy, network import/export, and atomic Git
+  import verify the nominal stage path against its held handle before each
+  path-based phase. A stage whose pathname was replaced is not handed to a
+  path-based writer. Handle-relative publication and cleanup still verify the
+  entry in the held parent; they do not reopen its nominal pathname.
 - **Other child processes:** mirror clone writes to process scratch; source Git
   reads are read-only. Credential helpers are explicitly configured executables
   with inherited cwd/environment, not sandboxed delegated filesystem APIs.

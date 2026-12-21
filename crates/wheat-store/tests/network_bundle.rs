@@ -220,3 +220,42 @@ async fn refusals_and_failures_leave_nothing_behind() {
         .await
         .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finishing_an_export_refuses_a_redirected_stage_before_writing() {
+    let built = built().await;
+    let fixture = &built.fixture;
+    let bundle = fixture.root().join("bundle");
+    let export = fixture
+        .repositories
+        .export_network(built.network_id, &bundle)
+        .unwrap();
+    let stage = fs::read_dir(fixture.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".bundle.wheat-stage-")
+        })
+        .unwrap();
+    let moved = fixture.root().join("original-stage");
+    fs::rename(&stage, &moved).unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(replacement.path(), &stage).unwrap();
+
+    let error = export
+        .finish(&fixture.content.content_store())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fs::read_dir(replacement.path()).unwrap().count(),
+        0,
+        "wrote to replacement: {error}"
+    );
+    assert!(!bundle.exists());
+    assert!(stage.is_symlink());
+    assert!(moved.is_dir());
+}

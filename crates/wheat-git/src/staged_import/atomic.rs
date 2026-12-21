@@ -8,7 +8,6 @@ use thiserror::Error;
 use wheat_store::{
     Durability, LocalPublicationStore, ObjectStoreError, PackedObjectStore,
     PackedStoreTraceSnapshot, RepositoryDirectory, RepositoryDirectoryError, RepositoryHead,
-    sync_staged_directory,
 };
 
 use super::{
@@ -161,8 +160,6 @@ where
     });
     let phase_started = Instant::now();
     let mut pending = RepositoryDirectory::new(destination.as_ref()).begin_create()?;
-    let stage = pending.directory().clone();
-    let staging = stage.root();
     observer(AtomicImportEvent::PhaseFinished {
         phase: AtomicImportPhase::LockAndCleanup,
         elapsed: phase_started.elapsed(),
@@ -173,6 +170,7 @@ where
             phase: AtomicImportPhase::OpenStore,
         });
         let phase_started = Instant::now();
+        let stage = pending.verified_directory()?;
         let (objects, trace) = if traced {
             let (objects, trace) = PackedObjectStore::open_deferred_traced(stage.storage())?;
             (objects, Some(trace))
@@ -184,7 +182,7 @@ where
             elapsed: phase_started.elapsed(),
         });
         let content = objects.content_store();
-        let journal = staging.join("import.sqlite");
+        let journal = stage.root().join("import.sqlite");
         let publications =
             LocalPublicationStore::with_durability(stage.head(), Durability::Deferred);
 
@@ -195,6 +193,7 @@ where
         let mut batch = 0_u64;
         loop {
             let batch_started = Instant::now();
+            pending.verified_directory()?;
             let progress = stage_import_deferred(
                 git_path,
                 &journal,
@@ -229,6 +228,7 @@ where
             phase: AtomicImportPhase::Finalize,
         });
         let phase_started = Instant::now();
+        pending.verified_directory()?;
         let previous_finalize = std::cell::Cell::new(None::<(FinalizePhase, Instant)>);
         let previous_validation =
             std::cell::Cell::new(None::<(wheat_store::RepositoryValidationPhase, Instant)>);
@@ -315,7 +315,7 @@ where
             phase: AtomicImportPhase::FilesystemSync,
         });
         let phase_started = Instant::now();
-        sync_staged_directory(staging)?;
+        pending.sync_stage()?;
         observer(AtomicImportEvent::PhaseFinished {
             phase: AtomicImportPhase::FilesystemSync,
             elapsed: phase_started.elapsed(),

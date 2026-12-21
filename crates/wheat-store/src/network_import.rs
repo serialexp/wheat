@@ -315,7 +315,7 @@ impl RepositoriesDirectory {
                 directory.root().to_path_buf(),
                 Some(networks),
             )?;
-            let stage = NetworkDirectory::new(staged.directory().root());
+            let stage = NetworkDirectory::new(staged.verified_directory()?.root());
             copy_incoming(&incoming.files, stage.root())?;
             for repository in &incoming.repositories {
                 if !network_has_head(staged.stage_handle(), *repository)? {
@@ -323,6 +323,7 @@ impl RepositoriesDirectory {
                 }
             }
             add_content(content, &feed, limits).await?;
+            staged.verified_directory()?;
             validate_stage(&stage, &incoming.repositories, content).await?;
             remove_skipped(&staged.stage_handle().child(OsStr::new("storage"))?, 1)?;
             staged.sync_stage()?;
