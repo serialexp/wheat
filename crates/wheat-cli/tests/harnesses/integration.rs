@@ -124,6 +124,8 @@ mod workspace_add_all;
 mod workspace_diff;
 #[path = "../workspace_name_equivalence.rs"]
 mod workspace_name_equivalence;
+#[path = "../workspace_name_equivalence_model.rs"]
+mod workspace_name_equivalence_model;
 #[path = "../workspace_registry.rs"]
 mod workspace_registry;
 #[path = "../workspace_restore.rs"]
