@@ -582,3 +582,123 @@ fn initial_target_rejects_case_aliases_in_parent_components() {
 fn initial_target_rejects_normalization_aliases_in_parent_components() {
     assert_initial_target_paths(NORMALIZATION_PARENTS);
 }
+#[test]
+fn absent_source_parent_does_not_hide_retained_target_parent() {
+    for [before, after] in [["Reports", "reports"], ["caf\u{e9}", "cafe\u{301}"]] {
+        let fixture = Fixture::new();
+        if !names_alias(&fixture, [before, after]) {
+            continue;
+        }
+        let keep = format!("{before}/keep");
+        let drop = format!("{before}/drop");
+        fixture.commit(None, &[(&keep, b"keep"), (&drop, b"drop")]);
+        assert_success(fixture.import().output().unwrap());
+        fs::remove_dir_all(fixture.workspace.join(before)).unwrap();
+        let metadata = fixture.workspace.join(".wheat/workspace.meta");
+        let old = fs::read(&metadata).unwrap();
+        // Pull can reject dirty tracked paths before the planner runs. Exercise
+        // the shared materialization boundary directly.
+        use wheat_client::{
+            discovery::resolve_context, dot_git::DotGitGate, local, materialization,
+        };
+        use wheat_core::{ContentId, DirectoryEntry, DirectoryNode, FileKind, FileValue};
+        use wheat_store::{MerkleTreeStore, PublicationStore as _};
+        let mut context = resolve_context(&fixture.workspace, None).unwrap();
+        let repository = local::open(&context.store_root).unwrap();
+        let trees = MerkleTreeStore::new(&repository.objects);
+        let head = repository.heads.read().unwrap();
+        let basis = context.workspace.basis;
+        let error = local::runtime().unwrap().block_on(async {
+            let file = DirectoryEntry::File(FileValue {
+                content: ContentId::of(b"keep"),
+                kind: FileKind::Regular,
+            });
+            let kept = trees
+                .write_node(&DirectoryNode::new([("keep".into(), file)]).unwrap())
+                .await
+                .unwrap();
+            let added = trees
+                .write_node(&DirectoryNode::new([("new".into(), file)]).unwrap())
+                .await
+                .unwrap();
+            let target = trees
+                .write_node(
+                    &DirectoryNode::new([
+                        (before.into(), DirectoryEntry::Directory(kept)),
+                        (after.into(), DirectoryEntry::Directory(added)),
+                    ])
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            materialization::materialize(
+                &context.root,
+                &repository,
+                &mut context.workspace,
+                head,
+                Some("main".into()),
+                basis,
+                None,
+                target,
+                DotGitGate::Refuse,
+            )
+            .await
+            .unwrap_err()
+        });
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("workspace name collision")
+                && message.contains(&format!("{before:?}"))
+                && message.contains(&format!("{after:?}")),
+            "{message}"
+        );
+        assert!(visible_entries(&fixture.workspace).is_empty());
+        assert_eq!(fs::read(&metadata).unwrap(), old);
+        assert_no_materialization_intent(&fixture.workspace);
+    }
+}
+
+#[test]
+fn manually_respelled_leaf_is_adopted_without_mutation() {
+    for pair @ [before, after] in [CASE, NORMALIZATION] {
+        let fixture = Fixture::new();
+        if !names_alias(&fixture, pair) {
+            continue;
+        }
+        let parent = fixture.commit(None, &[(before, RENAME_CONTENTS)]);
+        assert_success(fixture.import().output().unwrap());
+        let metadata = fixture.workspace.join(".wheat/workspace.meta");
+        let old = fs::read(&metadata).unwrap();
+        let intermediate = fixture.workspace.join("manual-rename-intermediate");
+        fs::rename(fixture.workspace.join(before), &intermediate).unwrap();
+        let live = fixture.workspace.join(after);
+        fs::rename(intermediate, &live).unwrap();
+        // A hardlink proves adoption keeps the actual leaf rather than replacing
+        // it with newly staged bytes. Its independent spelling is untracked.
+        let sibling = fixture.workspace.join("untracked.txt");
+        fs::hard_link(&live, &sibling).unwrap();
+        fixture.commit(Some(&parent), &[(after, RENAME_CONTENTS)]);
+        let mut pull = fixture.wheat(&["pull", fixture.source.to_str().unwrap()]);
+        interrupt_at(&mut pull, "journal-created");
+        let output = pull.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&metadata).unwrap(), old);
+        assert_success(fixture.wheat(&["status"]).output().unwrap());
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            fs::metadata(&live).unwrap().ino(),
+            fs::metadata(&sibling).unwrap().ino()
+        );
+        assert_eq!(fs::read(&sibling).unwrap(), RENAME_CONTENTS);
+        let mut expected = [after, "untracked.txt"];
+        expected.sort_unstable();
+        assert_eq!(visible_entries(&fixture.workspace), expected);
+        assert_ne!(fs::read(&metadata).unwrap(), old);
+        assert_no_materialization_intent(&fixture.workspace);
+    }
+}

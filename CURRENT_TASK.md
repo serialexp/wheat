@@ -776,3 +776,49 @@ representation and replay invariants before implementing modes. Restore abort
 keeps the completed prefix and returns the in-flight displaced value only with
 no-replace; an occupied destination preserves the journal and the data at a
 reported rollback path.
+
+### Second macOS review — Windows implementation paused
+
+Steering's follow-up through `061bdab` keeps the macOS review on HOLD and
+Windows implementation paused. Design decisions are recorded in local
+`0099b41`; the unlanded Windows test changes were removed. No push or release.
+
+- Namespace findings 1/5: deterministic native APFS baseline `f6a7d865f0f5`
+  failed both, with a direct materialization test for a missing retained source
+  parent (CLI pull's earlier dirty-workspace gate would mask it). Fixed code
+  derives affected target membership and kind from the target tree's directory
+  page, and records a separately checked non-mutating adoption for manually
+  respelled unchanged leaves. Native focused job `3e191de5c71f`: 11/11 on each
+  APFS variant. Linux build `460d3ec20963` was blocked by a concurrent store API
+  edit; combined follow-up `97ff5a8b5bee` queued. Model worker owns the generator
+  and harness; `ea3a2e70c215` passed 2/2 on case-sensitive APFS, but default APFS
+  hit preflight completion for `0xd03f Leaves` (source `report`, model target
+  `report` + `Report` with the same bytes). Investigating whether the imported
+  view actually holds the modeled target names before attributing this to the
+  planner. Job `c7fb9587e025` confirmed the imported tree already lacked
+  `report`; worker is switching to canonical Wheat fixtures and checking whether
+  Git's index or Wheat import removed the spelling. Recovery after adoption's
+  journal publication passed on both APFS variants (`079b4058d0d3`). Larger
+  ignored run still pending.
+- Cache: stock SQLite resolves `/proc/self/fd` symlinks in its own Unix VFS,
+  so a procfs spelling alone is not capability confinement. The held control
+  descriptor supplies a checked spelling (Linux procfs readlink; macOS
+  `F_GETPATH`); verify parent before and after SQLite open, SQLite NOFOLLOW,
+  main leaf identity before/after plus `SQLITE_FCNTL_HAS_MOVED`, sidecars with
+  no-follow and single-link checks, and parent again before cache writes.
+  Residual assumption: the private control namespace has cooperative writers;
+  stock SQLite can still re-resolve paths during VFS operations and this does
+  not defeat a concurrent ABA substitution. Clock and corruption cleanup are
+  handle-relative. Native baseline `787f9e370612` overwrote the outside clock
+  referent. Fixed `82b99f9d3f71`: 7/7 each on both APFS variants. Scan worker is
+  changing caller to `StatCache::open_in` with the lock's control handle; remove
+  transitional path wrapper once integrated.
+- Delegated work: Git same-path refresh and loose/contains checked errors
+  `01a299be-26d1-7c01-a744-3c22d11fc1d2`; descriptor-safe store publication and
+  bounded deep cleanup `01a299be-26d4-7183-8049-26ce3432de0e`; workspace
+  walk/scan/ignore plus submodule directory boundary
+  `01a299be-26d4-7183-8049-275ce98835b0`; namespace model
+  `01a299be-961e-7dd0-996f-a662abdf24ab`; filesystem lint and full inventory
+  `01a299c6-c711-7b02-9d0d-eedc8be8d1ea`. Reuse Ruth scratch, don't copy a
+  half-edited Linux worktree over the coherent native baselines. The case-
+  sensitive image is still mounted; detach before scratch cleanup.

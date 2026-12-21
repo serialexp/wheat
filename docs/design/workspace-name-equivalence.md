@@ -11,10 +11,12 @@ Last updated: 2026-12-21
 - [x] **Namespace preflight.** Verify affected parent namespaces before publishing a journal.
 - [x] **Spelling-only operation.** Journal, apply, authenticate, and recover a native single-entry rename; verify manual parent renames without moving any entries.
 - [x] **Verification.** Exercise ASCII case and Unicode normalization on both APFS variants and byte-exact Linux.
+- [x] **Retained siblings and manual leaves.** Include retained ancestors in collision checks even when their only delta is a removal; authenticate manual unchanged-leaf respelling on restart.
 - [x] **Cleanup ordering.** Verify process interruption and terminal-orphan restart after the journal-unlink barrier on APFS.
 
 ### Outstanding
 
+- [ ] **Differential coverage.** Run seeded namespace transitions against a simulated policy and native Linux and both APFS variants.
 - [ ] **Linux casefold and Windows.** Exercise the supported native policies on a casefold-enabled Linux volume and validate the Windows backend before enabling it.
 
 ## Why this exists
@@ -23,7 +25,7 @@ Wheat tree paths are byte-distinct UTF-8. The materializing filesystem may treat
 
 ## Namespace preflight
 
-Walk affected directories under the selected workspace root descriptor. Build a per-parent set of proposed target children, including directory components, so validation detects aliased leaves and aliased file/directory or directory/directory components. Include untouched siblings in affected parents, not the entire unchanged tree. Initial materialization necessarily validates the entire proposed tree. Explicit restore, submodule directories, and protected control names participate in the same rules.
+Walk affected directories under the selected workspace root descriptor. Build a per-parent set of proposed target children, including directory components, so validation detects aliased leaves and aliased file/directory or directory/directory components. Use the delta to identify affected parents, but take target membership and kind from the target directory itself. A retained ancestor may appear in the delta only because a descendant is removed. Include untouched siblings in affected parents, not the entire unchanged tree. Initial materialization necessarily validates the entire proposed tree. Explicit restore, submodule directories, and protected control names participate in the same rules.
 
 Ask the filesystem about equivalence: use exclusive marker creates in a private descriptor-relative probe directory, not host OS checks, ASCII folding, or a Unicode library's version of normalization. A collision resolves to the prior marker and reports both spellings. A probe must model the specific parent, including per-directory settings on Linux and Windows. Verify that the backend can create a probe with matching semantics, or reject the operation; a sibling on the same device is not by itself sufficient. For yet-uncreated parents, probe the semantics that Wheat will actually inherit when creating them. Do not follow a link or cross into a different mounted filesystem to compare names. Remove scratch entries on ordinary failures; no tracked files, install journal, or pin is changed on a preflight refusal.
 
@@ -65,7 +67,7 @@ automatically respelled. The immutable journal is the durable intent for this
 phase. The executor checks the exact source or destination spelling in one scan
 per affected parent, authenticates the bytes, and verifies the resulting names
 in a second scan before ordinary batched installs begin. Nothing is staged or
-exchanged for a spelling-only operation.
+exchanged for a spelling-only operation. If the user has already respelled an unchanged leaf, the journal records a non-mutating adoption: the old spelling must be an alias and must not exist as an exact entry, and the new spelling and content must match the pinned values. Recovery repeats these checks before advancing the pin.
 
 ## Verification boundary
 

@@ -426,6 +426,13 @@ enum RespellMode {
     Exclusive,
     ReplaceAlias,
     AdoptDirectory,
+    AdoptLeaf,
+}
+
+impl RespellMode {
+    fn renames(self) -> bool {
+        matches!(self, Self::Exclusive | Self::ReplaceAlias)
+    }
 }
 
 impl From<RespellMode> for sys::Rename {
@@ -433,7 +440,9 @@ impl From<RespellMode> for sys::Rename {
         match mode {
             RespellMode::Exclusive => Self::NoReplace,
             RespellMode::ReplaceAlias => Self::Replace,
-            RespellMode::AdoptDirectory => unreachable!("adoption does not rename"),
+            RespellMode::AdoptDirectory | RespellMode::AdoptLeaf => {
+                unreachable!("adoption does not rename")
+            }
         }
     }
 }

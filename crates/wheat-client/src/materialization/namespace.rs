@@ -72,7 +72,7 @@ pub(super) async fn preflight_names<'a>(
     let mut lookup = Vec::new();
     let mut path = Vec::<String>::new();
     let store = MerkleTreeStore::new(&repository.objects);
-    for (relative, children) in parents {
+    for (relative, mut children) in parents {
         let mut directory = lock.root().try_clone()?;
         let mut inherited = false;
         for component in relative
@@ -102,7 +102,7 @@ pub(super) async fn preflight_names<'a>(
             path[used].push_str(component);
             used += 1;
         }
-        let untouched = if let Some(tree) = target_tree {
+        let target_entries = if let Some(tree) = target_tree {
             let limit = std::num::NonZeroUsize::new(MAX_SELECTED_FILES + 1).unwrap();
             match store
                 .list_directory(tree, &path[..used], None, limit)
@@ -120,13 +120,32 @@ pub(super) async fn preflight_names<'a>(
         } else {
             Vec::new()
         };
+        // The delta chooses which parents to examine, not which children survive.
+        // An ancestor of a removal can still occupy a target namespace slot.
+        if target_tree.is_some() {
+            for child in children.values_mut() {
+                child.target = false;
+                child.directory = false;
+            }
+            for (name, entry) in &target_entries {
+                if let Some(child) = children.get_mut(name.as_str()) {
+                    child.target = true;
+                    child.directory = match entry {
+                        wheat_core::DirectoryEntry::Directory(_) => true,
+                        wheat_core::DirectoryEntry::File(value) => {
+                            value.kind == FileKind::GitSubmodule
+                        }
+                    };
+                }
+            }
+        }
         // This buffer borrows the current decoded tree directory and cannot
         // outlive it. Other per-parent scratch is reused.
-        let mut names = Vec::with_capacity(children.len() + untouched.len() + RESERVED.len());
+        let mut names = Vec::with_capacity(children.len() + target_entries.len() + RESERVED.len());
         names.extend(children.keys().copied());
         let affected = names.len();
         names.extend(
-            untouched
+            target_entries
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .filter(|name| !children.contains_key(name)),
@@ -259,6 +278,33 @@ pub(super) async fn preflight_names<'a>(
                 continue;
             }
             let from = names[index];
+            if let Some(source_index) = child.source
+                && let Some(to_index) = targets[aliases[index]]
+                && to_index < affected
+                && exact[to_index].is_some()
+                && let Some(destination_index) = children[names[to_index]].destination
+                && let Some(old) = installs[source_index].old
+                && installs[source_index].new.is_none()
+                && !installs[source_index].empty_directory
+                && installs[destination_index].old.is_none()
+                && installs[destination_index].new == Some(old)
+                && !installs[destination_index].empty_directory
+                && authenticate_leaf_at(
+                    &directory,
+                    names[to_index],
+                    &value_preimage(&repository.content, old)?,
+                )?
+            {
+                pairs.push((
+                    source_index,
+                    destination_index,
+                    Respell {
+                        from: from.to_owned(),
+                        mode: RespellMode::AdoptLeaf,
+                    },
+                ));
+                continue;
+            }
             if child.source.is_none()
                 && let Some(to_index) = targets[aliases[index]]
                 && to_index < affected
@@ -345,7 +391,7 @@ pub(super) fn apply_respellings(
     let mut parents = BTreeMap::<&str, Vec<(&Install, &Respell, &str)>>::new();
     for install in installs {
         if let Some(respell) = &install.respell
-            && respell.mode != RespellMode::AdoptDirectory
+            && respell.mode.renames()
         {
             let (parent, to) = split_leaf(&install.path);
             parents
@@ -421,8 +467,8 @@ pub(super) fn apply_respellings(
     }
     Ok(())
 }
-/// Verify user-performed directory respelling without authorizing any filesystem
-/// mutation. Every paired leaf must differ by exactly one ancestor component.
+/// Verify user-performed respelling without authorizing filesystem mutation.
+/// A pair differs by exactly one component: a directory or the leaf itself.
 pub(super) fn authenticate_adoptions(
     root: &File,
     control: &File,
@@ -430,17 +476,29 @@ pub(super) fn authenticate_adoptions(
     installs: &[Install],
 ) -> Result<()> {
     let mut parents = BTreeMap::<&str, BTreeSet<&str>>::new();
-    let mut aliases = BTreeMap::<&str, BTreeSet<(&str, &str)>>::new();
+    let mut aliases = BTreeMap::<&str, BTreeSet<(&str, &str, bool)>>::new();
     for install in installs {
-        let Some(adoption) = install
-            .respell
-            .as_ref()
-            .filter(|r| r.mode == RespellMode::AdoptDirectory)
-        else {
+        let Some(adoption) = install.respell.as_ref().filter(|r| !r.mode.renames()) else {
             continue;
         };
-        let (from_parent, from_leaf) = split_leaf(&adoption.from);
         let (to_parent, to_leaf) = split_leaf(&install.path);
+        if adoption.mode == RespellMode::AdoptLeaf {
+            aliases
+                .entry(to_parent)
+                .or_default()
+                .insert((&adoption.from, to_leaf, false));
+            let mut relative = to_parent;
+            let mut child = to_leaf;
+            loop {
+                parents.entry(relative).or_default().insert(child);
+                if relative.is_empty() {
+                    break;
+                }
+                (relative, child) = split_leaf(relative);
+            }
+            continue;
+        }
+        let (from_parent, from_leaf) = split_leaf(&adoption.from);
         ensure!(
             from_leaf == to_leaf,
             "manually renamed directory changes the tracked leaf spelling"
@@ -455,7 +513,7 @@ pub(super) fn authenticate_adoptions(
             let common = &to_parent[..offset.saturating_sub(1)];
             if from != to {
                 differences += 1;
-                aliases.entry(common).or_default().insert((from, to));
+                aliases.entry(common).or_default().insert((from, to, true));
             }
             parents.entry(common).or_default().insert(to);
             offset += to.len() + 1;
@@ -476,13 +534,14 @@ pub(super) fn authenticate_adoptions(
         names.clear();
         names.extend(children);
         let exact_count = names.len();
-        if let Some(pairs) = aliases.get(relative) {
-            names.extend(pairs.iter().flat_map(|&(from, to)| [from, to]));
+        let pairs = aliases.get(relative);
+        if let Some(pairs) = pairs {
+            names.extend(pairs.iter().flat_map(|&(from, to, _)| [from, to]));
             let classes = namespace.compare_siblings(control, &names)?;
             for i in (exact_count..names.len()).step_by(2) {
                 ensure!(
                     classes[i] == classes[i + 1],
-                    "manually renamed directory names {:?} and {:?} are not aliases",
+                    "manually renamed names {:?} and {:?} are not aliases",
                     names[i],
                     names[i + 1]
                 );
@@ -491,23 +550,26 @@ pub(super) fn authenticate_adoptions(
         let live = namespace.exact_live_kinds(&names)?;
         ensure!(
             live[..exact_count].iter().all(Option::is_some),
-            "manually renamed directory does not have the exact target spellings under {relative:?}"
+            "manually renamed entries do not have the exact target spellings under {relative:?}"
         );
-        for i in (exact_count..names.len()).step_by(2) {
+        for (i, &(_, _, directory)) in (exact_count..names.len())
+            .step_by(2)
+            .zip(pairs.into_iter().flatten())
+        {
             ensure!(
-                live[i].is_none() && live[i + 1] == Some(sys::EntryKind::Directory),
-                "manually renamed directory {:?} has not been stored as {:?}",
+                live[i].is_none()
+                    && live[i + 1]
+                        .is_some_and(|kind| (kind == sys::EntryKind::Directory) == directory),
+                "manually renamed entry {:?} has not been stored as {:?}",
                 names[i],
                 names[i + 1]
             );
         }
     }
-    for install in installs.iter().filter(|install| {
-        install
-            .respell
-            .as_ref()
-            .is_some_and(|r| r.mode == RespellMode::AdoptDirectory)
-    }) {
+    for install in installs
+        .iter()
+        .filter(|install| install.respell.as_ref().is_some_and(|r| !r.mode.renames()))
+    {
         let expected = value_preimage(
             &repository.content,
             install
@@ -521,7 +583,7 @@ pub(super) fn authenticate_adoptions(
                 &expected,
                 MAX_FILE_BYTES
             )?,
-            "tracked path {:?} in manually renamed directory has changed; preserved workspace bytes",
+            "manually renamed tracked path {:?} has changed; preserved workspace bytes",
             install.path
         );
     }
