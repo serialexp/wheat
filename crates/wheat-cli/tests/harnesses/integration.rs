@@ -80,6 +80,9 @@ mod materialization_recovery;
 mod phase1_acceptance;
 #[path = "../pinned_view.rs"]
 mod pinned_view;
+#[cfg(target_os = "linux")]
+#[path = "../private_store_trace.rs"]
+mod private_store_trace;
 #[path = "../publish_hooks.rs"]
 mod publish_hooks;
 #[path = "../quiesce.rs"]

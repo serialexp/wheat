@@ -487,6 +487,21 @@ fn publish_library_with(
     format!("http://127.0.0.1:{}", serve(served, before_first_request))
 }
 
+/// Prepared for the Linux trace audit: setup is untraced, the caller runs checkout.
+#[cfg(target_os = "linux")]
+pub(crate) fn private_store_trace_fixture() -> (tempfile::TempDir, PathBuf, String) {
+    let fixture = Fixture::new("");
+    let base = publish_library(&fixture);
+    fs::write(
+        fixture.path(".gitmodules"),
+        "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ../lib.git\n",
+    )
+    .unwrap();
+    fixture.ok(&["change", "new", "-m", "describe lib"]);
+    fixture.ok(&["add", ".gitmodules"]);
+    (fixture.root, fixture.workspace, format!("{base}/super.git"))
+}
+
 #[test]
 fn submodule_update_clones_the_pinned_commit_and_never_an_orphan() {
     // The URL is only known once the server runs, so the fixture's `.gitmodules` is

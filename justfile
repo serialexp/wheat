@@ -33,6 +33,10 @@ test *ARGS:
     cargo nextest run --workspace --all-targets {{ARGS}}
     cargo test --workspace --doc
 
+# Opt-in Linux private-store syscall audit. Requires strace with -yy support.
+private-store-trace:
+    cargo nextest run -j 2 -p wheat-cli --run-ignored only --no-capture -E 'test(=private_store_trace::audits_private_store_cli_paths)'
+
 # Regenerate or verify Wheat's committed canonical-object wire types.
 gen-schema:
     ./scripts/wheat-gen-schema
