@@ -3709,7 +3709,7 @@ fn recover_repack_intent(
     };
     let mut encoded = Vec::new();
     // The intent contains two catalog references at most, not a snapshot.
-    input.take(4097).read_to_end(&mut encoded)?;
+    (&input).take(4097).read_to_end(&mut encoded)?;
     if encoded.len() > 4096 {
         return Err(CatalogError::Corrupt("oversized repack intent"));
     }
@@ -3722,43 +3722,107 @@ fn recover_repack_intent(
     if current == old {
         let snapshot_name = catalog_snapshot_name(new.0, &new.1);
         let snapshot_name = OsStr::new(&snapshot_name);
-        let mut encoded = Vec::new();
-        catalogs
-            .read_file(snapshot_name)?
-            .take(MAX_SNAPSHOT_BYTES + 1)
-            .read_to_end(&mut encoded)?;
-        if encoded.len() as u64 > MAX_SNAPSHOT_BYTES {
-            return Err(CatalogError::Corrupt("oversized repack snapshot"));
-        }
-        if blake3::hash(&encoded).as_bytes() != &new.1 {
-            return Err(CatalogError::Corrupt("catalog record identity"));
-        }
-        let snapshot = decode_physical_catalog_snapshot(&encoded)?;
-        if snapshot.generation != new.0 {
-            return Err(CatalogError::Corrupt("repack intent new generation"));
-        }
-        for source in &snapshot.segments {
-            let name = sealed_segment_name(source.generation, source.sequence, &source.segment);
-            let name = OsStr::new(&name);
-            let reader = SegmentReader::open(segments.read_file(name)?)?;
-            if reader.id().0 != source.segment
-                || reader.metadata().total_length != source.stored_length
-            {
-                return Err(CatalogError::Corrupt("repack intent replacement segment"));
+        // A prior rollback can have removed the snapshot, but only after its
+        // replacement segment removals crossed the durability barrier.
+        match catalogs.read_file(snapshot_name) {
+            Ok(snapshot) => {
+                rollback_repack_segments(segments, snapshot, new)?;
+                if durability == Durability::Durable {
+                    segments.sync()?;
+                    // The snapshot is the record of which segment leaves to retire.
+                    // On Darwin flush the device after syncing their directory.
+                    #[cfg(target_os = "macos")]
+                    input.sync_all()?;
+                }
+                repack_recovery_cut("segments-durable");
+                catalogs.unlink(snapshot_name)?;
+                repack_recovery_cut("snapshot-unlinked");
             }
-            drop(reader);
-            segments.unlink(name)?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        catalogs.unlink(snapshot_name)?;
         if durability == Durability::Durable {
-            segments.sync()?;
             catalogs.sync()?;
+            #[cfg(target_os = "macos")]
+            input.sync_all()?;
         }
     }
-    // When the new head is authoritative, normal opening authenticates it and
-    // then retires the old generation. The intent can be removed now because
-    // both branches have reached a self-describing authority.
-    remove_durable_file(root, name, durability)
+    // The authoritative head is self-describing. Do not retire the intent
+    // until all rollback evidence is no longer needed.
+    repack_recovery_cut("before-intent-unlink");
+    match root.unlink(name) {
+        Ok(()) => {
+            repack_recovery_cut("intent-unlinked");
+            if durability == Durability::Durable {
+                root.sync()?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn rollback_repack_segments(
+    segments: &PrivateDirectory,
+    snapshot_file: File,
+    new: (u64, [u8; 32]),
+) -> Result<(), CatalogError> {
+    let mut encoded = Vec::new();
+    snapshot_file
+        .take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut encoded)?;
+    if encoded.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(CatalogError::Corrupt("oversized repack snapshot"));
+    }
+    if blake3::hash(&encoded).as_bytes() != &new.1 {
+        return Err(CatalogError::Corrupt("catalog record identity"));
+    }
+    let snapshot = decode_physical_catalog_snapshot(&encoded)?;
+    if snapshot.generation != new.0 {
+        return Err(CatalogError::Corrupt("repack intent new generation"));
+    }
+    for source in &snapshot.segments {
+        let name = sealed_segment_name(source.generation, source.sequence, &source.segment);
+        let name = OsStr::new(&name);
+        if source.generation != new.0 {
+            return Err(CatalogError::Corrupt(
+                "repack intent replacement generation",
+            ));
+        }
+        let file = match segments.read_file(name) {
+            Ok(file) => file,
+            // Already unlinked by an interrupted rollback. Other I/O
+            // failures and misidentified files are not treated as absent.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let reader = SegmentReader::open(file)?;
+        if reader.id().0 != source.segment || reader.metadata().total_length != source.stored_length
+        {
+            return Err(CatalogError::Corrupt("repack intent replacement segment"));
+        }
+        drop(reader);
+        segments.unlink(name)?;
+        repack_recovery_cut("segment-unlinked");
+    }
+    Ok(())
+}
+
+#[inline]
+fn repack_recovery_cut(_step: &str) {
+    #[cfg(test)]
+    REPACK_RECOVERY_TEST.with(|test| {
+        if test.get() == Some(_step) {
+            // Exit the child without unwinding or running Session::drop.
+            std::process::exit(71);
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPACK_RECOVERY_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 fn atomic_write(

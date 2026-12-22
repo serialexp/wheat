@@ -224,6 +224,137 @@ fn interrupted_repack_recovers_old_or_new_authority() {
 }
 
 #[test]
+fn repack_rollback_resumes_after_replacement_or_snapshot_was_removed() {
+    // These are the durable namespace states left by prior rollback attempts;
+    // some files can be absent even though the original intent remains.
+    for missing_snapshot in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let values = [
+            record(b"resume first"),
+            record(b"resume second"),
+            record(b"resume third"),
+        ];
+        let mut store =
+            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
+                .unwrap();
+        store.put_records(&values).unwrap();
+        let retained = publication_names(root.path());
+        let head_before = fs::read(root.path().join("catalog.head")).unwrap();
+        store.test_set_repack_failpoint(RepackFailpoint::AfterIntent);
+        assert!(repack(&mut store).is_err());
+        drop(store);
+
+        let staged = publication_names(root.path());
+        let mut replacements = staged.0.iter().filter(|name| !retained.0.contains(name));
+        let first = replacements.next().unwrap();
+        assert!(replacements.clone().next().is_some());
+        fs::remove_file(root.path().join("segments").join(first)).unwrap();
+        if missing_snapshot {
+            for name in replacements {
+                fs::remove_file(root.path().join("segments").join(name)).unwrap();
+            }
+            let snapshot = staged
+                .1
+                .iter()
+                .find(|name| !retained.1.contains(name))
+                .unwrap();
+            fs::remove_file(root.path().join("catalog").join(snapshot)).unwrap();
+        }
+
+        for _ in 0..2 {
+            let mut reopened =
+                PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+            for value in values {
+                assert_value(&mut reopened, value);
+            }
+            assert_eq!(publication_names(root.path()), retained);
+            assert_eq!(
+                fs::read(root.path().join("catalog.head")).unwrap(),
+                head_before
+            );
+            assert!(!root.path().join("repack.intent").exists());
+        }
+    }
+}
+
+#[test]
+fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
+    use std::process::Command;
+
+    const CHILD_TEST: &str =
+        "packed::catalog_tests::repack_rollback_survives_repeated_process_exit_at_each_boundary";
+    const CHILD: &str = "WHEAT_TEST_REPACK_RECOVERY_STEP";
+    const ROOT: &str = "WHEAT_TEST_REPACK_RECOVERY_ROOT";
+    if let Some(step) = std::env::var_os(CHILD) {
+        let step = step.into_string().unwrap().leak();
+        REPACK_RECOVERY_TEST.with(|test| test.set(Some(step)));
+        let root = std::env::var_os(ROOT).unwrap();
+        let _store = PackedCatalog::open(root, crate::Durability::Durable).unwrap();
+        panic!("did not reach recovery cut {step}");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let values = [
+        record(b"resume first"),
+        record(b"resume second"),
+        record(b"resume third"),
+    ];
+    let mut store =
+        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
+            .unwrap();
+    store.put_records(&values).unwrap();
+    let retained = publication_names(root.path());
+    let old_head = fs::read(root.path().join("catalog.head")).unwrap();
+    store.test_set_repack_failpoint(RepackFailpoint::AfterIntent);
+    assert!(repack(&mut store).is_err());
+    drop(store);
+    let staged = publication_names(root.path());
+    let replacements = staged
+        .0
+        .iter()
+        .filter(|name| !retained.0.contains(name))
+        .count();
+    assert!(replacements >= 2);
+    let cut = |step| {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD, step)
+            .env(ROOT, root.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(71),
+            "cut {step}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(
+            fs::read(root.path().join("catalog.head")).unwrap(),
+            old_head
+        );
+    };
+    for _ in 0..replacements {
+        cut("segment-unlinked");
+    }
+    for step in [
+        "segments-durable",
+        "snapshot-unlinked",
+        "before-intent-unlink",
+        "intent-unlinked",
+    ] {
+        cut(step);
+    }
+    for _ in 0..2 {
+        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        for value in values {
+            assert_value(&mut store, value);
+        }
+        assert_eq!(publication_names(root.path()), retained);
+        assert!(!root.path().join("repack.intent").exists());
+    }
+}
+
+#[test]
 fn repack_inventory_limit_fails_before_publication() {
     let root = tempfile::tempdir().unwrap();
     let values = [record(b"limit one"), record(b"limit two")];
