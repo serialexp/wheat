@@ -445,6 +445,31 @@ mod session_tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn control_records_publish_in_the_held_directory_and_clean_failed_temps() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("packed");
+        fs::create_dir(&root).unwrap();
+        let held = PrivateDirectory::open(&root, false).unwrap();
+        let displaced = scratch.path().join("displaced");
+        fs::rename(&root, &displaced).unwrap();
+        fs::create_dir(&root).unwrap();
+        let head = Some((1, [1; 32]));
+        write_catalog_head(&held, head, Durability::Durable).unwrap();
+        assert_eq!(
+            read_catalog_head(&displaced.join(CATALOG_HEAD_FILE)).unwrap(),
+            head
+        );
+        assert!(!root.join(CATALOG_HEAD_FILE).exists());
+
+        fs::create_dir(displaced.join(REPACK_INTENT_FILE)).unwrap();
+        assert!(write_repack_intent(&held, head, (2, [2; 32]), Durability::Deferred).is_err());
+        assert_eq!(fs::read_dir(&displaced).unwrap().count(), 2);
+        assert!(displaced.join(REPACK_INTENT_FILE).is_dir());
+        assert!(!root.join(REPACK_INTENT_FILE).exists());
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -828,7 +853,7 @@ impl PackedCatalog {
             Ok(head) => head,
             Err(CatalogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 let head = latest_catalog_head(&catalogs, &segments)?;
-                write_catalog_head(&root, &catalog_head_path, head, durability)?;
+                write_catalog_head(&session.root, head, durability)?;
                 head
             }
             Err(error) => return Err(error),
@@ -1399,8 +1424,7 @@ impl PackedCatalog {
             finalized.metadata.total_length,
         )?;
         write_catalog_head(
-            &self.root,
-            &self.root.join(CATALOG_HEAD_FILE),
+            &self.session.root,
             Some((generation, digest)),
             self.durability,
         )?;
@@ -1795,8 +1819,7 @@ impl PackedCatalog {
         let digest =
             self.publish_appended_authority(generation, sealed.id.0, sealed.metadata.total_length)?;
         write_catalog_head(
-            &self.root,
-            &self.root.join(CATALOG_HEAD_FILE),
+            &self.session.root,
             Some((generation, digest)),
             self.durability,
         )?;
@@ -2332,7 +2355,7 @@ impl PackedCatalog {
         let digest =
             publish_physical_snapshot(&self.root, &self.catalogs, &snapshot, self.durability)?;
         write_repack_intent(
-            &self.root,
+            &self.session.root,
             self.generation.zip(self.head),
             (next_generation, digest),
             self.durability,
@@ -2342,8 +2365,7 @@ impl PackedCatalog {
             return Err(CatalogError::Corrupt("test failure after repack intent"));
         }
         write_catalog_head(
-            &self.root,
-            &self.root.join(CATALOG_HEAD_FILE),
+            &self.session.root,
             Some((next_generation, digest)),
             self.durability,
         )?;
@@ -3325,13 +3347,12 @@ fn read_catalog_head(path: &Path) -> Result<CatalogHead, CatalogError> {
 }
 
 fn write_catalog_head(
-    root: &Path,
-    path: &Path,
+    root: &PrivateDirectory,
     head: CatalogHead,
     durability: Durability,
 ) -> Result<(), CatalogError> {
     let encoded = encode_physical_catalog_head(head.map(catalog_ref))?;
-    atomic_write(root, path, &encoded, durability)
+    atomic_write(root, OsStr::new(CATALOG_HEAD_FILE), &encoded, durability)
 }
 
 fn catalog_ref((generation, digest): (u64, [u8; 32])) -> PhysicalCatalogRef {
@@ -3479,7 +3500,7 @@ fn latest_catalog_head(
 }
 
 fn write_repack_intent(
-    root: &Path,
+    root: &PrivateDirectory,
     old: CatalogHead,
     new: (u64, [u8; 32]),
     durability: Durability,
@@ -3488,7 +3509,7 @@ fn write_repack_intent(
         old: old.map(catalog_ref),
         new: catalog_ref(new),
     })?;
-    atomic_write(root, &root.join(REPACK_INTENT_FILE), &encoded, durability)
+    atomic_write(root, OsStr::new(REPACK_INTENT_FILE), &encoded, durability)
 }
 
 fn recover_repack_intent(
@@ -3537,17 +3558,44 @@ fn recover_repack_intent(
 }
 
 fn atomic_write(
-    root: &Path,
-    path: &Path,
+    root: &PrivateDirectory,
+    name: &OsStr,
     bytes: &[u8],
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    let mut temporary = NamedTempFile::new_in(root)?;
-    temporary.write_all(bytes)?;
-    durability.sync_file(temporary.as_file())?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    durability.sync_directory(root)?;
-    Ok(())
+    // Keep the crash-recovery naming convention. A collision is not ours to
+    // delete, including when recovery has not run yet during initial open.
+    for _ in 0..16 {
+        let mut random = uuid::Uuid::encode_buffer();
+        let random = uuid::Uuid::new_v4().simple().encode_lower(&mut random);
+        let mut temporary = *b".tmp000000";
+        temporary[4..].copy_from_slice(&random.as_bytes()[..6]);
+        let temporary = OsStr::new(std::str::from_utf8(&temporary).expect("ASCII temporary name"));
+        let mut file = match root.create_file(temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let publish = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            durability.sync_file(&file)?;
+            drop(file);
+            root.replace(temporary, name)
+        })();
+        if let Err(error) = publish {
+            let _ = root.unlink(temporary);
+            return Err(error.into());
+        }
+        if durability == Durability::Durable {
+            root.sync()?;
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not reserve a catalog control temporary",
+    )
+    .into())
 }
 
 fn remove_durable_file(

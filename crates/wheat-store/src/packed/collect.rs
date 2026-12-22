@@ -178,14 +178,13 @@ impl PackedCatalog {
         let digest =
             publish_physical_snapshot(&self.root, &self.catalogs, &snapshot, self.durability)?;
         write_repack_intent(
-            &self.root,
+            &self.session.root,
             self.generation.zip(self.head),
             (next_generation, digest),
             self.durability,
         )?;
         write_catalog_head(
-            &self.root,
-            &self.root.join(CATALOG_HEAD_FILE),
+            &self.session.root,
             Some((next_generation, digest)),
             self.durability,
         )?;
