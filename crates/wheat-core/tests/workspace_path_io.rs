@@ -6,6 +6,8 @@
 //! disambiguated in the inventory. Descriptor I/O is encouraged, not forbidden.
 //! Scans workspace members' src/ and build.rs, not examples, integration tests,
 //! generated dependencies, or I/O performed inside external libraries/processes.
+//! Store rows must also say which boundary applies; working under a configured
+//! store path does not by itself justify re-resolving authority by name.
 
 use std::{
     collections::BTreeMap,
@@ -49,6 +51,16 @@ const TEST_MODULES: &[(&str, &str, &str)] = &[
         "catalog_tests",
     ),
     (
+        "wheat-store/src/loose_publication_tests.rs",
+        "wheat-store/src/loose.rs",
+        "publication_tests",
+    ),
+    (
+        "wheat-store/src/packed/store_publication_tests.rs",
+        "wheat-store/src/packed/store.rs",
+        "publication_tests",
+    ),
+    (
         "wheat-trace/src/tests.rs",
         "wheat-trace/src/lib.rs",
         "tests",
@@ -57,6 +69,72 @@ const TEST_MODULES: &[(&str, &str, &str)] = &[
 // Use the exact expression and enclosing scope as the key, and consume one
 // occurrence at a time. A neighboring call (even a duplicate) is not exempt.
 type Inventory<'a> = BTreeMap<&'a str, BTreeMap<&'a str, BTreeMap<&'a str, usize>>>;
+
+const RAW_IMPORT: &str = "path I/O import (use the boundary, not an alias)";
+const CRATE_ALIAS: &str = "path I/O crate alias";
+const TYPE_ALIAS: &str = "path I/O type alias";
+
+fn store_source(file: &str) -> bool {
+    file.starts_with("wheat-store/src/")
+}
+
+fn store_reason(reason: &str) -> bool {
+    // These identify distinct review obligations, not a proof of receiver type
+    // or of the comment's trust assumptions. No generic store-root category.
+    let Some((boundary, explanation)) = reason.split_once(": ") else {
+        return false;
+    };
+    matches!(
+        boundary,
+        "Descriptor" | "Standalone read" | "Private scratch" | "SQLite VFS" | "Platform fallback"
+    ) && !explanation.trim().is_empty()
+}
+
+fn load_inventory(inventory: &str) -> (Inventory<'_>, String) {
+    let mut allowed = Inventory::new();
+    let mut invalid = String::new();
+    let mut reason = None;
+    for (index, line) in inventory.lines().enumerate() {
+        if line.is_empty() {
+            reason = None;
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix("# ") {
+            reason = Some(comment);
+            continue;
+        }
+        let mut columns = line.splitn(3, '\t');
+        let (Some(file), Some(scope), Some(call)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            panic!("invalid path I/O inventory row: {line}");
+        };
+        assert!(
+            reason.is_some_and(|text| !text.trim().is_empty())
+                && !file.is_empty()
+                && !scope.is_empty()
+                && !call.is_empty(),
+            "invalid path I/O inventory row: {line}"
+        );
+        if store_source(file) && !reason.is_some_and(store_reason) {
+            writeln!(
+                invalid,
+                "inventory:{}: no classified store boundary\t{line}",
+                index + 1
+            )
+            .unwrap();
+            continue;
+        }
+        *allowed
+            .entry(file)
+            .or_insert_with(BTreeMap::new)
+            .entry(scope)
+            .or_insert_with(BTreeMap::new)
+            .entry(call)
+            .or_insert(0_usize) += 1;
+    }
+    (allowed, invalid)
+}
 
 fn backend(file: &str) -> bool {
     // Client syscall boundary (including the OS-specific descriptor-to-path shim).
@@ -104,36 +182,7 @@ fn production_path_io_requires_an_explicit_boundary() {
         );
     }
 
-    let mut allowed = Inventory::new();
-    let mut reason = None;
-    for line in INVENTORY.lines().filter(|line| !line.is_empty()) {
-        if let Some(comment) = line.strip_prefix("# ") {
-            reason = Some(comment);
-            continue;
-        }
-        let mut columns = line.splitn(3, '\t');
-        let (Some(file), Some(scope), Some(call)) =
-            (columns.next(), columns.next(), columns.next())
-        else {
-            panic!("invalid path I/O inventory row: {line}");
-        };
-        assert!(
-            reason.is_some_and(|text| !text.trim().is_empty())
-                && !file.is_empty()
-                && !scope.is_empty()
-                && !call.is_empty(),
-            "invalid path I/O inventory row: {line}"
-        );
-        *allowed
-            .entry(file)
-            .or_insert_with(BTreeMap::new)
-            .entry(scope)
-            .or_insert_with(BTreeMap::new)
-            .entry(call)
-            .or_insert(0_usize) += 1;
-    }
-
-    let mut unexpected = String::new();
+    let (mut allowed, mut unexpected) = load_inventory(INVENTORY);
     for path in files {
         let file = path
             .strip_prefix(&crates)
@@ -205,6 +254,16 @@ fn is_declared_test_module(module: &syn::ItemMod, parent: &str, name: &str, file
 }
 
 fn consume_allowance(allowed: &mut Inventory<'_>, file: &str, hit: &Hit) -> bool {
+    // Allowing a hidden import or reexport would hide all its future uses from
+    // this lexical scanner, not just the exact inventory row.
+    if store_source(file)
+        && matches!(
+            hit.kind,
+            RAW_IMPORT | RAW_REEXPORT | CRATE_ALIAS | TYPE_ALIAS
+        )
+    {
+        return false;
+    }
     let count = allowed
         .get_mut(file)
         .and_then(|scopes| scopes.get_mut(hit.scope.as_str()))
@@ -240,6 +299,7 @@ fn scan(file: &str, source: &str) -> Vec<Hit> {
     let ast = syn::parse_file(source).unwrap_or_else(|error| panic!("{file}: {error}"));
     let mut scanner = Scanner {
         source,
+        store: store_source(file),
         scope: Vec::new(),
         hits: Vec::new(),
     };
@@ -251,6 +311,7 @@ fn scan(file: &str, source: &str) -> Vec<Hit> {
 
 struct Scanner<'a> {
     source: &'a str,
+    store: bool,
     scope: Vec<String>,
     hits: Vec<Hit>,
 }
@@ -317,16 +378,10 @@ impl Scanner<'_> {
         // For a module or type, permit transparent imports, e.g. `use std::fs`
         // or `use tokio::fs::File`, whose operations remain visible below.
         let parts = prefix.iter().map(String::as_str).collect::<Vec<_>>();
-        if path_operation(&parts).is_some() || ((obscured || reexport) && sensitive_import(&parts))
+        if path_operation(&parts, self.store).is_some()
+            || ((obscured || reexport) && sensitive_import(&parts, self.store))
         {
-            self.record(
-                span,
-                if reexport {
-                    RAW_REEXPORT
-                } else {
-                    "path I/O import (use the boundary, not an alias)"
-                },
-            );
+            self.record(span, if reexport { RAW_REEXPORT } else { RAW_IMPORT });
         }
         if leaf != "self" {
             prefix.pop();
@@ -382,12 +437,16 @@ impl Scanner<'_> {
                     end += 3;
                 }
                 let parts = names.iter().map(String::as_str).collect::<Vec<_>>();
-                if let Some(kind) = path_operation(&parts) {
+                if let Some(kind) = path_operation(&parts, self.store) {
+                    let last_token = if self.store
+                        && matches!(tokens.get(end + 1), Some(TokenTree::Group(args)) if args.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                    {
+                        &tokens[end + 1]
+                    } else {
+                        &tokens[end]
+                    };
                     self.record(
-                        token
-                            .span()
-                            .join(tokens[end].span())
-                            .unwrap_or(token.span()),
+                        token.span().join(last_token.span()).unwrap_or(token.span()),
                         kind,
                     );
                 }
@@ -432,38 +491,48 @@ fn method_operation(name: &str, argc: usize) -> bool {
         || ambient_opener(name)
 }
 
-fn sensitive_import(parts: &[&str]) -> bool {
-    matches!(
-        parts,
-        [
-            "std"
-                | "tokio"
-                | "rusqlite"
-                | "libsqlite3_sys"
-                | "fs_err"
-                | "cap_std"
-                | "libc"
-                | "os"
-                | "unix"
-                | "windows",
-            "*"
-        ] | ["std" | "tokio" | "rusqlite" | "libsqlite3_sys" | "fs_err" | "cap_std" | "libc"]
-            | [.., "fs_err", "tokio"]
-            | [.., "fs_err", "tokio", "*"]
-            | [
-                ..,
-                "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi"
-            ]
-            | [
-                ..,
-                "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi",
+fn sensitive_import(parts: &[&str], store: bool) -> bool {
+    (store
+        && matches!(
+            parts,
+            ["nix" | "rustix"]
+                | ["nix" | "rustix", "*"]
+                | ["nix", "unistd" | "fcntl" | "dir" | "sys"]
+                | ["nix", "unistd" | "fcntl" | "dir" | "sys", "*"]
+                | ["nix", "sys", "stat"]
+                | ["nix", "sys", "stat", "*"]
+        ))
+        || matches!(
+            parts,
+            [
+                "std"
+                    | "tokio"
+                    | "rusqlite"
+                    | "libsqlite3_sys"
+                    | "fs_err"
+                    | "cap_std"
+                    | "libc"
+                    | "os"
+                    | "unix"
+                    | "windows",
                 "*"
-            ]
-            | [
-                ..,
-                "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"
-            ]
-    )
+            ] | ["std" | "tokio" | "rusqlite" | "libsqlite3_sys" | "fs_err" | "cap_std" | "libc"]
+                | [.., "fs_err", "tokio"]
+                | [.., "fs_err", "tokio", "*"]
+                | [
+                    ..,
+                    "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi"
+                ]
+                | [
+                    ..,
+                    "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi",
+                    "*"
+                ]
+                | [
+                    ..,
+                    "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"
+                ]
+        )
 }
 
 fn ambient_opener(name: &str) -> bool {
@@ -478,17 +547,74 @@ fn ambient_opener(name: &str) -> bool {
     )
 }
 
-fn path_operation(parts: &[&str]) -> Option<&'static str> {
+fn store_native_operation(parts: &[&str], name: &str) -> bool {
+    // Include *at operations: an fd may be CWD/AT_FDCWD, and an absolute path
+    // can ignore even a real directory fd. The syscall backend is exempt.
+    (matches!(parts, [.., "libc" | "unistd" | "fcntl" | "stat", _])
+        && matches!(
+            name,
+            "open"
+                | "open64"
+                | "creat"
+                | "creat64"
+                | "openat"
+                | "openat64"
+                | "openat2"
+                | "opendir"
+                | "readlink"
+                | "readlinkat"
+                | "stat"
+                | "stat64"
+                | "lstat"
+                | "lstat64"
+                | "fstatat"
+                | "fstatat64"
+                | "statx"
+                | "rename"
+                | "renameat"
+                | "renameat2"
+                | "renameatx_np"
+                | "remove"
+                | "unlink"
+                | "unlinkat"
+                | "rmdir"
+                | "mkdir"
+                | "mkdirat"
+                | "link"
+                | "linkat"
+                | "symlink"
+                | "symlinkat"
+                | "access"
+                | "faccessat"
+                | "faccessat2"
+                | "chmod"
+                | "fchmodat"
+                | "chown"
+                | "lchown"
+                | "fchownat"
+                | "truncate"
+                | "truncate64"
+                | "mkfifo"
+                | "mkfifoat"
+        ))
+        || (matches!(parts, [.., "dir", "Dir", _]) && matches!(name, "open" | "openat"))
+}
+
+fn path_operation(parts: &[&str], store: bool) -> Option<&'static str> {
     let last = *parts.last()?;
     // When an operation can be obscured, its import is rejected at the source.
     // These prefixes cover transparent std/tokio imports and qualified paths.
-    if matches!(parts, [.., "fs" | "fs_err", _] | [.., "fs_err", "tokio", _])
+    if !(store && matches!(parts, ["rustix", "fs", "fstat"]))
+        && matches!(parts, [.., "fs" | "fs_err", _] | [.., "fs_err", "tokio", _])
         && last.starts_with(|ch: char| ch.is_ascii_lowercase())
     {
         return Some("filesystem path API");
     }
     if ambient_opener(last) {
         return Some("ambient directory/file API");
+    }
+    if store && store_native_operation(parts, last) {
+        return Some("native filesystem path API");
     }
     // Even openat can consult ambient authority via AT_FDCWD or an absolute
     // path. Distinguish descriptor-relative use in the exact inventory.
@@ -637,9 +763,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
         if !test_only(&item.attrs)
             && item.rename.is_some()
-            && sensitive_import(&[&ident(&item.ident)])
+            && sensitive_import(&[&ident(&item.ident)], self.store)
         {
-            self.record(item.span(), "path I/O crate alias");
+            self.record(item.span(), CRATE_ALIAS);
         }
     }
 
@@ -657,9 +783,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             if matches!(
                 parts.last(),
                 Some(&("File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"))
-            ) && sensitive_import(&parts)
+            ) && sensitive_import(&parts, self.store)
             {
-                self.record(item.span(), "path I/O type alias");
+                self.record(item.span(), TYPE_ALIAS);
             }
         }
     }
@@ -696,7 +822,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
     fn visit_expr_call(&mut self, expr: &'ast syn::ExprCall) {
         if !test_only(&expr.attrs) {
-            if let Some(kind) = callee_operation(&expr.func) {
+            if let Some(kind) = callee_operation(&expr.func, self.store) {
                 self.record(expr.span(), kind);
                 for arg in &expr.args {
                     self.visit_expr(arg);
@@ -733,7 +859,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
         if !test_only(&expr.attrs)
-            && let Some(kind) = expr_path_operation(expr)
+            && let Some(kind) = expr_path_operation(expr, self.store)
         {
             self.record(expr.span(), kind);
         }
@@ -743,7 +869,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.check_macro_tokens(mac.tokens.clone());
     }
 }
-fn expr_path_operation(expr: &syn::ExprPath) -> Option<&'static str> {
+fn expr_path_operation(expr: &syn::ExprPath, store: bool) -> Option<&'static str> {
     let mut names = Vec::new();
     if let Some(qself) = &expr.qself
         && let syn::Type::Path(ty) = qself.ty.as_ref()
@@ -757,14 +883,14 @@ fn expr_path_operation(expr: &syn::ExprPath) -> Option<&'static str> {
             .skip(expr.qself.as_ref().map_or(0, |q| q.position))
             .map(|segment| ident(&segment.ident)),
     );
-    path_operation(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    path_operation(&names.iter().map(String::as_str).collect::<Vec<_>>(), store)
 }
 
-fn callee_operation(expr: &syn::Expr) -> Option<&'static str> {
+fn callee_operation(expr: &syn::Expr, store: bool) -> Option<&'static str> {
     match expr {
-        syn::Expr::Path(path) => expr_path_operation(path),
-        syn::Expr::Paren(paren) => callee_operation(&paren.expr),
-        syn::Expr::Group(group) => callee_operation(&group.expr),
+        syn::Expr::Path(path) => expr_path_operation(path, store),
+        syn::Expr::Paren(paren) => callee_operation(&paren.expr, store),
+        syn::Expr::Group(group) => callee_operation(&group.expr, store),
         _ => None,
     }
 }
@@ -968,4 +1094,95 @@ fn exact_allowance_does_not_cover_duplicates_other_paths_or_scopes() {
         .map(|hit| consume_allowance(&mut allowed, "fixture.rs", hit))
         .collect();
     assert_eq!(decisions, [false, true, false, false]);
+}
+
+#[test]
+fn store_authority_detects_reads_probes_and_mutations() {
+    let hits = scan(
+        "wheat-store/src/packed/catalog.rs",
+        r#"
+        fn recovery() {
+            fs::read(head)?;
+            File::open(snapshot)?;
+            fs::read_dir(root)?;
+            fs::metadata(root.join(name))?;
+            root.join(name).metadata()?;
+            fs::rename(from, to)?;
+            fs::remove_file(orphan)?;
+            fs::remove_dir_all(abandoned)?;
+            libc::rename(from, to);
+            libc::unlinkat(libc::AT_FDCWD, name, 0);
+            nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, name, flags);
+            rustix::fs::unlinkat(rustix::fs::CWD, name, flags);
+            macro_rules! remove { ($path:expr) => { libc::unlink($path) }; }
+            file.read_exact(bytes)?;
+            fs::File::metadata(&file)?;
+            rustix::fs::fstat(&file)?;
+        }
+        "#,
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.scope.as_str(), hit.code.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("recovery", "fs::read(head)"),
+            ("recovery", "File::open(snapshot)"),
+            ("recovery", "fs::read_dir(root)"),
+            ("recovery", "fs::metadata(root.join(name))"),
+            ("recovery", "root.join(name).metadata()"),
+            ("recovery", "fs::rename(from, to)"),
+            ("recovery", "fs::remove_file(orphan)"),
+            ("recovery", "fs::remove_dir_all(abandoned)"),
+            ("recovery", "libc::rename(from, to)"),
+            ("recovery", "libc::unlinkat(libc::AT_FDCWD, name, 0)"),
+            (
+                "recovery",
+                "nix::sys::stat::fstatat(nix::fcntl::AT_FDCWD, name, flags)"
+            ),
+            (
+                "recovery",
+                "rustix::fs::unlinkat(rustix::fs::CWD, name, flags)"
+            ),
+            ("recovery", "libc::unlink($path)"),
+        ],
+    );
+}
+
+#[test]
+fn store_allowances_need_classified_reasons_and_cannot_hide_aliases() {
+    let file = "wheat-store/src/packed/catalog.rs";
+    let (mut inventory, invalid) = load_inventory(concat!(
+        "# Trusted store-owned root.\n",
+        "wheat-store/src/packed/catalog.rs\tread\tfs::read(head)\n",
+        "# Standalone read: inspect a caller-selected file without selecting store authority.\n",
+        "wheat-store/src/packed/catalog.rs\tread\tFile::open(input)\n",
+        "wheat-store/src/packed/catalog.rs\t<module>\tread as slurp\n",
+        "wheat-store/src/packed/catalog.rs\t<module>\tunistd as disk\n",
+    ));
+    assert_eq!(invalid.lines().count(), 1, "{invalid}");
+    assert!(invalid.ends_with("\tread\tfs::read(head)\n"), "{invalid}");
+    let hits = scan(
+        file,
+        r#"
+        use std::fs::read as slurp;
+        use nix::unistd as disk;
+        fn read() { fs::read(head); File::open(input); File::open(input); }
+    "#,
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (
+                hit.code.as_str(),
+                consume_allowance(&mut inventory, file, hit)
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("read as slurp", false),
+            ("unistd as disk", false),
+            ("fs::read(head)", false),
+            ("File::open(input)", true),
+            ("File::open(input)", false),
+        ],
+    );
 }

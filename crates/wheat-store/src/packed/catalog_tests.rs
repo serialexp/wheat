@@ -223,6 +223,9 @@ fn interrupted_repack_recovers_old_or_new_authority() {
     }
 }
 
+#[path = "catalog_publication_tests.rs"]
+mod publication_tests;
+
 #[test]
 fn repack_rollback_resumes_after_replacement_or_snapshot_was_removed() {
     // These are the durable namespace states left by prior rollback attempts;

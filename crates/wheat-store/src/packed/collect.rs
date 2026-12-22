@@ -93,7 +93,7 @@ impl Drop for RetiredSegments {
 impl PackedCatalog {
     /// Seals the active segment and captures the sealed segments a collection
     /// rewrites. Nothing may be written to the store until the collection is
-    /// published: [`Self::publish_collection`] refuses a catalog that changed.
+    /// published: [`Self::publish_collection_head`] refuses a catalog that changed.
     pub(crate) fn begin_collection(&mut self) -> Result<CollectionSources, CatalogError> {
         if self.durability != Durability::Durable || self.bulk.is_some() || self.poisoned {
             return Err(CatalogError::RepackUnsupported);
@@ -111,8 +111,9 @@ impl PackedCatalog {
 
     /// Publishes `built` as the catalog's sealed segments, with `content` as its
     /// content generation, and returns the segments it replaced. Fails, with nothing
-    /// published, if the catalog changed since [`Self::begin_collection`].
-    pub(crate) fn publish_collection(
+    /// published, if the catalog changed since [`Self::begin_collection`]. The caller
+    /// must secure the retired readers before running fallible post-head cleanup.
+    pub(crate) fn publish_collection_head(
         &mut self,
         built: BuiltCollection,
         content: PhysicalContentGeneration,
@@ -130,7 +131,7 @@ impl PackedCatalog {
             .checked_add(1)
             .ok_or(CatalogError::Corrupt("generation overflow"))?;
 
-        self.poisoned = true;
+        self.poison_writer();
         let mut descriptors = Vec::with_capacity(replacements.len());
         let mut new_sources = Vec::with_capacity(replacements.len());
         let mut new_readers = HashMap::with_capacity(replacements.len());
@@ -184,6 +185,8 @@ impl PackedCatalog {
             (next_generation, digest),
             self.durability,
         )?;
+        let sealed_bytes = stored_length_sum(&new_sources)?;
+        let retired_bytes = stored_length_sum(&self.sealed_sources)?;
         write_catalog_head(
             &self.session.root,
             Some((next_generation, digest)),
@@ -194,27 +197,14 @@ impl PackedCatalog {
         self.head = Some(digest);
         self.content_generation = content;
         let mut old_readers = std::mem::replace(&mut self.sealed_readers, new_readers);
-        self.sealed_bytes = stored_length_sum(&new_sources)?;
+        self.sealed_bytes = sealed_bytes;
         let old_sources = std::mem::replace(&mut self.sealed_sources, new_sources);
-        self.rebuild_index()?;
-        remove_unreachable_catalogs(
-            &self.held_catalogs,
-            self.generation.zip(self.head),
-            self.durability,
-        )?;
-        remove_durable_file(
-            &self.session.root,
-            OsStr::new(REPACK_INTENT_FILE),
-            self.durability,
-        )?;
-        self.poisoned = false;
-
         let mut retired = RetiredSegments {
             readers: Vec::with_capacity(old_sources.len()),
             directory: Arc::clone(&self.held_segments),
             sources: Vec::with_capacity(old_sources.len()),
             segments: old_sources.len(),
-            bytes: stored_length_sum(&old_sources)?,
+            bytes: retired_bytes,
         };
         for source in old_sources {
             // A replacement can have the same contents, and so the same ID, as a
@@ -226,6 +216,35 @@ impl PackedCatalog {
             }
             retired.sources.push(source);
         }
+        Ok(retired)
+    }
+
+    /// Finish publishing after the caller has handed the old segments to its pins.
+    pub(crate) fn finish_collection(&mut self) -> Result<(), CatalogError> {
+        self.rebuild_index()?;
+        remove_unreachable_catalogs(
+            &self.held_catalogs,
+            self.generation.zip(self.head),
+            self.durability,
+            &mut || Ok(()), // The new head has completed its publication barrier.
+        )?;
+        remove_durable_file(
+            &self.session.root,
+            OsStr::new(REPACK_INTENT_FILE),
+            self.durability,
+        )?;
+        self.finish_writer();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_collection(
+        &mut self,
+        built: BuiltCollection,
+        content: PhysicalContentGeneration,
+    ) -> Result<RetiredSegments, CatalogError> {
+        let retired = self.publish_collection_head(built, content)?;
+        self.finish_collection()?;
         Ok(retired)
     }
 }

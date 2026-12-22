@@ -1,9 +1,11 @@
 //! Public object/content adapters backed by immutable packed segments.
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -37,12 +39,16 @@ use crate::{
     LocalPublicationStore, LooseObjectStore, ObjectKind, ObjectStoreError,
     PreparedContentGeneration, PublicationStore, RepositoryHead, RepositoryReader, RepositoryStore,
     RepositoryStoreError, StoredInventory, StoredObject, StoredRecord, StoredWrite,
+    content_generation::{
+        content_generation_index_leaf, content_generation_shard_manifest_leaf,
+        content_generation_shard_pack_leaf, read_content_generation_index_in,
+        read_content_generation_shards_in,
+    },
     content_generation_index_path, content_generation_shard_manifest_path,
     content_generation_shard_pack_path,
     content_repack::{plan_content_repack, prepare_content_repack},
     directory_fs::PrivateDirectory,
     metadata_repack::{HistoryPlan, HistoryPlanLimits, MetadataDeltaPlan, plan_history_deltas},
-    read_content_generation,
 };
 
 const DEFAULT_LOOSE_THRESHOLD: usize = 128 * 1024;
@@ -175,7 +181,6 @@ struct PackedEngine {
     loose: LooseDirectories,
     /// The on-disk size of the selected content generation's files.
     generation_bytes: AtomicU64,
-    root: PathBuf,
     content_root: PathBuf,
     loose_threshold: usize,
     durability: Durability,
@@ -201,8 +206,9 @@ type AddedFiles = Vec<([u8; 32], u64)>;
 
 impl PackedEngine {
     /// Runs `write`, which writes loose files of `kind` for `ids`, recorded in the
-    /// catalog around it: pending before, settled by what is on disk after, whether
-    /// or not `write` succeeded. Returns the files it added, with their lengths.
+    /// catalog around it: pending before, settled by what is on disk after.
+    /// After a failed write, reestablish namespace durability before settling, or
+    /// leave the pending rows for recovery. Returns added files and their lengths.
     fn writing_loose<E>(
         &self,
         kind: LooseKind,
@@ -211,10 +217,7 @@ impl PackedEngine {
         write: impl FnOnce() -> Result<(), E>,
     ) -> Result<AddedFiles, E> {
         let recorded = self.intend_loose_writes(kind, ids).map_err(&error)?;
-        let written = write();
-        let settled = self.settle_loose(kind, &recorded).map_err(&error);
-        written?;
-        settled
+        self.finish_loose_write(kind, &recorded, write(), error)
     }
 
     fn intend_loose_writes(
@@ -226,6 +229,34 @@ impl PackedEngine {
             return Ok(Vec::new());
         }
         self.catalog.exclusive()?.intend_loose_writes(kind, ids)
+    }
+
+    fn finish_loose_write<E>(
+        &self,
+        kind: LooseKind,
+        recorded: &[[u8; 32]],
+        result: Result<(), E>,
+        error: impl Fn(CatalogError) -> E,
+    ) -> Result<AddedFiles, E> {
+        match result {
+            Ok(()) => self.settle_loose(kind, recorded).map_err(error),
+            Err(error) => {
+                // Only this writer's rows can be reconciled here. Failure to
+                // recover leaves their durable intents in place for the next open.
+                if !recorded.is_empty() {
+                    let _ = self.catalog.exclusive().and_then(|mut catalog| {
+                        self.loose.reconcile_kind(
+                            &mut catalog,
+                            kind,
+                            recorded,
+                            self.durability,
+                            false,
+                        )
+                    });
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Settles `recorded` by what is on disk now, and returns the files that are
@@ -385,7 +416,7 @@ impl PackedEngine {
         {
             *cached = None;
             *cached = Some(
-                GenerationReader::open(&self.root, generation)
+                GenerationReader::open(&self.loose.root, generation)
                     .map_err(|reason| ContentStoreError::InvalidFormat { id, reason })?,
             );
         }
@@ -454,37 +485,53 @@ impl PackedObjectStore {
     ) -> Result<Self, ObjectStoreError> {
         let root = root.as_ref();
         let trace = collect_trace.then(|| Arc::new(PackedStoreTraceCounters::default()));
-        let mut catalog = if let Some(trace) = trace.clone() {
-            PackedCatalog::open_with_trace(root.join("packed"), durability, trace)
-        } else {
-            PackedCatalog::open(root.join("packed"), durability)
-        }
-        .map_err(object_catalog_error)?;
-        let loose = LooseDirectories::of(root)?;
+        let held_root = PrivateDirectory::provision_without_sync(root)?;
+        let (held_packed, _) = held_root.ensure_child(OsStr::new("packed"))?;
+        let mut catalog =
+            PackedCatalog::open_held(&root.join("packed"), held_packed, durability, trace.clone())
+                .map_err(object_catalog_error)?;
+        let loose = LooseDirectories::from_held_root(root, held_root);
         loose
             .reconcile(&mut catalog, durability)
             .map_err(object_catalog_error)?;
         let content_generation = catalog.content_generation();
         // The catalog's process lock remains held by `catalog`. Cleanup follows
         // recovery and validation, but never mutates catalog authority.
-        check_content_generation(&mut catalog, &loose, root, content_generation)
+        check_content_generation(&mut catalog, &loose, &loose.root, content_generation)
             .and_then(|()| {
-                remove_partial_generations(&loose.root, selected_number(content_generation), || {
-                    catalog.flush_loose_namespace()
-                })
+                remove_partial_generations(
+                    &loose.root,
+                    selected_number(content_generation),
+                    &mut catalog,
+                    |catalog| {
+                        catalog
+                            .ensure_recovery_authority()
+                            .map_err(repack_catalog_error)
+                    },
+                    |catalog| catalog.flush_loose_namespace(),
+                )
             })
             .map_err(|error| ObjectStoreError::Integrity(error.to_string()))?;
-        let generation_bytes = generation_bytes(root, content_generation)?;
+        let generation_bytes = generation_bytes(&loose.root, content_generation)?;
         sweep::remove_retired(&loose.root)?;
         Ok(Self {
             engine: Arc::new(PackedEngine {
                 catalog: SharedCatalog::new(catalog),
                 generation_reader: Mutex::new(None),
-                objects: LooseObjectStore::with_durability(root.join("loose-objects"), durability),
-                content: ContentStore::with_durability(root.join("loose-content"), durability),
+                objects: LooseObjectStore::with_held_parent(
+                    root.join("loose-objects"),
+                    Arc::clone(&loose.root),
+                    OsStr::new("loose-objects"),
+                    durability,
+                ),
+                content: ContentStore::with_held_parent(
+                    root.join("loose-content"),
+                    Arc::clone(&loose.root),
+                    OsStr::new("loose-content"),
+                    durability,
+                ),
                 loose,
                 generation_bytes: AtomicU64::new(generation_bytes),
-                root: root.to_path_buf(),
                 content_root: root.join("loose-content"),
                 loose_threshold,
                 durability,
@@ -582,7 +629,7 @@ impl PackedObjectStore {
             let inventory = catalog.packed_content_ids().map_err(repack_catalog_error)?;
             (authority, segments, bytes, records, inventory)
         };
-        let loose_ids = list_loose_content_ids(&self.engine.content_root)?;
+        let loose_ids = self.engine.loose.content_ids()?;
         for id in &loose_ids {
             let (header, payload) = self.engine.content.read_local_raw_envelope(*id)?;
             if header.codec == crate::codec::Codec::Chunked {
@@ -602,7 +649,7 @@ impl PackedObjectStore {
         }
         inventory.extend(loose_ids);
         let current_manifest =
-            read_content_manifest(&self.engine.root, physical_authority.content)?;
+            read_content_manifest(&self.engine.loose.root, physical_authority.content)?;
         // The selected generation may be the sole physical home of an ID after
         // redundant segment copies are retired. Its authenticated inventory is
         // authoritative for every subsequent repack, not only this generation.
@@ -742,8 +789,12 @@ impl PackedObjectStore {
         // Authenticate the staged replacement before the catalog may omit segment
         // content records. The manifest passed below is capability data derived
         // from this full pack scan, never a caller-supplied generation token.
-        let validated_content =
-            validate_content_generation(&self.engine.root, replacement_content)?;
+        let replacement =
+            SelectedContentGeneration::open(&self.engine.loose.root, replacement_content)?;
+        let validated_content = replacement
+            .as_ref()
+            .map(SelectedContentGeneration::validate)
+            .transpose()?;
         let loose_objects = &self.engine.objects;
         let mut read_loose = |digest: [u8; 32]| {
             loose_objects
@@ -751,6 +802,9 @@ impl PackedObjectStore {
                 .map(|object| object.canonical_bytes.to_vec())
                 .map_err(|_| CatalogError::Corrupt("loose metadata vanished or changed"))
         };
+        if let Some(replacement) = &replacement {
+            replacement.verify_namespace(&self.engine.loose.root)?;
+        }
         let report = match catalog.repack_structural(
             super::catalog::CatalogRepackOptions {
                 max_records: options.max_records,
@@ -794,9 +848,17 @@ impl PackedObjectStore {
             replacement_content,
             validated_content.as_ref(),
         )?;
-        if let Some(files) = content_generation_stamps(&self.engine.root, replacement_content)? {
+        if let Some(files) = replacement
+            .as_ref()
+            .map(SelectedContentGeneration::stamps)
+            .transpose()?
+            .flatten()
+        {
             record_content_generation_check(
-                &self.engine.root,
+                &replacement
+                    .as_ref()
+                    .expect("stamps require a generation")
+                    .parent,
                 &ContentGenerationCheck {
                     generation: replacement_content,
                     files,
@@ -804,7 +866,7 @@ impl PackedObjectStore {
             )?;
         }
         self.engine.generation_bytes.store(
-            generation_bytes(&self.engine.root, replacement_content)?,
+            generation_bytes(&self.engine.loose.root, replacement_content)?,
             Ordering::Relaxed,
         );
         let content_after = ContentGenerationStats::of(validated_content.as_ref())?;
@@ -957,12 +1019,13 @@ impl PackedObjectStore {
             .intend_loose_writes(LooseKind::Object, &ids)
             .map_err(object_catalog_error)?;
         let written = self.engine.objects.put_batch(&loose, concurrency).await;
-        let settled = self
-            .engine
-            .settle_loose(LooseKind::Object, &recorded)
-            .map_err(object_catalog_error);
-        written?;
-        Ok((records, settled?))
+        let settled = self.engine.finish_loose_write(
+            LooseKind::Object,
+            &recorded,
+            written,
+            object_catalog_error,
+        )?;
+        Ok((records, settled))
     }
 }
 
@@ -976,36 +1039,6 @@ fn repack_catalog_error(error: CatalogError) -> RepackError {
     }
 }
 
-fn list_loose_content_ids(root: &Path) -> Result<Vec<ContentId>, RepackError> {
-    let mut ids = Vec::new();
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
-        Err(error) => return Err(error.into()),
-    };
-    for prefix in entries {
-        let prefix = prefix?;
-        if !prefix.file_type()?.is_dir() {
-            continue;
-        }
-        let prefix_name = prefix.file_name().to_string_lossy().into_owned();
-        if prefix_name.len() != 2 {
-            continue;
-        }
-        for entry in fs::read_dir(prefix.path())? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let encoded = format!("{prefix_name}{}", entry.file_name().to_string_lossy());
-            if let Ok(id) = encoded.parse() {
-                ids.push(id);
-            }
-        }
-    }
-    Ok(ids)
-}
-
 /// Authenticates every shard pack of the generation selected by the catalog
 /// before it becomes authoritative for retirement. Each shard is one
 /// sequential, bounded-buffer scan: it neither seeks per entry nor
@@ -1017,24 +1050,77 @@ fn list_loose_content_ids(root: &Path) -> Result<Vec<ContentId>, RepackError> {
 /// they were then (see [`ContentGenerationCheck`]). Every read of a generation's
 /// envelope still checks its digest, so this guards against files damaged or
 /// replaced while the store was closed.
+struct SelectedContentGeneration {
+    parent: PrivateDirectory,
+    directory: PrivateDirectory,
+    index: ContentGenerationIndex,
+}
+
+impl SelectedContentGeneration {
+    fn open(
+        root: &PrivateDirectory,
+        authority: PhysicalContentGeneration,
+    ) -> Result<Option<Self>, RepackError> {
+        if selected_number(authority).is_none() {
+            return Ok(None);
+        }
+        let parent = root.open_child(OsStr::new("content-generations"))?;
+        let index =
+            read_content_generation_index_in(&parent, authority).map_err(generation_error)?;
+        let directory = parent.open_child(OsStr::new(&authority.generation.to_string()))?;
+        Ok(Some(Self {
+            parent,
+            directory,
+            index,
+        }))
+    }
+
+    fn manifest(&self) -> Result<ContentGenerationManifest, RepackError> {
+        read_content_generation_shards_in(&self.directory, &self.index).map_err(generation_error)
+    }
+
+    fn verify_namespace(&self, root: &PrivateDirectory) -> io::Result<()> {
+        root.verify_child(OsStr::new("content-generations"), &self.parent)?;
+        self.parent.verify_child(
+            OsStr::new(&self.index.generation.to_string()),
+            &self.directory,
+        )
+    }
+}
+
+fn generation_error(error: crate::ContentRepackError) -> RepackError {
+    match error {
+        crate::ContentRepackError::Io(error) => RepackError::Io(error),
+        error => RepackError::Corrupt(error.to_string()),
+    }
+}
+
 fn check_content_generation(
     catalog: &mut PackedCatalog,
     loose: &LooseDirectories,
-    root: &Path,
+    held_root: &PrivateDirectory,
     generation: PhysicalContentGeneration,
 ) -> Result<(), RepackError> {
+    let Some(selected) = SelectedContentGeneration::open(held_root, generation)? else {
+        return retire_repacked_content(catalog, loose, generation, None);
+    };
     // Stamped before the read, so a file changed during it differs next time.
-    let stamps = content_generation_stamps(root, generation)?;
+    let stamps = selected.stamps()?;
     if let Some(files) = &stamps
-        && recorded_content_generation_check(root)
+        && recorded_content_generation_check(&selected.parent)
             .is_some_and(|check| check.generation == generation && check.files == *files)
     {
-        return Ok(());
+        selected.verify_namespace(held_root)?;
+        return retire_stale_generations(catalog, held_root, selected_number(generation));
     }
-    let manifest = validate_content_generation(root, generation)?;
-    retire_repacked_content(catalog, loose, generation, manifest.as_ref())?;
+    let manifest = selected.validate()?;
+    selected.verify_namespace(held_root)?;
+    retire_repacked_content(catalog, loose, generation, Some(&manifest))?;
     if let Some(files) = stamps {
-        record_content_generation_check(root, &ContentGenerationCheck { generation, files })?;
+        record_content_generation_check(
+            &selected.parent,
+            &ContentGenerationCheck { generation, files },
+        )?;
     }
     Ok(())
 }
@@ -1048,48 +1134,40 @@ const SETTLED_FILE_AGE: Duration = Duration::from_secs(2);
 /// The stamps of `generation`'s shard files, each shard's manifest then its pack.
 /// `None` when there is no generation, or when a file has no modification time or
 /// changed too recently for its stamp to tell later changes apart.
-fn content_generation_stamps(
-    root: &Path,
-    generation: PhysicalContentGeneration,
-) -> Result<Option<Vec<FileStamp>>, RepackError> {
-    if generation == super::catalog::no_content_generation() {
-        return Ok(None);
-    }
-    let generations = root.join("content-generations");
-    let index = crate::content_generation::read_content_generation_index(&generations, generation)
-        .map_err(|error| match error {
-            crate::ContentRepackError::Io(error) => RepackError::Io(error),
-            error => RepackError::Corrupt(error.to_string()),
-        })?;
-    let Some(settled) = SystemTime::now().checked_sub(SETTLED_FILE_AGE) else {
-        return Ok(None);
-    };
-    let mut stamps = Vec::with_capacity(index.shards.len() * 2);
-    for shard in 0..index.shards.len() {
-        for path in [
-            content_generation_shard_manifest_path(&generations, generation.generation, shard),
-            content_generation_shard_pack_path(&generations, generation.generation, shard),
-        ] {
-            let metadata = fs::metadata(path)?;
-            let Some(modified) = metadata.modified().ok().filter(|time| *time < settled) else {
-                return Ok(None);
-            };
-            let Some(modified_nanos) = modified
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .and_then(|since| u64::try_from(since.as_nanos()).ok())
-            else {
-                return Ok(None);
-            };
-            stamps.push(FileStamp {
-                length: metadata.len(),
-                modified_nanos,
-            });
+impl SelectedContentGeneration {
+    fn stamps(&self) -> Result<Option<Vec<FileStamp>>, RepackError> {
+        let Some(settled) = SystemTime::now().checked_sub(SETTLED_FILE_AGE) else {
+            return Ok(None);
+        };
+        let mut stamps = Vec::with_capacity(self.index.shards.len() * 2);
+        for shard in 0..self.index.shards.len() {
+            for leaf in [
+                content_generation_shard_manifest_leaf(shard),
+                content_generation_shard_pack_leaf(shard),
+            ] {
+                let file = self.directory.read_file(OsStr::new(&leaf))?;
+                let metadata = file.metadata()?;
+                let Some(modified) = metadata.modified().ok().filter(|time| *time < settled) else {
+                    return Ok(None);
+                };
+                let Some(modified_nanos) = modified
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|since| u64::try_from(since.as_nanos()).ok())
+                else {
+                    return Ok(None);
+                };
+                stamps.push(FileStamp {
+                    length: metadata.len(),
+                    modified_nanos,
+                });
+            }
         }
+        Ok(Some(stamps))
     }
-    Ok(Some(stamps))
 }
 
+#[cfg(test)]
 fn content_generation_check_path(root: &Path) -> PathBuf {
     root.join("content-generations")
         .join(super::files::CONTENT_GENERATION_CHECK_FILE)
@@ -1097,22 +1175,26 @@ fn content_generation_check_path(root: &Path) -> PathBuf {
 
 /// The store's [`ContentGenerationCheck`]. A missing or unreadable one is none: it
 /// only spares a read.
-fn recorded_content_generation_check(root: &Path) -> Option<ContentGenerationCheck> {
-    let bytes = fs::read(content_generation_check_path(root)).ok()?;
+fn recorded_content_generation_check(
+    directory: &PrivateDirectory,
+) -> Option<ContentGenerationCheck> {
+    let mut bytes = Vec::new();
+    directory
+        .read_file(OsStr::new(super::files::CONTENT_GENERATION_CHECK_FILE))
+        .ok()?
+        .read_to_end(&mut bytes)
+        .ok()?;
     wheat_core::decode_content_generation_check(&bytes).ok()
 }
 
 /// Replaces the store's [`ContentGenerationCheck`]. Not synced: a check lost or torn
 /// by a crash only costs the next open a full read.
 fn record_content_generation_check(
-    root: &Path,
+    directory: &PrivateDirectory,
     check: &ContentGenerationCheck,
 ) -> Result<(), RepackError> {
-    let path = content_generation_check_path(root);
     let bytes = wheat_core::encode_content_generation_check(check)
         .map_err(|error| RepackError::Corrupt(error.to_string()))?;
-    let directory =
-        PrivateDirectory::open(path.parent().expect("check is inside a directory"), false)?;
     let temporary = OsStr::new(super::files::CONTENT_GENERATION_CHECK_PARTIAL);
     // The catalog lock serializes producers. A crashed check can leave a
     // temporary entry; unlink the name without opening its former contents.
@@ -1129,141 +1211,130 @@ fn record_content_generation_check(
     Ok(())
 }
 
-fn validate_content_generation(
-    root: &Path,
-    generation: PhysicalContentGeneration,
-) -> Result<Option<ContentGenerationManifest>, RepackError> {
-    let Some(manifest) = read_content_manifest(root, generation)? else {
-        return Ok(None);
-    };
-    if manifest.generation != generation.generation {
-        return Err(RepackError::Corrupt(
-            "content manifest generation differs from catalog authority".into(),
-        ));
-    }
-    let generations = root.join("content-generations");
-    let mut header_bytes = [0; crate::codec::ENVELOPE_HEADER_LEN];
-    let mut payload = [0u8; 64 * 1024];
-    for shard in 0..manifest.shard_count() {
-        let path = content_generation_shard_pack_path(&generations, manifest.generation, shard);
-        let pack_length = fs::metadata(&path)
-            .map_err(|error| RepackError::Corrupt(format!("content generation pack: {error}")))?
-            .len();
-        let mut pack = BufReader::with_capacity(64 * 1024, File::open(path)?);
-        let mut expected_offset = 0u64;
-        // Manifest entries are ordered by ContentId for lookups, whereas
-        // envelopes are packed in dependency/production order. Sort references,
-        // not bodies, before the one sequential authentication pass.
-        let mut physical = manifest.shard_entries(shard).iter().collect::<Vec<_>>();
-        physical.sort_unstable_by_key(|entry| entry.pack_offset);
+impl SelectedContentGeneration {
+    fn validate(&self) -> Result<ContentGenerationManifest, RepackError> {
+        let manifest = self.manifest()?;
+        let mut header_bytes = [0; crate::codec::ENVELOPE_HEADER_LEN];
+        let mut payload = [0u8; 64 * 1024];
+        for shard in 0..manifest.shard_count() {
+            let file = self
+                .directory
+                .read_file(OsStr::new(&content_generation_shard_pack_leaf(shard)))?;
+            let pack_length = file.metadata()?.len();
+            let mut pack = BufReader::with_capacity(64 * 1024, file);
+            let mut expected_offset = 0u64;
+            // Manifest entries are ordered by ContentId for lookups, whereas
+            // envelopes are packed in dependency/production order. Sort references,
+            // not bodies, before the one sequential authentication pass.
+            let mut physical = manifest.shard_entries(shard).iter().collect::<Vec<_>>();
+            physical.sort_unstable_by_key(|entry| entry.pack_offset);
 
-        for entry in physical {
-            // Manifest decoding proves IDs are strictly ordered and unique; this
-            // offset-order scan proves exact physical coverage without gaps/overlap.
-            if entry.pack_offset != expected_offset {
-                return Err(RepackError::Corrupt(
-                    "content generation entries are not contiguous".into(),
-                ));
-            }
-            let length = usize::try_from(entry.physical_length).map_err(|_| {
-                RepackError::Corrupt("content envelope exceeds address space".into())
-            })?;
-            if length < header_bytes.len() {
-                return Err(RepackError::Corrupt(
-                    "content envelope is shorter than its header".into(),
-                ));
-            }
-            pack.read_exact(&mut header_bytes)?;
-            let header = crate::codec::parse_envelope_header(&header_bytes).map_err(|error| {
-                RepackError::Corrupt(format!("content envelope header: {error}"))
-            })?;
-            header
-                .validate(
-                    entry.physical_length,
-                    crate::codec::HARD_LOGICAL_RECORD_BYTES,
-                )
-                .map_err(|error| {
-                    RepackError::Corrupt(format!("content envelope metadata: {error}"))
-                })?;
-            if header.logical_length != entry.logical_length {
-                return Err(RepackError::Corrupt(
-                    "content envelope logical length differs from manifest".into(),
-                ));
-            }
-            let mut digest = blake3::Hasher::new();
-            digest.update(&header_bytes);
-            let mut remaining = length - header_bytes.len();
-            let mut delta_base = None;
-            while remaining != 0 {
-                let take = remaining.min(payload.len());
-                pack.read_exact(&mut payload[..take])?;
-                digest.update(&payload[..take]);
-                if delta_base.is_none() && header.codec.is_delta() {
-                    let base_len = crate::delta::BASE_REFERENCE_SIZE;
-                    if take >= base_len {
-                        delta_base = Some(ContentId::from_digest(
-                            payload[..base_len].try_into().unwrap(),
-                        ));
-                    }
-                }
-                remaining -= take;
-            }
-            if digest.finalize().as_bytes() != &entry.envelope_digest {
-                return Err(RepackError::Corrupt(
-                    "content envelope digest differs from manifest".into(),
-                ));
-            }
-            if delta_base != entry.delta_base {
-                return Err(RepackError::Corrupt(
-                    "content delta base differs from manifest".into(),
-                ));
-            }
-            if let Some(base) = entry.delta_base {
-                // A base may live in any shard of the same generation.
-                let base_entry = manifest
-                    .entries
-                    .binary_search_by_key(&base, |candidate| candidate.id)
-                    .ok()
-                    .map(|index| &manifest.entries[index])
-                    .ok_or_else(|| {
-                        RepackError::Corrupt("content delta base is absent from generation".into())
-                    })?;
-                if base_entry.delta_depth.checked_add(1) != Some(entry.delta_depth) {
+            for entry in physical {
+                // Manifest decoding proves IDs are strictly ordered and unique; this
+                // offset-order scan proves exact physical coverage without gaps/overlap.
+                if entry.pack_offset != expected_offset {
                     return Err(RepackError::Corrupt(
-                        "content delta depth differs from its base".into(),
+                        "content generation entries are not contiguous".into(),
                     ));
                 }
-            } else if entry.delta_depth != 0 || header.codec.is_delta() {
+                let length = usize::try_from(entry.physical_length).map_err(|_| {
+                    RepackError::Corrupt("content envelope exceeds address space".into())
+                })?;
+                if length < header_bytes.len() {
+                    return Err(RepackError::Corrupt(
+                        "content envelope is shorter than its header".into(),
+                    ));
+                }
+                pack.read_exact(&mut header_bytes)?;
+                let header =
+                    crate::codec::parse_envelope_header(&header_bytes).map_err(|error| {
+                        RepackError::Corrupt(format!("content envelope header: {error}"))
+                    })?;
+                header
+                    .validate(
+                        entry.physical_length,
+                        crate::codec::HARD_LOGICAL_RECORD_BYTES,
+                    )
+                    .map_err(|error| {
+                        RepackError::Corrupt(format!("content envelope metadata: {error}"))
+                    })?;
+                if header.logical_length != entry.logical_length {
+                    return Err(RepackError::Corrupt(
+                        "content envelope logical length differs from manifest".into(),
+                    ));
+                }
+                let mut digest = blake3::Hasher::new();
+                digest.update(&header_bytes);
+                let mut remaining = length - header_bytes.len();
+                let mut delta_base = None;
+                while remaining != 0 {
+                    let take = remaining.min(payload.len());
+                    pack.read_exact(&mut payload[..take])?;
+                    digest.update(&payload[..take]);
+                    if delta_base.is_none() && header.codec.is_delta() {
+                        let base_len = crate::delta::BASE_REFERENCE_SIZE;
+                        if take >= base_len {
+                            delta_base = Some(ContentId::from_digest(
+                                payload[..base_len].try_into().unwrap(),
+                            ));
+                        }
+                    }
+                    remaining -= take;
+                }
+                if digest.finalize().as_bytes() != &entry.envelope_digest {
+                    return Err(RepackError::Corrupt(
+                        "content envelope digest differs from manifest".into(),
+                    ));
+                }
+                if delta_base != entry.delta_base {
+                    return Err(RepackError::Corrupt(
+                        "content delta base differs from manifest".into(),
+                    ));
+                }
+                if let Some(base) = entry.delta_base {
+                    // A base may live in any shard of the same generation.
+                    let base_entry = manifest
+                        .entries
+                        .binary_search_by_key(&base, |candidate| candidate.id)
+                        .ok()
+                        .map(|index| &manifest.entries[index])
+                        .ok_or_else(|| {
+                            RepackError::Corrupt(
+                                "content delta base is absent from generation".into(),
+                            )
+                        })?;
+                    if base_entry.delta_depth.checked_add(1) != Some(entry.delta_depth) {
+                        return Err(RepackError::Corrupt(
+                            "content delta depth differs from its base".into(),
+                        ));
+                    }
+                } else if entry.delta_depth != 0 || header.codec.is_delta() {
+                    return Err(RepackError::Corrupt(
+                        "content delta metadata is inconsistent".into(),
+                    ));
+                }
+                expected_offset = expected_offset
+                    .checked_add(entry.physical_length)
+                    .ok_or_else(|| RepackError::Corrupt("content pack bounds overflow".into()))?;
+            }
+            if expected_offset != pack_length {
                 return Err(RepackError::Corrupt(
-                    "content delta metadata is inconsistent".into(),
+                    "content generation pack length mismatch".into(),
                 ));
             }
-            expected_offset = expected_offset
-                .checked_add(entry.physical_length)
-                .ok_or_else(|| RepackError::Corrupt("content pack bounds overflow".into()))?;
         }
-        if expected_offset != pack_length {
-            return Err(RepackError::Corrupt(
-                "content generation pack length mismatch".into(),
-            ));
-        }
+        Ok(manifest)
     }
-    Ok(Some(manifest))
 }
 
-pub(super) fn read_content_manifest(
-    root: &Path,
+fn read_content_manifest(
+    root: &PrivateDirectory,
     generation: PhysicalContentGeneration,
 ) -> Result<Option<ContentGenerationManifest>, RepackError> {
-    if generation.generation == 0 && generation.manifest == [0; 32] {
-        return Ok(None);
-    }
-    read_content_generation(&root.join("content-generations"), generation)
-        .map(Some)
-        .map_err(|error| match error {
-            crate::ContentRepackError::Io(error) => RepackError::Io(error),
-            error => RepackError::Corrupt(error.to_string()),
-        })
+    SelectedContentGeneration::open(root, generation)?
+        .as_ref()
+        .map(SelectedContentGeneration::manifest)
+        .transpose()
 }
 
 /// Write `prepared` as a new content generation and return its authority.
@@ -1302,6 +1373,7 @@ fn stage_content_generation(
             .is_none_or(|(current, _, _)| *current != shard)
         {
             if let Some((_, pack, _)) = open.take() {
+                crate::publication_fault::before("packed.content-generation.shard-pack-sync")?;
                 pack.sync_all()?;
                 finished += 1;
             }
@@ -1332,6 +1404,7 @@ fn stage_content_generation(
             .ok_or_else(|| RepackError::Corrupt("content pack offset overflow".into()))?;
     }
     if let Some((_, pack, _)) = open.take() {
+        crate::publication_fault::before("packed.content-generation.shard-pack-sync")?;
         pack.sync_all()?;
         finished += 1;
     }
@@ -1345,6 +1418,7 @@ fn stage_content_generation(
         let mut file =
             held_generation.create_file(path.file_name().expect("shard manifest name"))?;
         file.write_all(&manifest.encode_shard(shard).map_err(corrupt)?)?;
+        crate::publication_fault::before("packed.content-generation.shard-manifest-sync")?;
         file.sync_all()?;
     }
     held_generation.sync()?;
@@ -1361,6 +1435,7 @@ fn stage_content_generation(
     let path = content_generation_index_path(directory, manifest.generation, &digest);
     let mut file = parent.create_file(path.file_name().expect("generation index name"))?;
     file.write_all(&encoded)?;
+    crate::publication_fault::before("packed.content-generation.index-sync")?;
     file.sync_all()?;
     parent.sync()?;
     Ok(PhysicalContentGeneration {
@@ -1440,20 +1515,25 @@ fn unlink_shards(child: &PrivateDirectory, shards: &[String]) -> io::Result<()> 
 }
 
 /// The on-disk size of `generation`'s index and shard files; 0 when none is selected.
-fn generation_bytes(root: &Path, generation: PhysicalContentGeneration) -> io::Result<u64> {
+fn generation_bytes(
+    root: &PrivateDirectory,
+    generation: PhysicalContentGeneration,
+) -> io::Result<u64> {
     if generation == super::catalog::no_content_generation() {
         return Ok(0);
     }
-    let directory = root.join("content-generations");
-    let mut bytes = fs::metadata(content_generation_index_path(
-        &directory,
-        generation.generation,
-        &generation.manifest,
-    ))?
-    .len();
-    for entry in fs::read_dir(directory.join(generation.generation.to_string()))? {
-        bytes = bytes.saturating_add(entry?.metadata()?.len());
-    }
+    let parent = root.open_child(OsStr::new("content-generations"))?;
+    let index = content_generation_index_leaf(generation.generation, &generation.manifest);
+    let mut bytes = parent
+        .regular_file_len(OsStr::new(&index))?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let directory = parent.open_child(OsStr::new(&generation.generation.to_string()))?;
+    directory.names(|name, _, is_file| {
+        if is_file && let Some(length) = directory.regular_file_len(name)? {
+            bytes = bytes.saturating_add(length);
+        }
+        Ok(())
+    })?;
     Ok(bytes)
 }
 
@@ -1464,10 +1544,12 @@ fn selected_number(generation: PhysicalContentGeneration) -> Option<u64> {
 /// Removes generation directories left before an authenticated index was
 /// published. Foreign debris is left alone. Keep the numeric shell until
 /// invalid indexes are durably gone so a crash cannot strand them.
-fn remove_partial_generations(
+fn remove_partial_generations<T>(
     root: &PrivateDirectory,
     retained: Option<u64>,
-    flush_device: impl Fn() -> io::Result<()>,
+    state: &mut T,
+    mut before_retire: impl FnMut(&mut T) -> Result<(), RepackError>,
+    flush_device: impl Fn(&T) -> io::Result<()>,
 ) -> Result<(), RepackError> {
     let Some(parent) = generation_parent(root)? else {
         return Ok(());
@@ -1511,6 +1593,7 @@ fn remove_partial_generations(
             continue;
         }
         if let Some(shards) = generation_shards(&child, None)? {
+            before_retire(state)?;
             parent.verify_child(name, &child)?;
             unlink_shards(&child, &shards)?;
             if !named_by.is_empty() {
@@ -1519,7 +1602,7 @@ fn remove_partial_generations(
                     if_present(parent.unlink(OsStr::new(index)))?;
                 }
                 parent.sync()?;
-                flush_device()?;
+                flush_device(state)?;
                 generation_cleanup_cut("partial-indexes-durable")?;
             }
             parent.remove_empty_directory(name, &child)?;
@@ -1540,7 +1623,13 @@ fn remove_partial_generation(
     let indexes = generation_index_names(parent, |named| named == generation)?;
     for index_name in indexes {
         let (_, digest) = parse_index_file_name(&index_name).expect("classified index");
-        remove_indexed_generation(parent, OsStr::new(&index_name), generation, digest)?;
+        remove_indexed_generation(
+            parent,
+            OsStr::new(&index_name),
+            generation,
+            digest,
+            &mut || Ok(()),
+        )?;
     }
     if if_present(parent.open_child(name))?.is_some() {
         return Err(RepackError::Corrupt(format!(
@@ -1576,7 +1665,13 @@ fn remove_staged_content_generation(
     };
     let digest = hex::encode(generation.manifest);
     let name = format!("{}-{digest}.manifest", generation.generation);
-    remove_indexed_generation(&parent, OsStr::new(&name), generation.generation, &digest)
+    remove_indexed_generation(
+        &parent,
+        OsStr::new(&name),
+        generation.generation,
+        &digest,
+        &mut || Ok(()),
+    )
 }
 
 fn remove_indexed_generation(
@@ -1584,6 +1679,7 @@ fn remove_indexed_generation(
     index_name: &OsStr,
     generation: u64,
     digest: &str,
+    before_retire: &mut impl FnMut() -> Result<(), RepackError>,
 ) -> Result<(), RepackError> {
     let Some((index, evidence)) = authenticated_index(parent, index_name, generation, digest)?
     else {
@@ -1597,11 +1693,12 @@ fn remove_indexed_generation(
             let Some(shards) = generation_shards(&child, Some(&index))? else {
                 return Ok(());
             };
+            before_retire()?;
             parent.verify_child(name, &child)?;
             unlink_shards(&child, &shards)?;
             parent.remove_empty_directory(name, &child)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => before_retire()?,
         // A non-directory numeric entry is not evidence of our ownership.
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -1656,7 +1753,7 @@ fn retire_repacked_content(
     manifest: Option<&ContentGenerationManifest>,
 ) -> Result<(), RepackError> {
     let Some(manifest) = manifest else {
-        return retire_stale_generations(&loose.root, selected_number(retained));
+        return retire_stale_generations(catalog, &loose.root, selected_number(retained));
     };
     if manifest.generation != retained.generation {
         return Err(RepackError::Corrupt(
@@ -1680,16 +1777,22 @@ fn retire_repacked_content(
                 .is_ok()
         })
         .collect::<Vec<_>>();
+    if !covered.is_empty() {
+        catalog
+            .ensure_recovery_authority()
+            .map_err(repack_catalog_error)?;
+    }
     let recorded = catalog
         .intend_loose_removals(LooseKind::Content, &covered)
         .map_err(repack_catalog_error)?;
     loose.retire(LooseKind::Content, &recorded, None, Durability::Durable)?;
     settle_removed_loose(catalog, LooseKind::Content, &recorded).map_err(repack_catalog_error)?;
 
-    retire_stale_generations(&loose.root, selected_number(retained))
+    retire_stale_generations(catalog, &loose.root, selected_number(retained))
 }
 
 fn retire_stale_generations(
+    catalog: &mut PackedCatalog,
     root: &PrivateDirectory,
     retained: Option<u64>,
 ) -> Result<(), RepackError> {
@@ -1698,7 +1801,11 @@ fn retire_stale_generations(
     };
     for index in generation_index_names(&parent, |named| Some(named) != retained)? {
         let (generation, digest) = parse_index_file_name(&index).expect("classified index");
-        remove_indexed_generation(&parent, OsStr::new(&index), generation, digest)?;
+        remove_indexed_generation(&parent, OsStr::new(&index), generation, digest, &mut || {
+            catalog
+                .ensure_recovery_authority()
+                .map_err(repack_catalog_error)
+        })?;
     }
     Ok(())
 }
@@ -2000,6 +2107,10 @@ impl ContentBackend for PackedEngine {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "store_publication_tests.rs"]
+mod publication_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2064,6 +2175,38 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn selected_generation_verifies_the_directory_that_will_become_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("content-generations");
+        let generation = parent.join("1");
+        fs::create_dir_all(&generation).unwrap();
+        let index = ContentGenerationManifest::new(1, Vec::new())
+            .unwrap()
+            .index()
+            .unwrap()
+            .encoded()
+            .unwrap();
+        let authority = PhysicalContentGeneration {
+            generation: 1,
+            manifest: *blake3::hash(&index).as_bytes(),
+        };
+        fs::write(
+            content_generation_index_path(&parent, 1, &authority.manifest),
+            index,
+        )
+        .unwrap();
+        let root = PrivateDirectory::open(temp.path(), false).unwrap();
+        let selected = SelectedContentGeneration::open(&root, authority)
+            .unwrap()
+            .unwrap();
+        selected.verify_namespace(&root).unwrap();
+        fs::rename(&generation, parent.join("displaced")).unwrap();
+        fs::create_dir(&generation).unwrap();
+        assert!(selected.verify_namespace(&root).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn generation_check_replaces_interrupted_marker_without_writing_its_referent() {
@@ -2079,7 +2222,8 @@ mod tests {
             generation: super::super::catalog::no_content_generation(),
             files: Vec::new(),
         };
-        record_content_generation_check(root.path(), &check).unwrap();
+        record_content_generation_check(&PrivateDirectory::open(directory, false).unwrap(), &check)
+            .unwrap();
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
         assert!(!partial.exists());
         assert_eq!(
@@ -2213,12 +2357,14 @@ mod tests {
         fs::write(&invalid, b"incomplete index").unwrap();
         let held = PrivateDirectory::open(root.path(), false).unwrap();
         GENERATION_CLEANUP_CUT.with(|cut| cut.set(Some("partial-indexes-durable")));
-        assert!(remove_partial_generations(&held, Some(1), || Ok(())).is_err());
+        assert!(
+            remove_partial_generations(&held, Some(1), &mut (), |_| Ok(()), |_| Ok(())).is_err()
+        );
         GENERATION_CLEANUP_CUT.with(|cut| cut.set(None));
         assert!(!invalid.exists());
         assert!(child.is_dir());
         for _ in 0..2 {
-            remove_partial_generations(&held, Some(1), || Ok(())).unwrap();
+            remove_partial_generations(&held, Some(1), &mut (), |_| Ok(()), |_| Ok(())).unwrap();
             assert!(!child.exists());
         }
     }
@@ -2241,12 +2387,16 @@ mod tests {
         fs::write(&path, index).unwrap();
         let parent = PrivateDirectory::open(root.path(), false).unwrap();
         GENERATION_CLEANUP_CUT.with(|cut| cut.set(Some("indexed-child-durable")));
-        assert!(remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest).is_err());
+        assert!(
+            remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest, &mut || Ok(()))
+                .is_err()
+        );
         GENERATION_CLEANUP_CUT.with(|cut| cut.set(None));
         assert!(path.is_file());
         assert!(!child.exists());
         for _ in 0..2 {
-            remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest).unwrap();
+            remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest, &mut || Ok(()))
+                .unwrap();
             assert!(!path.exists());
         }
     }
@@ -2267,7 +2417,9 @@ mod tests {
             remove_partial_generations(
                 &PrivateDirectory::open(root.path(), false).unwrap(),
                 Some(1),
-                || Ok(()),
+                &mut (),
+                |_| Ok(()),
+                |_| Ok(()),
             )
             .unwrap();
             assert!(!partial.exists());

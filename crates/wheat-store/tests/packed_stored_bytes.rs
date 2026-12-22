@@ -146,10 +146,18 @@ async fn a_lost_index_relists_the_loose_files() {
         .unwrap()
         .unwrap()
         .path();
-    let leftover = shard.join(format!(".{}.4242.0.tmp", "ab".repeat(32)));
-    fs::write(&leftover, b"a crashed write").unwrap();
+    let prefix = shard.file_name().unwrap().to_str().unwrap();
+    // Mirror the current content writer's digest-shard and UUID format.
+    let leftover = shard.join(format!(
+        ".{prefix}{}.00112233445546778899aabbccddeeff.tmp",
+        "ab".repeat(31)
+    ));
+    fs::write(&leftover, b"a crashed content write").unwrap();
+    let unknown = shard.join(format!(".{prefix}{}.4242.0.tmp", "ab".repeat(31)));
+    fs::write(&unknown, b"not a content temporary").unwrap();
 
     let reopened = PackedObjectStore::open_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
     assert!(!leftover.exists());
+    assert_eq!(fs::read(&unknown).unwrap(), b"not a content temporary");
     assert_eq!(reopened.stored_bytes().unwrap(), written);
 }

@@ -9,10 +9,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     ops::{Deref, DerefMut},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
@@ -37,6 +37,9 @@ use super::{
     },
     trace::PackedStoreTraceCounters,
 };
+#[cfg(test)]
+use std::fs;
+
 use crate::{Durability, directory_fs::PrivateDirectory};
 
 #[path = "loose_index.rs"]
@@ -292,8 +295,6 @@ impl<'a> ValidatedContentGeneration<'a> {
 
 /// A process-exclusive writer/read facade over a packed-store root.
 pub(crate) struct PackedCatalog {
-    root: PathBuf,
-    catalogs: PathBuf,
     held_catalogs: PrivateDirectory,
     held_segments: Arc<PrivateDirectory>,
     index: Connection,
@@ -316,6 +317,7 @@ pub(crate) struct PackedCatalog {
     max_segment_entries: usize,
     max_segment_payload_bytes: u64,
     locator_rows: u64,
+    head_flushed: bool,
     poisoned: bool,
     trace: Option<Arc<PackedStoreTraceCounters>>,
     #[cfg(test)]
@@ -470,7 +472,7 @@ mod session_tests {
         let head = Some((1, [1; 32]));
         write_catalog_head(&held, head, Durability::Durable).unwrap();
         assert_eq!(
-            read_catalog_head(&displaced.join(CATALOG_HEAD_FILE)).unwrap(),
+            read_catalog_head(&PrivateDirectory::open(&displaced, false).unwrap()).unwrap(),
             head
         );
         assert!(!root.join(CATALOG_HEAD_FILE).exists());
@@ -551,8 +553,15 @@ mod session_tests {
         fs::write(&unrelated, &encoded).unwrap();
         std::os::unix::fs::symlink(&unrelated, &path).unwrap();
         assert!(
-            recover_repack_intent(&root, &segments, &catalogs, current, Durability::Deferred)
-                .is_err()
+            recover_repack_intent(
+                &root,
+                &segments,
+                &catalogs,
+                current,
+                Durability::Deferred,
+                &mut || Ok(())
+            )
+            .is_err()
         );
         assert_eq!(fs::read_link(path).unwrap(), unrelated);
         assert_eq!(fs::read(unrelated).unwrap(), encoded);
@@ -603,9 +612,15 @@ mod session_tests {
         let name = catalog_snapshot_name(0, &digest);
         fs::copy(displaced.join(&name), path.join(&name)).unwrap();
 
-        remove_unreachable_catalogs(&catalogs, Some((0, digest)), Durability::Durable).unwrap();
+        remove_unreachable_catalogs(
+            &catalogs,
+            Some((0, digest)),
+            Durability::Durable,
+            &mut || Ok(()),
+        )
+        .unwrap();
         assert!(displaced.join(&name).is_file());
-        remove_unreachable_catalogs(&catalogs, None, Durability::Durable).unwrap();
+        remove_unreachable_catalogs(&catalogs, None, Durability::Durable, &mut || Ok(())).unwrap();
         assert!(!displaced.join(&name).exists());
         assert!(path.join(&name).is_file());
     }
@@ -974,6 +989,7 @@ pub(crate) enum RepackFailpoint {
 }
 
 impl PackedCatalog {
+    #[cfg(test)]
     pub(crate) fn open(
         root: impl AsRef<Path>,
         durability: Durability,
@@ -981,24 +997,40 @@ impl PackedCatalog {
         Self::open_with_target(root, durability, DEFAULT_ACTIVE_TARGET_BYTES, None)
     }
 
-    pub(crate) fn open_with_trace(
-        root: impl AsRef<Path>,
-        durability: Durability,
-        trace: Arc<PackedStoreTraceCounters>,
-    ) -> Result<Self, CatalogError> {
-        Self::open_with_target(root, durability, DEFAULT_ACTIVE_TARGET_BYTES, Some(trace))
-    }
-
+    #[cfg(test)]
     fn open_with_target(
         root: impl AsRef<Path>,
         durability: Durability,
         active_target_bytes: u64,
         trace: Option<Arc<PackedStoreTraceCounters>>,
     ) -> Result<Self, CatalogError> {
-        let root = root.as_ref().to_path_buf();
-        let segments = root.join(SEGMENTS_DIRECTORY);
-        let catalogs = root.join(CATALOGS_DIRECTORY);
-        let directory = PrivateDirectory::provision_without_sync(&root)?;
+        let root = root.as_ref();
+        let directory = PrivateDirectory::provision_without_sync(root)?;
+        Self::open_held_with_target(root, directory, durability, active_target_bytes, trace)
+    }
+
+    pub(crate) fn open_held(
+        root: &Path,
+        directory: PrivateDirectory,
+        durability: Durability,
+        trace: Option<Arc<PackedStoreTraceCounters>>,
+    ) -> Result<Self, CatalogError> {
+        Self::open_held_with_target(
+            root,
+            directory,
+            durability,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+            trace,
+        )
+    }
+
+    fn open_held_with_target(
+        root: &Path,
+        directory: PrivateDirectory,
+        durability: Durability,
+        active_target_bytes: u64,
+        trace: Option<Arc<PackedStoreTraceCounters>>,
+    ) -> Result<Self, CatalogError> {
         let lock = directory.write_file(OsStr::new(CATALOG_LOCK_FILE), true)?;
         try_lock_exclusive(&lock)?;
         let (held_segments, segments_created) =
@@ -1016,43 +1048,52 @@ impl PackedCatalog {
         // never pays for the sync.
         let mut ancestors_pending = !(created || unclean);
         if !ancestors_pending {
-            sync_created_ancestors(&root, durability)?;
+            sync_created_ancestors(&session.root, durability)?;
         }
 
         // Recovery is deliberately completed under the writer lock before the
         // disposable locator is opened or trusted.
-        let catalog_head_path = root.join(CATALOG_HEAD_FILE);
-        let durable_head = match read_catalog_head(&catalog_head_path) {
+        #[cfg(test)]
+        CATALOG_BEFORE_AUTHORITY.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        let durable_head = match read_catalog_head(&session.root) {
             Ok(head) => head,
             Err(CatalogError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                let head = latest_catalog_head(&catalogs, &segments)?;
+                let head = latest_catalog_head(&held_catalogs, &held_segments)?;
                 write_catalog_head(&session.root, head, durability)?;
                 head
             }
             Err(error) => return Err(error),
         };
-        let authority = read_catalog_authority(&catalogs, durable_head)?;
-        // An interrupted publisher may have replaced the head but not yet
-        // flushed the rename. Make the observed authority durable before
-        // retiring anything the previous authority could still reference.
-        #[cfg(target_os = "macos")]
-        if unclean && durability == Durability::Durable {
-            session.root.sync()?;
-            crate::durability::full_sync(&session.root.read_file(OsStr::new(CATALOG_HEAD_FILE))?)?;
-        }
+        let authority = read_catalog_authority(&held_catalogs, durable_head)?;
+        // The session marker is only a hint. A head observed on open does not
+        // authorize retirement until its namespace and device barrier succeed.
+        let mut head_flushed = false;
+        let mut before_retiring = || {
+            if !head_flushed {
+                flush_recovery_head(&session.root, durability)?;
+                head_flushed = true;
+            }
+            Ok(())
+        };
         recover_repack_intent(
             &session.root,
             &held_segments,
             &held_catalogs,
             durable_head,
             durability,
+            &mut before_retiring,
         )?;
         let mut active = recover_active(&session.root, durability, unclean)?;
-        if active_was_sealed(&root, authority.as_ref(), &active)? {
+        if active_was_sealed(&held_segments, authority.as_ref(), &active)? {
             if ancestors_pending {
-                sync_created_ancestors(&root, durability)?;
+                sync_created_ancestors(&session.root, durability)?;
                 ancestors_pending = false;
             }
+            before_retiring()?;
             retire_active(&session.root, &mut active, durability, false)?;
         }
         remove_interrupted_writes(&session.root, false, durability)?;
@@ -1063,14 +1104,13 @@ impl PackedCatalog {
             durable_head,
             authority.as_ref(),
             durability,
+            &mut before_retiring,
         )?;
 
-        let (index, append_index) = open_locator(&session.root, &root, durability, unclean)?;
+        let (index, append_index) = open_locator(&session.root, root, durability, unclean)?;
         let sealed_sources = authority.as_ref().map_or_else(Vec::new, authority_sources);
         let sealed_bytes = stored_length_sum(&sealed_sources)?;
         let mut catalog = Self {
-            root,
-            catalogs,
             held_catalogs,
             held_segments: Arc::new(held_segments),
             _lock: lock,
@@ -1092,6 +1132,7 @@ impl PackedCatalog {
             max_segment_entries: super::segment::MAX_SEGMENT_ENTRIES,
             max_segment_payload_bytes: MAX_SEGMENT_PAYLOAD_BYTES,
             locator_rows: 0,
+            head_flushed,
             poisoned: false,
             trace,
             #[cfg(test)]
@@ -1209,7 +1250,11 @@ impl PackedCatalog {
         let sources = self
             .index
             .query_row("SELECT count(*) FROM physical_source", [], |row| row.get(0))?;
-        let catalogs = fs::read_dir(&self.catalogs)?.count() as u64;
+        let mut catalogs = 0;
+        self.held_catalogs.names(|_, _, _| {
+            catalogs += 1;
+            Ok(())
+        })?;
         Ok((locator, sources, catalogs))
     }
 
@@ -1266,7 +1311,7 @@ impl PackedCatalog {
     /// is only as durable as the directories holding it.
     pub(crate) fn prepare_write(&mut self) -> Result<(), CatalogError> {
         if self.ancestors_pending {
-            sync_created_ancestors(&self.root, self.durability)?;
+            sync_created_ancestors(&self.session.root, self.durability)?;
             self.ancestors_pending = false;
         }
         Ok(())
@@ -1451,7 +1496,7 @@ impl PackedCatalog {
         // From the frame's write onward an error can leave observable state
         // behind. Keep this instance closed to writes until the segment and the
         // derived index both have the append.
-        self.poisoned = true;
+        self.poison_writer();
         self.append_in_flight = true;
         if let Some(trace) = &self.trace {
             trace.durable_append();
@@ -1475,7 +1520,7 @@ impl PackedCatalog {
         self.append_in_flight = false;
         self.active.finish_append(outcome.written)?;
         self.locator_rows = outcome.indexed?;
-        self.poisoned = false;
+        self.finish_writer();
         Ok(())
     }
 
@@ -1525,11 +1570,11 @@ impl PackedCatalog {
                 self.finalize_bulk()?;
                 self.create_bulk()?;
             }
-            let bulk = self.bulk.as_mut().expect("bulk was created");
             // An append can partially write before reporting an I/O error. Do not
             // permit this handle to finalize or publish that file unless its row
             // transaction also commits.
-            self.poisoned = true;
+            self.poison_writer();
+            let bulk = self.bulk.as_mut().expect("bulk was created");
             let append_started = Instant::now();
             let entry = bulk.segment.append_prepared(prepared)?;
             if let Some(trace) = &self.trace {
@@ -1554,7 +1599,7 @@ impl PackedCatalog {
                 .locator_rows
                 .checked_add(1)
                 .ok_or(CatalogError::Corrupt("locator count overflow"))?;
-            self.poisoned = false;
+            self.finish_writer();
             added.push(record);
         }
         Ok(added)
@@ -1584,7 +1629,7 @@ impl PackedCatalog {
         if bulk.segment.is_empty() {
             return Ok(());
         }
-        self.poisoned = true;
+        self.poison_writer();
         let started = Instant::now();
         let finalized = bulk.segment.finalize()?;
         let result = self.publish_finalized_bulk(finalized, &bulk.source);
@@ -1653,7 +1698,7 @@ impl PackedCatalog {
             stored_length: finalized.metadata.total_length,
         })?;
         remove_superseded_catalog(&self.held_catalogs, superseded, self.durability)?;
-        self.poisoned = false;
+        self.finish_writer();
         Ok(())
     }
 
@@ -1933,7 +1978,7 @@ impl PackedCatalog {
         for index in start..end {
             let source = &self.sealed_sources[index];
             if !self.sealed_readers.contains_key(&source.segment) {
-                let file = File::open(self.root.join(&source.path))?;
+                let file = self.held_segments.read_file(source.leaf())?;
                 if file.metadata()?.len() != source.stored_length {
                     return Err(CatalogError::Corrupt("authoritative source length"));
                 }
@@ -1978,7 +2023,7 @@ impl PackedCatalog {
         }
         // From this point onward a returned filesystem, sync, publication, or
         // derived-index error may have left durable state behind.
-        self.poisoned = true;
+        self.poison_writer();
         let generation = self
             .generation
             .map_or(Some(0), |value| value.checked_add(1))
@@ -2064,7 +2109,7 @@ impl PackedCatalog {
         )?;
         self.index_active_and_checkpoint()?;
         remove_superseded_catalog(&self.held_catalogs, superseded, self.durability)?;
-        self.poisoned = false;
+        self.finish_writer();
         Ok(())
     }
 
@@ -2122,6 +2167,28 @@ impl PackedCatalog {
     /// Returns the complete published physical authority without sealing or
     /// otherwise publishing the active segment. Repack planning is a read-only
     /// preflight; execution binds this exact active state before doing work.
+    fn poison_writer(&mut self) {
+        self.poisoned = true;
+        self.session.clean = false;
+    }
+
+    fn finish_writer(&mut self) {
+        self.poisoned = false;
+        self.session.clean = true;
+    }
+
+    /// Re-establish the selected head's durability before deleting recovered store state.
+    pub(super) fn ensure_recovery_authority(&mut self) -> Result<(), CatalogError> {
+        if self.poisoned {
+            return Err(CatalogError::Corrupt("poisoned catalog writer"));
+        }
+        if !self.head_flushed {
+            flush_recovery_head(&self.session.root, self.durability)?;
+            self.head_flushed = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn physical_authority(&self) -> Result<CatalogPhysicalAuthority, CatalogError> {
         if self.durability != Durability::Durable || self.bulk.is_some() || self.poisoned {
             return Err(CatalogError::RepackUnsupported);
@@ -2492,7 +2559,7 @@ impl PackedCatalog {
             });
         }
 
-        self.poisoned = true;
+        self.poison_writer();
         let mut descriptors = Vec::with_capacity(replacements.len());
         let mut new_sources = Vec::with_capacity(replacements.len());
         let mut new_readers = HashMap::with_capacity(replacements.len());
@@ -2587,13 +2654,14 @@ impl PackedCatalog {
             self.generation.zip(self.head),
             Some(&snapshot),
             self.durability,
+            &mut || Ok(()), // write_catalog_head already completed the barrier.
         )?;
         remove_durable_file(
             &self.session.root,
             OsStr::new(REPACK_INTENT_FILE),
             self.durability,
         )?;
-        self.poisoned = false;
+        self.finish_writer();
         Ok(CatalogRepackReport {
             no_op: false,
             generation_before,
@@ -2715,8 +2783,6 @@ impl PackedCatalog {
         }
         self.finalize_bulk()?;
         let Self {
-            root,
-            catalogs,
             held_catalogs: _,
             held_segments: _,
             _lock,
@@ -2736,6 +2802,7 @@ impl PackedCatalog {
             max_segment_entries: _,
             max_segment_payload_bytes: _,
             locator_rows: _,
+            head_flushed: _,
             poisoned: _,
             trace: _,
             #[cfg(test)]
@@ -2774,8 +2841,6 @@ impl PackedCatalog {
         drop(session);
         drop(active);
         drop(_lock);
-        drop(catalogs);
-        drop(root);
         closed
     }
 
@@ -2796,7 +2861,7 @@ impl PackedCatalog {
             if self.sealed_readers.contains_key(&source.segment) {
                 continue;
             }
-            let file = File::open(self.root.join(&source.path))?;
+            let file = self.held_segments.read_file(source.leaf())?;
             if file.metadata()?.len() != source.stored_length {
                 return Err(CatalogError::Corrupt("authoritative source length"));
             }
@@ -2989,7 +3054,7 @@ fn recover_active(
 /// a log appended to since its seal, before the segment is read and
 /// authenticated.
 fn active_was_sealed(
-    root: &Path,
+    segments: &PrivateDirectory,
     authority: Option<&PhysicalCatalogSnapshot>,
     active: &ActiveSegment,
 ) -> Result<bool, CatalogError> {
@@ -3004,12 +3069,8 @@ fn active_was_sealed(
     else {
         return Ok(false);
     };
-    let path = root.join(segment_source_path(
-        newest.generation,
-        newest.sequence,
-        &newest.segment,
-    ));
-    let mut file = File::open(&path)?;
+    let name = sealed_segment_name(newest.generation, newest.sequence, &newest.segment);
+    let mut file = segments.read_file(OsStr::new(&name))?;
     if claimed_object_count(&mut file)? != object_count {
         return Ok(false);
     }
@@ -3254,9 +3315,10 @@ fn remove_unreachable_publications(
     head: CatalogHead,
     authority: Option<&PhysicalCatalogSnapshot>,
     durability: Durability,
+    before_retiring: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<(), CatalogError> {
-    remove_unreachable_catalogs(catalogs, head, durability)?;
-    remove_unreachable_segments(segments, authority, durability)
+    remove_unreachable_catalogs(catalogs, head, durability, before_retiring)?;
+    remove_unreachable_segments(segments, authority, durability, before_retiring)
 }
 
 /// Removes authenticated catalog snapshots `head` does not name.
@@ -3264,6 +3326,7 @@ fn remove_unreachable_catalogs(
     catalogs: &PrivateDirectory,
     head: CatalogHead,
     durability: Durability,
+    before_retiring: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<(), CatalogError> {
     let mut removed = false;
     let mut encoded = Vec::new();
@@ -3288,6 +3351,7 @@ fn remove_unreachable_catalogs(
             && decode_physical_catalog_snapshot(&encoded).map(|snapshot| snapshot.generation)
                 == Ok(generation)
         {
+            before_retiring()?;
             catalogs.unlink(leaf)?;
             removed = true;
         }
@@ -3304,6 +3368,7 @@ fn remove_unreachable_segments(
     segments: &PrivateDirectory,
     authority: Option<&PhysicalCatalogSnapshot>,
     durability: Durability,
+    before_retiring: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<(), CatalogError> {
     let reachable: HashSet<_> = authority
         .into_iter()
@@ -3326,6 +3391,7 @@ fn remove_unreachable_segments(
             return Ok(());
         };
         if SegmentReader::open(file).is_ok_and(|reader| reader.id().0 == key.2) {
+            before_retiring()?;
             segments.unlink(leaf)?;
             removed = true;
         }
@@ -3553,9 +3619,24 @@ fn publish_catalog_bytes(
     Ok(digest)
 }
 
-fn read_catalog_head(path: &Path) -> Result<CatalogHead, CatalogError> {
-    let head = decode_physical_catalog_head(&fs::read(path)?)?;
-    Ok(head.map(catalog_head_pair))
+fn read_catalog_head(root: &PrivateDirectory) -> Result<CatalogHead, CatalogError> {
+    // A head contains a single optional generation/digest reference. Use
+    // bounded stack scratch on the normal open path.
+    let mut bytes = [0; 4097];
+    let mut input = root.read_file(OsStr::new(CATALOG_HEAD_FILE))?;
+    let mut length = 0;
+    while length < bytes.len() {
+        match input.read(&mut bytes[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if length == bytes.len() {
+        return Err(CatalogError::Corrupt("oversized catalog head"));
+    }
+    Ok(decode_physical_catalog_head(&bytes[..length])?.map(catalog_head_pair))
 }
 
 fn write_catalog_head(
@@ -3578,7 +3659,7 @@ fn catalog_head_pair(head: PhysicalCatalogRef) -> (u64, [u8; 32]) {
 /// Reads the snapshot named by the durable head. `None` means a store that
 /// has not sealed anything yet: no segments and no content generation.
 fn read_catalog_authority(
-    directory: &Path,
+    directory: &PrivateDirectory,
     head: CatalogHead,
 ) -> Result<Option<PhysicalCatalogSnapshot>, CatalogError> {
     let Some((generation, digest)) = head else {
@@ -3630,18 +3711,24 @@ pub(super) fn no_content_generation() -> PhysicalContentGeneration {
 }
 
 fn read_catalog_bytes(
-    directory: &Path,
+    directory: &PrivateDirectory,
     generation: u64,
     digest: [u8; 32],
 ) -> Result<Vec<u8>, CatalogError> {
-    let path = directory.join(catalog_snapshot_name(generation, &digest));
-    let encoded = fs::read(path).map_err(|error| {
+    let name = catalog_snapshot_name(generation, &digest);
+    let file = directory.read_file(OsStr::new(&name)).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             CatalogError::Corrupt("catalog head references missing record")
         } else {
             CatalogError::Io(error)
         }
     })?;
+    let mut encoded = Vec::new();
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut encoded)?;
+    if encoded.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(CatalogError::Corrupt("oversized catalog snapshot"));
+    }
     if blake3::hash(&encoded).as_bytes() != &digest {
         return Err(CatalogError::Corrupt("catalog record identity"));
     }
@@ -3653,62 +3740,57 @@ fn read_catalog_bytes(
 /// present at their recorded lengths. Orphans (e.g. an interrupted repack's
 /// snapshot whose segments were already removed) are skipped.
 fn latest_catalog_head(
-    directory: &Path,
-    segments: &Path,
-) -> Result<Option<(u64, [u8; 32])>, CatalogError> {
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
+    directory: &PrivateDirectory,
+    segments: &PrivateDirectory,
+) -> Result<CatalogHead, CatalogError> {
+    let mut latest = None;
+    let mut ambiguous = false;
+    let mut encoded = Vec::new();
+    directory.names(|name, _, regular| {
         let Some((generation, digest)) = name
             .to_str()
+            .filter(|_| regular)
             .and_then(|name| parse_canonical_publication_name(name, CATALOG_SUFFIX))
         else {
-            continue;
+            return Ok(());
         };
-        let encoded = fs::read(entry.path())?;
-        if blake3::hash(&encoded).as_bytes() != &digest {
-            continue;
+        encoded.clear();
+        directory
+            .read_file(name)?
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut encoded)?;
+        if encoded.len() as u64 > MAX_SNAPSHOT_BYTES || blake3::hash(&encoded).as_bytes() != &digest
+        {
+            return Ok(());
         }
         let Ok(snapshot) = decode_physical_catalog_snapshot(&encoded) else {
-            continue;
+            return Ok(());
         };
         if snapshot.generation != generation {
-            continue;
+            return Ok(());
         }
-        let mut complete = true;
-        for source in authority_sources(&snapshot) {
-            let name = source.path.trim_start_matches("segments/");
-            match fs::metadata(segments.join(name)) {
-                Ok(metadata) if metadata.is_file() && metadata.len() == source.stored_length => {}
-                Ok(_) => complete = false,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => complete = false,
-                Err(error) => return Err(error.into()),
-            }
-            if !complete {
-                break;
+        for source in &snapshot.segments {
+            let name = sealed_segment_name(source.generation, source.sequence, &source.segment);
+            if segments.regular_file_len(OsStr::new(&name))? != Some(source.stored_length) {
+                return Ok(());
             }
         }
-        if complete {
-            candidates.push((generation, digest));
+        match latest {
+            Some((previous, _)) if previous > generation => {}
+            Some((previous, _)) if previous == generation => ambiguous = true,
+            _ => {
+                latest = Some((generation, digest));
+                ambiguous = false;
+            }
         }
-    }
-    let Some(max_generation) = candidates.iter().map(|candidate| candidate.0).max() else {
-        return Ok(None);
-    };
-    let mut latest = candidates
-        .into_iter()
-        .filter(|candidate| candidate.0 == max_generation);
-    let result = latest.next().unwrap();
-    if latest.next().is_some() {
+        Ok(())
+    })?;
+    if ambiguous {
         return Err(CatalogError::Corrupt(
             "multiple valid catalog heads at latest generation",
         ));
     }
-    Ok(Some(result))
+    Ok(latest)
 }
 
 fn write_repack_intent(
@@ -3724,12 +3806,23 @@ fn write_repack_intent(
     atomic_write(root, OsStr::new(REPACK_INTENT_FILE), &encoded, durability)
 }
 
+fn flush_recovery_head(root: &PrivateDirectory, durability: Durability) -> io::Result<()> {
+    if durability == Durability::Durable {
+        crate::publication_fault::before("catalog.recovery-head-sync")?;
+        root.sync()?;
+        #[cfg(target_os = "macos")]
+        crate::durability::full_sync(&root.read_file(OsStr::new(CATALOG_HEAD_FILE))?)?;
+    }
+    Ok(())
+}
+
 fn recover_repack_intent(
     root: &PrivateDirectory,
     segments: &PrivateDirectory,
     catalogs: &PrivateDirectory,
     current: CatalogHead,
     durability: Durability,
+    before_retiring: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<(), CatalogError> {
     let name = OsStr::new(REPACK_INTENT_FILE);
     let input = match root.read_file(name) {
@@ -3749,6 +3842,7 @@ fn recover_repack_intent(
     if current != old && current != Some(new) {
         return Err(CatalogError::Corrupt("repack intent authority mismatch"));
     }
+    before_retiring()?;
     if current == old {
         let snapshot_name = catalog_snapshot_name(new.0, &new.1);
         let snapshot_name = OsStr::new(&snapshot_name);
@@ -3852,6 +3946,7 @@ fn catalog_recovery_cut(_step: &str) {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static CATALOG_BEFORE_AUTHORITY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static CATALOG_RECOVERY_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
@@ -3869,6 +3964,11 @@ fn atomic_write(
         Ok(())
     })?;
     if durability == Durability::Durable {
+        if name == OsStr::new(CATALOG_HEAD_FILE) {
+            crate::publication_fault::before("catalog.head-rename-sync")?;
+        } else if name == OsStr::new(REPACK_INTENT_FILE) {
+            crate::publication_fault::before("catalog.intent-rename-sync")?;
+        }
         root.sync()?;
         // The file was synced before rename. On Darwin, the directory fsync
         // needs a subsequent device barrier before this record can authorize
@@ -3945,22 +4045,14 @@ thread_local! {
     pub(crate) static TEST_LOCATOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn sync_created_ancestors(root: &Path, durability: Durability) -> Result<(), CatalogError> {
+fn sync_created_ancestors(
+    root: &PrivateDirectory,
+    durability: Durability,
+) -> Result<(), CatalogError> {
     #[cfg(test)]
     TEST_ANCESTOR_SYNCS.set(TEST_ANCESTOR_SYNCS.get() + 1);
-    let mut ancestor = Some(root);
-    while let Some(path) = ancestor {
-        let path = if path.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            path
-        };
-        durability.sync_directory(path)?;
-        ancestor = if path == Path::new(".") {
-            None
-        } else {
-            path.parent()
-        };
+    if durability == Durability::Durable {
+        root.sync_ancestors()?;
     }
     Ok(())
 }

@@ -650,9 +650,10 @@ fn copy_incoming(
 ) -> Result<(), ImportError> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
     let mut targets = PayloadParents::new(stage, 0).with_storage(storage);
-    // Leave room for the full destination ancestry and both files. The source
-    // pins the active parent and retains its common shallow prefix across moves.
-    const SOURCE_PREFIX_LIMIT: usize = 8;
+    // Leave room for both files, the full destination ancestry, and the live
+    // source/target store roots. Keep the active source parent plus a shallow
+    // prefix: siblings reuse that parent regardless of its actual depth.
+    const SOURCE_PREFIX_LIMIT: usize = 4;
     let mut sources =
         structure.map(|root| PayloadParents::new(root, 1).with_prefix_limit(SOURCE_PREFIX_LIMIT));
     for file in files {

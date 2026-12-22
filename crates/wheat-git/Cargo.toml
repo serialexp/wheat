@@ -26,6 +26,7 @@ object_store = "0.14"
 sha2 = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }
+wheat-store = { path = "../wheat-store", features = ["publication-test-faults"] }
 
 [lints]
 workspace = true

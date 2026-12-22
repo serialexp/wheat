@@ -1,8 +1,12 @@
 use std::{
-    fs::{self, OpenOptions},
+    ffi::OsStr,
+    fs,
     io::{self, Write},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -11,7 +15,7 @@ use futures::{StreamExt, stream};
 use thiserror::Error;
 use wheat_core::{CanonicalObjectError, CanonicalObjectKind, ObjectId, validate_canonical_object};
 
-use crate::{Durability, codec};
+use crate::{Durability, PrivateDirectory, codec};
 
 const MAX_BATCH_WORKERS: usize = 16;
 
@@ -287,6 +291,7 @@ impl ImmutableObjectStore for Box<dyn ImmutableObjectStore> {
 #[derive(Clone, Debug)]
 pub struct LooseObjectStore {
     root: PathBuf,
+    held: Option<(Arc<PrivateDirectory>, std::ffi::OsString)>,
     durability: Durability,
 }
 
@@ -300,8 +305,40 @@ impl LooseObjectStore {
     pub fn with_durability(root: impl Into<PathBuf>, durability: Durability) -> Self {
         Self {
             root: root.into(),
+            held: None,
             durability,
         }
+    }
+
+    pub(crate) fn with_held_parent(
+        root: PathBuf,
+        parent: Arc<PrivateDirectory>,
+        name: &OsStr,
+        durability: Durability,
+    ) -> Self {
+        Self {
+            root,
+            held: Some((parent, name.to_owned())),
+            durability,
+        }
+    }
+
+    fn with_root<T>(
+        &self,
+        create: bool,
+        use_root: impl FnOnce(&PrivateDirectory) -> T,
+    ) -> io::Result<T> {
+        let root = match &self.held {
+            Some((parent, name)) if create => {
+                parent.provision_child(name, self.durability == Durability::Durable)?
+            }
+            Some((parent, name)) => parent.open_child(name)?,
+            None if create && self.durability == Durability::Deferred => {
+                PrivateDirectory::provision_without_sync(&self.root)?
+            }
+            None => PrivateDirectory::open(&self.root, create)?,
+        };
+        Ok(use_root(&root))
     }
 
     pub async fn put(&self, canonical_bytes: &[u8]) -> Result<ObjectId, ObjectStoreError> {
@@ -342,33 +379,30 @@ impl LooseObjectStore {
     /// (dot-prefixed) and foreign names are ignored.
     pub(crate) fn list_ids(&self) -> Result<Vec<ObjectId>, ObjectStoreError> {
         let mut ids = Vec::new();
-        let shards = match fs::read_dir(&self.root) {
-            Ok(shards) => shards,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
+        let list = self.with_root(false, |root| {
+            root.names(|shard, directory, _| {
+                let prefix = shard.as_encoded_bytes();
+                if !directory || prefix.len() != 2 || !prefix.iter().all(is_lower_hex) {
+                    return Ok(());
+                }
+                let held_shard = root.open_child(shard)?;
+                let mut encoded = [0; 64];
+                encoded[..2].copy_from_slice(prefix);
+                held_shard.names(|leaf, _, regular| {
+                    let rest = leaf.as_encoded_bytes();
+                    if regular && rest.len() == 62 && rest.iter().all(is_lower_hex) {
+                        encoded[2..].copy_from_slice(rest);
+                        let text = std::str::from_utf8(&encoded).expect("ASCII hex");
+                        ids.push(text.parse::<ObjectId>().expect("validated object name"));
+                    }
+                    Ok(())
+                })
+            })
+        });
+        match list {
+            Ok(result) => result?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
-        };
-        for shard in shards {
-            let shard = shard?;
-            let Some(prefix) = shard.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if prefix.len() != 2 || !shard.file_type()?.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(shard.path())? {
-                let entry = entry?;
-                let Some(rest) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !entry.file_type()?.is_file() {
-                    continue;
-                }
-                if let Ok(id) = format!("{prefix}{rest}").parse::<ObjectId>()
-                    && id.to_string() == format!("{prefix}{rest}")
-                {
-                    ids.push(id);
-                }
-            }
         }
         ids.sort_unstable();
         Ok(ids)
@@ -394,7 +428,14 @@ impl LooseObjectStore {
     }
 
     fn read_existing(&self, id: ObjectId) -> Result<Vec<u8>, ObjectStoreError> {
-        let file = match fs::File::open(self.path(id)) {
+        let encoded = id.to_string();
+        let file = match self
+            .with_root(false, |root| {
+                root.open_child(OsStr::new(&encoded[..2]))?
+                    .read_file(OsStr::new(&encoded[2..]))
+            })
+            .and_then(std::convert::identity)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ObjectStoreError::Missing(id));
@@ -424,8 +465,12 @@ impl LooseObjectStore {
             })
     }
 
-    fn verify_existing(&self, id: ObjectId, expected: &[u8]) -> Result<(), ObjectStoreError> {
-        let stored = Self::verify_bytes(id, self.read_existing(id)?)?;
+    fn verify_existing(
+        file: fs::File,
+        id: ObjectId,
+        expected: &[u8],
+    ) -> Result<(), ObjectStoreError> {
+        let stored = Self::verify_file(id, file)?;
         if stored.canonical_bytes != expected {
             return Err(ObjectStoreError::Corrupt {
                 expected: id,
@@ -452,54 +497,47 @@ impl ImmutableObjectStore for LooseObjectStore {
             });
         }
 
-        let path = self.path(id);
-        let parent = path.parent().expect("object path has parent");
-        let root_was_missing = !self.root.exists();
-        let parent_was_missing = !parent.exists();
-        fs::create_dir_all(parent)?;
-        if root_was_missing && let Some(root_parent) = self.root.parent() {
-            self.durability.sync_directory(root_parent)?;
-        }
-        if parent_was_missing {
-            self.durability.sync_directory(&self.root)?;
-        }
-        let temporary = temporary_path(parent, id);
-        let result = (|| {
-            let encoded = codec::encode_envelope(canonical_bytes)
-                .map_err(|error| ObjectStoreError::Backend(error.to_string()))?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&encoded)?;
+        let encoded = id.to_string();
+        let parent = self.with_root(true, |root| {
+            root.provision_child(
+                OsStr::new(&encoded[..2]),
+                self.durability == Durability::Durable,
+            )
+        })??;
+        let leaf = OsStr::new(&encoded[2..]);
+        let temp = temporary_leaf(id);
+        let temp = OsStr::new(&temp);
+        let body = codec::encode_envelope(canonical_bytes)
+            .map_err(|error| ObjectStoreError::Backend(error.to_string()))?;
+        let mut file = parent.create_file(temp)?;
+        let result = (|| -> Result<(), ObjectStoreError> {
+            file.write_all(&body)?;
             self.durability.sync_file(&file)?;
-
-            match fs::hard_link(&temporary, &path) {
-                Ok(()) => {
-                    fs::remove_file(&temporary)?;
-                    self.durability.sync_directory(parent)?;
-                    Ok(())
-                }
+            match parent.install(temp, leaf) {
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    match self.verify_existing(id, canonical_bytes) {
-                        Ok(()) => {
-                            fs::remove_file(&temporary)?;
-                            Ok(())
+                    match parent.read_file(leaf) {
+                        Ok(existing) => {
+                            Self::verify_existing(existing, id, canonical_bytes)?;
+                            parent.unlink(temp)?;
                         }
-                        Err(ObjectStoreError::Missing(_)) => {
-                            fs::hard_link(&temporary, &path)?;
-                            fs::remove_file(&temporary)?;
-                            self.durability.sync_directory(parent)?;
-                            Ok(())
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            parent.install(temp, leaf)?;
                         }
-                        Err(error) => Err(error),
+                        Err(error) => return Err(error.into()),
                     }
                 }
-                Err(error) => Err(ObjectStoreError::Io(error)),
+                Err(error) => return Err(error.into()),
             }
+            if self.durability == Durability::Durable {
+                parent.sync()?;
+                #[cfg(target_os = "macos")]
+                crate::durability::full_sync(&file)?;
+            }
+            Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+            let _ = parent.unlink(temp);
         }
         result
     }
@@ -559,7 +597,15 @@ impl ImmutableObjectStore for LooseObjectStore {
     }
 }
 
-fn temporary_path(parent: &Path, id: ObjectId) -> PathBuf {
+fn temporary_leaf(id: ObjectId) -> String {
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(".{id}.{}.{}.tmp", std::process::id(), sequence))
+    format!(".{id}.{}.{}.tmp", std::process::id(), sequence)
 }
+
+fn is_lower_hex(byte: &u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "loose_publication_tests.rs"]
+mod publication_tests;

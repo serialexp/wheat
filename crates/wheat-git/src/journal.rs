@@ -16,7 +16,7 @@ use rusqlite::{
 };
 use thiserror::Error;
 use wheat_core::{ApplicationId, ChangeId, ContentId, RevisionId, ViewId};
-use wheat_store::PrivateDirectory;
+use wheat_store::{PrivateDirectory, publication_fault};
 
 // Version 2 introduces crash-durable prepared mappings; version 3 pins how Git LFS
 // pointers are treated and records each LFS object's expansion; version 4 records
@@ -149,6 +149,7 @@ impl ImportJournal {
         match bound {
             Some(bound) => Ok((journal, bound)),
             None => {
+                publication_fault::before("git.journal.sqlite-bind-rollover-snapshot")?;
                 journal.connection.execute(
                     "INSERT INTO journal_identity(singleton, format_version, source_snapshot) VALUES (1, ?1, ?2)",
                     params![FORMAT_VERSION, source_snapshot],
@@ -189,11 +190,12 @@ impl ImportJournal {
         // An absolute path cannot be interpreted as a SQLite URI or a special
         // database name, even by a SQLite build with URI handling enabled.
         let parent = std::path::absolute(parent)?;
-        let directory = if durable {
-            PrivateDirectory::open(&parent, true)?
-        } else {
-            PrivateDirectory::provision_without_sync(&parent)?
-        };
+        let directory = PrivateDirectory::provision_without_sync(&parent)?;
+        if durable {
+            // An earlier attempt might have made the directory visible but failed
+            // to sync its name. Verify durability even when mkdir is unnecessary.
+            directory.sync_ancestors()?;
+        }
         let ownership = directory.lock_file(lock_name)?;
         match ownership.try_lock() {
             Ok(()) => {}
@@ -207,7 +209,10 @@ impl ImportJournal {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", if durable { "FULL" } else { "OFF" })?;
+        // These are Wheat-controlled SQLite handoffs, not hooks inside its VFS.
+        publication_fault::before("git.journal.sqlite-enable-wal")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        publication_fault::before("git.journal.sqlite-schema")?;
         connection.execute_batch(include_str!("journal/schema.sql"))?;
 
         let bound = connection
@@ -219,6 +224,7 @@ impl ImportJournal {
             .optional()?;
         let bound = match (bound, identity) {
             (None, Identity::Exact(source_snapshot)) => {
+                publication_fault::before("git.journal.sqlite-bind-snapshot")?;
                 connection.execute(
                     "INSERT INTO journal_identity(singleton, format_version, source_snapshot) VALUES (1, ?1, ?2)",
                     params![FORMAT_VERSION, source_snapshot],
@@ -601,6 +607,7 @@ impl ImportJournal {
 
     /// Durably commits the bounded preparation transaction before object flushing.
     pub fn commit_preparing(&self) -> Result<(), JournalError> {
+        publication_fault::before("git.journal.sqlite-commit-preparing")?;
         self.connection.execute_batch("COMMIT")?;
         Ok(())
     }
@@ -688,6 +695,7 @@ impl ImportJournal {
             }
             transaction.execute("DELETE FROM prepared_work WHERE oid = ?1", [oid])?;
         }
+        publication_fault::before("git.journal.sqlite-commit-promotion")?;
         transaction.commit()?;
         Ok(())
     }
@@ -766,6 +774,7 @@ fn connect(
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    publication_fault::before("git.journal.sqlite-open")?;
     let connection = Connection::open_with_flags(parent.join(name), flags)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !check_entries()? {

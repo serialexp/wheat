@@ -319,6 +319,100 @@ mod tests {
     }
 
     #[test]
+    fn remote_replacement_returned_error_sweep() {
+        use wheat_store::publication_fault::capture;
+
+        let old = RemoteConfig::new("wheat://example.com/Owner/Repo", &head(7));
+        let mut next = old.clone();
+        next.set_last_fetched(&head(8));
+        let setup = || {
+            let root = tempfile::tempdir().unwrap();
+            old.write(root.path()).unwrap();
+            fs::write(root.path().join(".remote.meta-unowned"), b"keep").unwrap();
+            root
+        };
+        let baseline = setup();
+        let (result, sites) = capture(None, || next.write(baseline.path()));
+        result.unwrap();
+        assert_eq!(sites.len(), 4, "{sites:?}");
+        for (ordinal, site) in sites.iter().enumerate() {
+            let root = setup();
+            let (result, reached) = capture(Some(ordinal), || next.write(root.path()));
+            let label = format!("{ordinal}: {site}, trace {reached:?}");
+            assert_eq!(reached.get(ordinal), Some(site), "{label}");
+            let error = result.expect_err(&label);
+            let current = if site.starts_with("durability.") {
+                assert!(matches!(
+                    error.downcast_ref::<crate::workspace_metadata::WorkspaceMetadataPublishError>(),
+                    Some(crate::workspace_metadata::WorkspaceMetadataPublishError::PublishedButUnsynced(_))
+                ));
+                &next
+            } else {
+                &old
+            };
+            assert_eq!(
+                RemoteConfig::read(root.path()).unwrap().as_ref(),
+                Some(current),
+                "{label}"
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2, "{label}");
+            next.write(root.path()).unwrap();
+            assert_eq!(RemoteConfig::read(root.path()).unwrap(), Some(next.clone()));
+            assert_eq!(
+                fs::read(root.path().join(".remote.meta-unowned")).unwrap(),
+                b"keep",
+                "{label}"
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2, "{label}");
+        }
+    }
+
+    #[test]
+    fn remote_failed_replacement_cleanup_returned_error_sweep() {
+        use wheat_store::publication_fault::capture;
+
+        let next = RemoteConfig::new("wheat://example.com/Owner/Repo", &head(8));
+        let setup = || {
+            let root = tempfile::tempdir().unwrap();
+            let blocked = remote_config_path(root.path());
+            fs::create_dir(&blocked).unwrap();
+            fs::write(blocked.join("unowned"), b"keep").unwrap();
+            root
+        };
+        let baseline = setup();
+        let (result, sites) = capture(None, || next.write(baseline.path()));
+        result.unwrap_err();
+        let unlink = sites
+            .iter()
+            .position(|site| *site == "client.prepared-metadata.unlink")
+            .unwrap();
+        assert_eq!(sites.len(), 4, "{sites:?}");
+        // Only the unlink differs from the ordinary replacement trace. A real rename
+        // failure lets us reach it without taking a second injected error.
+        let root = setup();
+        let blocked = remote_config_path(root.path());
+        let (result, reached) = capture(Some(unlink), || next.write(root.path()));
+        result.unwrap_err();
+        assert_eq!(reached, sites);
+        let temporary = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| *path != blocked)
+            .expect("the failed unlink leaves a temporary entry");
+        fs::remove_file(&temporary).unwrap();
+        fs::write(&temporary, b"new owner").unwrap();
+        next.write(root.path()).unwrap_err();
+        assert_eq!(fs::read(blocked.join("unowned")).unwrap(), b"keep");
+        let saved = root.path().join("saved-blocker");
+        fs::rename(blocked, &saved).unwrap();
+        next.write(root.path()).unwrap();
+        assert_eq!(RemoteConfig::read(root.path()).unwrap(), Some(next));
+        assert_eq!(fs::read(saved.join("unowned")).unwrap(), b"keep");
+        assert_eq!(fs::read(temporary).unwrap(), b"new owner");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
     fn rejects_other_bytes_identity_mismatch_and_oversized_files() {
         let directory = tempfile::tempdir().unwrap();
         let path = remote_config_path(directory.path());

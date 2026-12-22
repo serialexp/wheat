@@ -14,8 +14,11 @@
 //! - `checked`: the generation a local store last read whole, so that opening it
 //!   again can skip the read (`wheat_core::ContentGenerationCheck`).
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
 use wheat_core::{
     ContentGenerationWireEntry, ContentGenerationWireIndex, ContentGenerationWireShard,
@@ -27,7 +30,7 @@ use wheat_core::{
 
 pub use wheat_core::CONTENT_GENERATION_SHARD_ENTRIES;
 
-use crate::ContentRepackError;
+use crate::{ContentRepackError, directory_fs::PrivateDirectory};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContentGenerationEntry {
@@ -283,9 +286,15 @@ impl ContentGenerationManifest {
     /// `read_shard`, each authenticated against the index.
     pub fn decode(
         index: &[u8],
+        read_shard: impl FnMut(usize) -> io::Result<Vec<u8>>,
+    ) -> Result<Self, ContentRepackError> {
+        Self::decode_shards(&ContentGenerationIndex::decode(index)?, read_shard)
+    }
+
+    fn decode_shards(
+        index: &ContentGenerationIndex,
         mut read_shard: impl FnMut(usize) -> io::Result<Vec<u8>>,
     ) -> Result<Self, ContentRepackError> {
-        let index = ContentGenerationIndex::decode(index)?;
         let capacity = usize::try_from(index.entry_count)
             .map_err(|_| ContentRepackError::ArithmeticOverflow("entry count"))?;
         let mut entries = Vec::with_capacity(capacity);
@@ -312,7 +321,11 @@ pub fn content_generation_index_path(
     generation: u64,
     digest: &[u8; 32],
 ) -> PathBuf {
-    generations.join(format!("{generation}-{}.manifest", hex::encode(digest)))
+    generations.join(content_generation_index_leaf(generation, digest))
+}
+
+pub(crate) fn content_generation_index_leaf(generation: u64, digest: &[u8; 32]) -> String {
+    format!("{generation}-{}.manifest", hex::encode(digest))
 }
 
 /// Path of one shard manifest.
@@ -324,7 +337,11 @@ pub fn content_generation_shard_manifest_path(
 ) -> PathBuf {
     generations
         .join(generation.to_string())
-        .join(format!("shard-{shard:06}.manifest"))
+        .join(content_generation_shard_manifest_leaf(shard))
+}
+
+pub(crate) fn content_generation_shard_manifest_leaf(shard: usize) -> String {
+    format!("shard-{shard:06}.manifest")
 }
 
 /// Path of one shard pack.
@@ -336,7 +353,11 @@ pub fn content_generation_shard_pack_path(
 ) -> PathBuf {
     generations
         .join(generation.to_string())
-        .join(format!("shard-{shard:06}.pack"))
+        .join(content_generation_shard_pack_leaf(shard))
+}
+
+pub(crate) fn content_generation_shard_pack_leaf(shard: usize) -> String {
+    format!("shard-{shard:06}.pack")
 }
 
 /// Read and authenticate the index `authority` selects, without any shard.
@@ -344,11 +365,19 @@ pub fn read_content_generation_index(
     generations: &Path,
     authority: PhysicalContentGeneration,
 ) -> Result<ContentGenerationIndex, ContentRepackError> {
-    let encoded = std::fs::read(content_generation_index_path(
-        generations,
-        authority.generation,
-        &authority.manifest,
-    ))?;
+    read_content_generation_index_in(&PrivateDirectory::open(generations, false)?, authority)
+}
+
+/// Read the selected index relative to the already-held `content-generations` directory.
+pub(crate) fn read_content_generation_index_in(
+    generations: &PrivateDirectory,
+    authority: PhysicalContentGeneration,
+) -> Result<ContentGenerationIndex, ContentRepackError> {
+    let leaf = content_generation_index_leaf(authority.generation, &authority.manifest);
+    let mut encoded = Vec::new();
+    generations
+        .read_file(OsStr::new(&leaf))?
+        .read_to_end(&mut encoded)?;
     if blake3::hash(&encoded).as_bytes() != &authority.manifest {
         return Err(invalid("index digest differs from its authority"));
     }
@@ -364,23 +393,32 @@ pub fn read_content_generation(
     generations: &Path,
     authority: PhysicalContentGeneration,
 ) -> Result<ContentGenerationManifest, ContentRepackError> {
-    let path =
-        content_generation_index_path(generations, authority.generation, &authority.manifest);
-    let encoded = std::fs::read(path)?;
-    if blake3::hash(&encoded).as_bytes() != &authority.manifest {
-        return Err(invalid("index digest differs from its authority"));
+    let generations = PrivateDirectory::open(generations, false)?;
+    let index = read_content_generation_index_in(&generations, authority)?;
+    if index.shards.is_empty() {
+        return ContentGenerationManifest::decode_shards(&index, |_| unreachable!("no shards"));
     }
-    let manifest = ContentGenerationManifest::decode(&encoded, |shard| {
-        std::fs::read(content_generation_shard_manifest_path(
-            generations,
-            authority.generation,
-            shard,
-        ))
-    })?;
-    if manifest.generation != authority.generation {
-        return Err(invalid("index names another generation"));
-    }
-    Ok(manifest)
+    let directory = generations.open_child(OsStr::new(&authority.generation.to_string()))?;
+    read_content_generation_shards_in(&directory, &index)
+}
+
+/// Read a complete manifest from the same held generation used to open its packs.
+pub(crate) fn read_content_generation_shards_in(
+    directory: &PrivateDirectory,
+    index: &ContentGenerationIndex,
+) -> Result<ContentGenerationManifest, ContentRepackError> {
+    ContentGenerationManifest::decode_shards(index, |shard| read_content_shard_in(directory, shard))
+}
+
+pub(crate) fn read_content_shard_in(
+    directory: &PrivateDirectory,
+    shard: usize,
+) -> io::Result<Vec<u8>> {
+    let mut encoded = Vec::new();
+    directory
+        .read_file(OsStr::new(&content_generation_shard_manifest_leaf(shard)))?
+        .read_to_end(&mut encoded)?;
+    Ok(encoded)
 }
 
 fn pack_length(entries: &[ContentGenerationEntry]) -> Result<u64, ContentRepackError> {

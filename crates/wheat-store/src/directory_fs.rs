@@ -112,6 +112,7 @@ mod platform {
             let Self::File { parent, name } = self else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
+            crate::publication_fault::before("directory.walk-leaf-unlink")?;
             Ok(fs::unlinkat(parent, *name, AtFlags::empty())?)
         }
     }
@@ -316,6 +317,7 @@ mod platform {
         }
 
         pub(crate) fn replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            crate::publication_fault::before("directory.rename-replace")?;
             Ok(fs::renameat(
                 &self.0,
                 component(from)?,
@@ -330,6 +332,7 @@ mod platform {
             destination: &Self,
             to: &OsStr,
         ) -> io::Result<()> {
+            crate::publication_fault::before("directory.rename-install")?;
             Ok(fs::renameat_with(
                 &self.0,
                 component(from)?,
@@ -346,6 +349,7 @@ mod platform {
         }
 
         pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+            crate::publication_fault::before("directory.leaf-unlink")?;
             Ok(fs::unlinkat(&self.0, component(name)?, AtFlags::empty())?)
         }
 
@@ -473,8 +477,12 @@ mod platform {
                 WalkEntry::Directory {
                     parent: Some((parent, name)),
                     ..
-                } => Ok(fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?),
+                } => {
+                    crate::publication_fault::before("directory.retired-child-rmdir")?;
+                    Ok(fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+                }
                 WalkEntry::File { parent, name } | WalkEntry::Other { parent, name } => {
+                    crate::publication_fault::before("directory.retired-leaf-unlink")?;
                     fs::unlinkat(parent, name, AtFlags::empty())?;
                     #[cfg(test)]
                     tests::after_unlink(path)?;
@@ -496,7 +504,7 @@ mod platform {
                 // before unlinking its marker. No per-payload-entry sync is needed.
                 child.sync()?;
                 #[cfg(target_os = "macos")]
-                _marker.sync_all()?;
+                crate::durability::full_sync(_marker)?;
                 child.unlink(marker_name)?;
                 #[cfg(test)]
                 tests::after_unlink(Path::new(marker_name))?;
@@ -510,11 +518,30 @@ mod platform {
             if !self.matches(name, child)? {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            crate::publication_fault::before("directory.child-rmdir")?;
             Ok(fs::unlinkat(&self.0, component(name)?, AtFlags::REMOVEDIR)?)
         }
 
         pub(crate) fn sync(&self) -> io::Result<()> {
             sync_directory_handle(&self.0)
+        }
+
+        pub(super) fn sync_ancestors(&self) -> io::Result<()> {
+            let mut current = self.0.try_clone()?;
+            // Bound recovery even if a cooperating caller moves the root during the walk.
+            for _ in 0..1024 {
+                sync_directory_handle(&current)?;
+                let parent: File = fs::openat(&current, "..", DIR_FLAGS, Mode::empty())?.into();
+                let a = fs::fstat(&current)?;
+                let b = fs::fstat(&parent)?;
+                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) {
+                    return Ok(());
+                }
+                current = parent;
+            }
+            Err(io::Error::other(
+                "store ancestor walk did not reach the root",
+            ))
         }
 
         #[cfg(target_os = "linux")]
@@ -915,6 +942,30 @@ impl PrivateDirectory {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             File::open(self.path.join(name))
+        }
+    }
+
+    /// Sync this directory and its parents from the held directory to the filesystem root.
+    pub fn sync_ancestors(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.directory.sync_ancestors();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let mut ancestor = Some(self.path.as_path());
+            while let Some(path) = ancestor {
+                let path = if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    path
+                };
+                crate::sync_directory(path)?;
+                ancestor = if path == Path::new(".") {
+                    None
+                } else {
+                    path.parent()
+                };
+            }
+            Ok(())
         }
     }
 

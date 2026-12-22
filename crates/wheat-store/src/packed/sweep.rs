@@ -199,7 +199,7 @@ impl CollectableStructure for PackedObjectStore {
         let mut catalog = self.catalog()?;
         let content = catalog.content_generation();
         let segments = catalog
-            .publish_collection(built, content)
+            .publish_collection_head(built, content)
             .map_err(object_catalog_error)?;
         let mut report = SweepReport {
             objects_kept: counts.objects_kept,
@@ -218,6 +218,7 @@ impl CollectableStructure for PackedObjectStore {
             loose: None,
         });
         self.engine.start_epoch();
+        catalog.finish_collection().map_err(object_catalog_error)?;
 
         let mut unmarked = Vec::new();
         for id in catalog

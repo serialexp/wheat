@@ -4,7 +4,9 @@
 
 #[cfg(test)]
 use std::path::PathBuf;
-use std::{collections::HashSet, ffi::OsStr, io, path::Path};
+use std::{collections::HashSet, ffi::OsStr, io, path::Path, sync::Arc};
+
+use wheat_core::ContentId;
 
 use crate::{Durability, directory_fs::PrivateDirectory};
 
@@ -14,7 +16,7 @@ type LooseLength = ([u8; 32], Option<u64>);
 
 /// The loose directories of a packed store.
 pub(super) struct LooseDirectories {
-    pub(super) root: PrivateDirectory,
+    pub(super) root: Arc<PrivateDirectory>,
     #[cfg(test)]
     objects: PathBuf,
     #[cfg(test)]
@@ -22,14 +24,22 @@ pub(super) struct LooseDirectories {
 }
 
 impl LooseDirectories {
+    #[cfg(test)]
     pub(super) fn of(root: &Path) -> io::Result<Self> {
-        Ok(Self {
-            root: PrivateDirectory::open(root, false)?,
+        Ok(Self::from_held_root(
+            root,
+            PrivateDirectory::open(root, false)?,
+        ))
+    }
+
+    pub(super) fn from_held_root(_path: &Path, root: PrivateDirectory) -> Self {
+        Self {
+            root: Arc::new(root),
             #[cfg(test)]
-            objects: root.join("loose-objects"),
+            objects: _path.join("loose-objects"),
             #[cfg(test)]
-            content: root.join("loose-content"),
-        })
+            content: _path.join("loose-content"),
+        }
     }
 
     fn open_kind(&self, kind: LooseKind) -> io::Result<Option<PrivateDirectory>> {
@@ -53,13 +63,29 @@ impl LooseDirectories {
         .join(&hex[2..])
     }
 
+    /// Read-only repack inventory, under the same root as the held loose reader.
+    pub(super) fn content_ids(&self) -> io::Result<Vec<ContentId>> {
+        let mut ids = Vec::new();
+        if let Some(root) = self.open_kind(LooseKind::Content)? {
+            visit_loose_shards(&root, |prefix, shard| {
+                scan_shard(shard, |_, text| {
+                    if let Some(id) = loose_id(prefix, text) {
+                        ids.push(ContentId::from_digest(id));
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(ids)
+    }
+
     /// What is on disk for each of `ids`, to settle them without scanning shards.
     pub(super) fn lengths(
         &self,
         kind: LooseKind,
         ids: &[[u8; 32]],
     ) -> io::Result<Vec<LooseLength>> {
-        self.measure(kind, ids, None)
+        self.measure(kind, ids, None, false)
     }
 
     fn measure(
@@ -67,9 +93,10 @@ impl LooseDirectories {
         kind: LooseKind,
         ids: &[[u8; 32]],
         recovery: Option<Durability>,
+        remove_temporaries: bool,
     ) -> io::Result<Vec<LooseLength>> {
         let mut lengths: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
-        let pending = recovery.map(|_| ids.iter().copied().collect::<HashSet<_>>());
+        let pending = remove_temporaries.then(|| ids.iter().copied().collect::<HashSet<_>>());
         self.visit_shards(kind, ids, recovery, |prefix, _, shard, indices| {
             if let Some(pending) = &pending {
                 scan_shard(shard, |name, text| {
@@ -214,11 +241,24 @@ impl LooseDirectories {
                     .iter()
                     .filter_map(|&(k, id)| (k == kind).then_some(id)),
             );
-            let settled = self.measure(kind, &ids, Some(durability))?;
-            if !settled.is_empty() {
-                catalog.flush_loose_namespace()?;
-                catalog.settle_loose(kind, &settled)?;
-            }
+            self.reconcile_kind(catalog, kind, &ids, durability, true)?;
+        }
+        Ok(())
+    }
+
+    /// Retry directory barriers before settling pending rows whose writer is done.
+    pub(super) fn reconcile_kind(
+        &self,
+        catalog: &mut PackedCatalog,
+        kind: LooseKind,
+        ids: &[[u8; 32]],
+        durability: Durability,
+        remove_temporaries: bool,
+    ) -> Result<(), CatalogError> {
+        let settled = self.measure(kind, ids, Some(durability), remove_temporaries)?;
+        if !settled.is_empty() {
+            catalog.flush_loose_namespace()?;
+            catalog.settle_loose(kind, &settled)?;
         }
         Ok(())
     }
@@ -308,11 +348,19 @@ fn scan_shard(
     })
 }
 
-/// Appends every loose file under the typed root, removing its writer temporaries.
-fn list(
+fn loose_id(prefix: u8, text: &str) -> Option<[u8; 32]> {
+    if text.len() != 62 || !is_lower_hex(text.as_bytes()) {
+        return None;
+    }
+    let mut id = [0; 32];
+    id[0] = prefix;
+    hex::decode_to_slice(text, &mut id[1..]).expect("validated lowercase hex");
+    Some(id)
+}
+
+fn visit_loose_shards(
     root: &PrivateDirectory,
-    kind: LooseKind,
-    files: &mut Vec<(LooseKind, [u8; 32], u64)>,
+    mut visit: impl FnMut(u8, &PrivateDirectory) -> io::Result<()>,
 ) -> io::Result<()> {
     root.names(|name, is_dir, _| {
         let Some(text) = name
@@ -325,16 +373,23 @@ fn list(
         let Some(shard) = if_present(root.open_child(name))? else {
             return Ok(());
         };
-        scan_shard(&shard, |name, text| {
+        visit(prefix, &shard)
+    })
+}
+
+/// Appends every loose file under the typed root, removing its writer temporaries.
+fn list(
+    root: &PrivateDirectory,
+    kind: LooseKind,
+    files: &mut Vec<(LooseKind, [u8; 32], u64)>,
+) -> io::Result<()> {
+    visit_loose_shards(root, |prefix, shard| {
+        scan_shard(shard, |name, text| {
             if temporary_id(kind, prefix, text).is_some() {
                 if_present(shard.unlink(name))?;
-            } else if text.len() == 62
-                && is_lower_hex(text.as_bytes())
+            } else if let Some(id) = loose_id(prefix, text)
                 && let Some(length) = shard.regular_file_len(name)?
             {
-                let mut id = [0_u8; 32];
-                id[0] = prefix;
-                hex::decode_to_slice(text, &mut id[1..]).expect("validated lowercase hex");
                 files.push((kind, id, length));
             }
             Ok(())

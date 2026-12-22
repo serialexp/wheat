@@ -17,14 +17,10 @@ pub enum Durability {
 impl Durability {
     pub(crate) fn sync_file(self, file: &File) -> io::Result<()> {
         match self {
-            Self::Durable => file.sync_all(),
-            Self::Deferred => Ok(()),
-        }
-    }
-
-    pub(crate) fn sync_directory(self, path: &Path) -> io::Result<()> {
-        match self {
-            Self::Durable => sync_directory(path),
+            Self::Durable => {
+                crate::publication_fault::before("durability.file-sync")?;
+                file.sync_all()
+            }
             Self::Deferred => Ok(()),
         }
     }
@@ -46,6 +42,7 @@ pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
 pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
+    crate::publication_fault::before("durability.stage-filesystem-sync")?;
     // SAFETY: the directory owns the descriptor, which lives through the call.
     let result = unsafe { libc::syncfs(directory.file().as_raw_fd()) };
     if result == 0 {
@@ -68,7 +65,7 @@ pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> 
         Ok(())
     })?;
     match flush {
-        Some(file) => file.sync_all(),
+        Some(file) => full_sync(&file),
         None => Ok(()),
     }
 }
@@ -119,13 +116,18 @@ pub fn sync_directory_handle(directory: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     return fsync(directory);
     #[cfg(not(target_os = "macos"))]
-    directory.sync_all()
+    {
+        crate::publication_fault::before("durability.directory-sync")?;
+        directory.sync_all()
+    }
 }
 
 /// Request a device-cache flush after syncing namespace changes on this volume.
 #[cfg(target_os = "macos")]
 pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+
+    crate::publication_fault::before("durability.device-flush")?;
 
     loop {
         // SAFETY: the borrowed regular file holds the fd open across the syscall.
@@ -142,6 +144,8 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 pub(crate) fn fsync(file: impl std::os::fd::AsFd) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+
+    crate::publication_fault::before("durability.fsync")?;
 
     loop {
         // SAFETY: the borrowed File holds the fd open across the syscall.

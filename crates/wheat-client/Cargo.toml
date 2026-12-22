@@ -29,6 +29,9 @@ wheat-protocol = { path = "../wheat-protocol" }
 wheat-remote = { path = "../wheat-remote" }
 wheat-store = { path = "../wheat-store" }
 
+[dev-dependencies]
+wheat-store = { path = "../wheat-store", features = ["publication-test-faults"] }
+
 [lints]
 workspace = true
 

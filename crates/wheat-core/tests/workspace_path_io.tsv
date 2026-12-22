@@ -457,178 +457,90 @@ wheat-server/src/main.rs	main	exchange_dir.is_dir()
 wheat-server/src/main.rs	main	repos_dir.is_dir()
 # Dispatch to the network repository opener using a repository name; storage owns path handling.
 wheat-server/src/registry.rs	Registry::get	opener.open(name)
-# Trusted content GC mark database: configured mark/scratch path and its SQLite durability, not a repository namespace publication.
+# SQLite VFS: operator-selected content GC mark database; opening the DB is not packed generation selection.
 wheat-store/src/content_gc.rs	ContentMarks::create	path.exists()
 wheat-store/src/content_gc.rs	ContentMarks::create	Connection::open(path)
 wheat-store/src/content_gc.rs	ContentMarks::open_finished	path.is_file()
 wheat-store/src/content_gc.rs	ContentMarks::open_finished	Connection::open(path)
 wheat-store/src/content_gc.rs	ContentMarks::seal	std::fs::File::open(&self.path)
-# Read-only packed-generation payload at deterministic internal paths under the selected store root.
-wheat-store/src/content_generation.rs	read_content_generation_index	std::fs::read(content_generation_index_path( generations, authority.generation, &authority.manifest, ))
-wheat-store/src/content_generation.rs	read_content_generation	std::fs::read(path)
-wheat-store/src/content_generation.rs	read_content_generation	std::fs::read(content_generation_shard_manifest_path( generations, authority.generation, shard, ))
-# Local content object payload and same-shard temporaries under the configured, store-owned content root.
-wheat-store/src/content_store.rs	ContentStore::read_local_raw_envelope	fs::File::open(path)
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: size the already-open content envelope, not its pathname.
 wheat-store/src/content_store.rs	read_envelope	file.metadata()
-# Local content object payload and same-shard temporaries under the configured, store-owned content root.
-wheat-store/src/content_store.rs	ContentStore::read_local_logical_length	fs::File::open(self.path(id))
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/content_store.rs	ContentStore::read_local_logical_length	file.metadata()
-# Local content object payload and same-shard temporaries under the configured, store-owned content root.
-wheat-store/src/content_store.rs	ContentStore::contains	self.path(id).is_file()
-# SQLite VFS handoff for the three rebuildable indexes after exact entry and parent checks.
+# SQLite VFS: the three rebuildable indexes require a pathname after exact entry and parent checks.
 wheat-store/src/disposable_index.rs	open	Connection::open_with_flags(parent.join(name), flags)
-# Legacy packed-store durability API for explicitly supplied trusted payload directories; staged namespace publication uses held handles instead.
+# Platform fallback: syncing the directory via pathname on targets without the held Linux/macOS implementation.
 wheat-store/src/durability.rs	sync_directory	File::open(path)
-# Read-only loose segment payload opened by the caller-selected packed-segment reader, not namespace publication.
+# Standalone read: explicitly selected loose payload for the segment inspection API, not catalog lookup or recovery.
 wheat-store/src/lib.rs	packed_segment_reader::read_loose_envelope	File::open(path)
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: size the already-open envelope, not its pathname.
 wheat-store/src/lib.rs	packed_segment_reader::read_loose_envelope	file.metadata()
-# Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
-wheat-store/src/loose.rs	LooseObjectStore::list_ids	fs::read_dir(&self.root)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/loose.rs	LooseObjectStore::list_ids	shard.file_type()?.is_dir()
-# Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
-wheat-store/src/loose.rs	LooseObjectStore::list_ids	fs::read_dir(shard.path())
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/loose.rs	LooseObjectStore::list_ids	entry.file_type()?.is_file()
-# Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
-wheat-store/src/loose.rs	LooseObjectStore::read_existing	fs::File::open(self.path(id))
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/loose.rs	LooseObjectStore::decode_file	file.metadata()
-# Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	self.root.exists()
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	parent.exists()
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::create_dir_all(parent)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	OpenOptions::new() .write(true) .create_new(true) .open(&temporary)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::hard_link(&temporary, &path)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::remove_file(&temporary)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::remove_file(&temporary)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::hard_link(&temporary, &path)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::remove_file(&temporary)
-wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::remove_file(&temporary)
-# Read-only early existence test of the selected, quiesced source network; not filesystem mutation.
+# Standalone read: existence check on the caller-selected quiesced network before export.
 wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	directory.root().is_dir()
-# Creates payload parents only inside the owned output stage; the namespace backend separately owns the stage and final rename.
-# Creates the content listing directory only inside the owned private output stage.
-# Standalone read-only bundle inspection; the manifest is decoded after reading. Import uses held descriptors instead.
+# Standalone read: inspect caller-selected bundle data; import independently uses held descriptors.
 wheat-store/src/network_bundle.rs	read_bundle_manifest	fs::read(bundle.join(MANIFEST))
-# Standalone read-only bundle inspection; the chunk digest is verified. Import uses held descriptors instead.
 wheat-store/src/network_bundle.rs	read_bundle_content_chunk	fs::read(&path)
-# Metadata on an already-open, no-follow bundle record descriptor; does not resolve a path.
+# Descriptor: metadata on the already-open no-follow bundle record.
 wheat-store/src/network_bundle.rs	read_bundle_record	file.metadata()
-# Read-only payload read from a quiesced repository; bundle import instead passes an already-open descriptor.
+# Standalone read: hash a payload from the caller-selected quiesced source during export.
 wheat-store/src/network_bundle.rs	copy_hashed	File::open(source)
-# Payload create only inside the owned output or import stage; it cannot replace an existing file.
-# Rehashes payload inside the owned stage after validation and before install.
-# Writes payload metadata only inside the owned stage; it cannot replace an existing file.
-# Creates payload parents only inside the owned import stage, from already depth-checked relative paths.
-# Metadata on an already-open, no-follow structure file descriptor; does not resolve a path.
+# Descriptor: metadata on the already-open no-follow structure file.
 wheat-store/src/network_import.rs	copy_incoming	opened.metadata()
-# Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: metadata on the active segment's opened file.
 wheat-store/src/packed/active.rs	ActiveSegment::recover_in	file.metadata()
-# Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
+# Standalone read: explicitly selected active segment for inspection; packed recovery takes a held directory.
 wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	File::open(path)
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: metadata on the opened inspection file.
 wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	file.metadata()
-# Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
-# Private bulk-segment temporary under the configured packed-store root.
-# One operation-private scratch SQLite file with a generated name outside the source bundle.
+# Private scratch: SQLite opens an operation-private tempfile outside the source bundle.
 wheat-store/src/packed/bundle_source.rs	Scratch::new	Connection::open(file.path())
-# Metadata on already-open, authenticated readers or no-follow file descriptors; does not resolve a path.
+# Descriptor: metadata on already-open readers or no-follow files.
 wheat-store/src/packed/bundle_source.rs	BundleSource::index	reader.metadata()
 wheat-store/src/packed/bundle_source.rs	BundleSource::loose_header	file.metadata()
 wheat-store/src/packed/bundle_source.rs	open_segment	file.metadata()
 wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(self.root.join(&source.path))
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	file.metadata()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	File::open(self.root.join(&source.path))
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	PackedCatalog::seal_active	reader.metadata()
 wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	file.metadata()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	active_was_sealed	File::open(&path)
-# Other targets retain the existing pathname backend for the locator.
+# Platform fallback: targets without the held Linux/macOS backend check the SQLite locator by pathname.
 wheat-store/src/packed/catalog.rs	validate_index_files	parent.join(LOCATOR_FILE).exists()
-# Stock SQLite VFS pathname handoff; on macOS/Linux the catalog lock, held-directory entry and identity checks, and SQLITE_OPEN_NOFOLLOW guard it. The directory must remain under cooperative control.
+# SQLite VFS: stock SQLite requires a pathname; Linux/macOS guard with catalog lock, held-directory identity checks, and SQLITE_OPEN_NOFOLLOW under cooperative directory control.
 wheat-store/src/packed/catalog.rs	connect_index	Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	read_catalog_head	fs::read(path)
-wheat-store/src/packed/catalog.rs	read_catalog_bytes	fs::read(path)
-wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::read_dir(directory)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/catalog.rs	latest_catalog_head	entry.file_type()?.is_file()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::read(entry.path())
-wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::metadata(segments.join(name))
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/catalog.rs	latest_catalog_head	metadata.is_file()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: metadata on already-open files or authenticated readers.
 wheat-store/src/packed/catalog.rs	rollback_repack_segments	reader.metadata()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-# Pack collection payloads and scratch in an already-opened packed-store context.
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/collect.rs	build_collection	file.metadata()
-# Read-only immutable generation manifest/pack payloads under the selected and pinned generation.
-wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	std::fs::read(content_generation_shard_manifest_path( &self.generations, generation, shard, ))
-wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	File::open(content_generation_shard_pack_path( &self.generations, generation, shard, ))
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	pack.metadata()
-# Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/segment.rs	SegmentReader::open	file.metadata()
 wheat-store/src/packed/segment.rs	claimed_object_count	file.metadata()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	list_loose_content_ids	fs::read_dir(root)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	list_loose_content_ids	prefix.file_type()?.is_dir()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	list_loose_content_ids	fs::read_dir(prefix.path())
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	list_loose_content_ids	entry.file_type()?.is_file()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	content_generation_stamps	fs::metadata(path)
-wheat-store/src/packed/store.rs	recorded_content_generation_check	fs::read(content_generation_check_path(root))
-wheat-store/src/packed/store.rs	validate_content_generation	fs::metadata(&path)
-wheat-store/src/packed/store.rs	validate_content_generation	File::open(path)
-wheat-store/src/packed/store.rs	generation_bytes	fs::metadata(content_generation_index_path( &directory, generation.generation, &generation.manifest, ))
-wheat-store/src/packed/store.rs	generation_bytes	fs::read_dir(directory.join(generation.generation.to_string()))
-# Read-only metadata on a DirEntry in a store-owned payload listing.
-wheat-store/src/packed/store.rs	generation_bytes	entry?.metadata()
-# Prepares a private UUID head payload directory inside a held stage for the path-based publication API.
+wheat-store/src/packed/store.rs	SelectedContentGeneration::stamps	file.metadata()
+wheat-store/src/packed/store.rs	SelectedContentGeneration::validate	file.metadata()
+# Private scratch: prepare a UUID head payload directory inside the unpublished held stage.
 wheat-store/src/repositories_directory.rs	RepositoriesDirectory::create_empty	fs::create_dir_all(stage.head_directory(location.repository))
-# Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.
+# Standalone read: enumerate heads and files in the caller-selected network, quiesced for export; not packed recovery or cleanup authority.
 wheat-store/src/repositories_directory.rs	NetworkDirectory::repositories	fs::read_dir(self.root.join(HEADS))
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/repositories_directory.rs	NetworkDirectory::repositories	entry.file_type()?.is_dir()
-# Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.
 wheat-store/src/repositories_directory.rs	NetworkDirectory::files	fs::read_dir(self.root.join(&directory))
-# Tests the type of a directory entry or existing metadata; not a Path method.
+# Descriptor: test the recorded DirEntry type, not a Path method.
+wheat-store/src/repositories_directory.rs	NetworkDirectory::repositories	entry.file_type()?.is_dir()
 wheat-store/src/repositories_directory.rs	NetworkDirectory::files	entry.file_type()?.is_file()
-# Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.
+# Standalone read: preflight probe for a caller-selected quiesced adoption source; not the packed recovery authority, and subsequent import uses held descriptors.
 wheat-store/src/repository_directory.rs	RepositoryDirectory::is_repository	self.head().is_file()
 wheat-store/src/repository_directory.rs	RepositoryDirectory::is_repository	self.storage().join("packed").join("catalog.head").is_file()
+# Standalone read: enumerate the caller-selected repository, quiesced when used for copying.
 wheat-store/src/repository_directory.rs	RepositoryDirectory::files	fs::read_dir(&self.root)
-# Tests the type of a directory entry or existing metadata; not a Path method.
+# Descriptor: the type of an enumerated DirEntry, not a Path method.
 wheat-store/src/repository_directory.rs	RepositoryDirectory::files	file_type.is_dir()
 wheat-store/src/repository_directory.rs	RepositoryDirectory::files	file_type.is_file()
-# Creates payload parents inside the owned private stage from a quiesced source listing.
+# Private scratch: create parent and leaf payloads inside the unpublished destination stage.
 wheat-store/src/repository_directory.rs	copy_files	fs::create_dir_all(parent)
-# Reads a payload file from the caller-selected quiesced source during copy.
-wheat-store/src/repository_directory.rs	copy_files	File::open(source.join(&file.path))
-# Creates payload only inside the owned private destination stage and cannot replace an existing file.
 wheat-store/src/repository_directory.rs	copy_files	File::create_new(&target)
-# Read-only metadata on a DirEntry in a store-owned payload listing.
+# Standalone read: copy a payload from the caller-selected quiesced source into the private stage.
+wheat-store/src/repository_directory.rs	copy_files	File::open(source.join(&file.path))
+# Standalone read: record size of a file in the caller-selected copy source listing, via DirEntry.
 wheat-store/src/repository_directory.rs	RepositoryFile::new	entry.metadata()
-# Metadata on an already-open handle or reader; does not resolve a path.
+# Descriptor: already-open marker and name lock; do not resolve a path.
 wheat-store/src/repository_directory.rs	has_exact_marker	marker.metadata()
 wheat-store/src/repository_directory.rs	NameLock::identity	self.file.metadata()
-# SQLite API opens the path of an owned private tempfile; SQLite requires a pathname.
+# Private scratch: SQLite requires the name of the owned operation-private tempfile.
 wheat-store/src/snapshot.rs	ClosureWalk::new	Connection::open(file.path())
 wheat-store/src/verification_scratch.rs	VerificationScratch::new	Connection::open(file.path())
 # Write tracing output to the operator-selected diagnostic path, not a workspace-derived path.

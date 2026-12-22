@@ -406,6 +406,7 @@ fn assemble_chunks(
 #[derive(Clone, Debug)]
 pub struct ContentStore {
     root: PathBuf,
+    held_parent: Option<(Arc<PrivateDirectory>, &'static OsStr)>,
     backend: Option<Arc<dyn ContentBackend>>,
     durability: Durability,
 }
@@ -420,6 +421,21 @@ impl ContentStore {
     pub fn with_durability(root: impl Into<PathBuf>, durability: Durability) -> Self {
         Self {
             root: root.into(),
+            held_parent: None,
+            backend: None,
+            durability,
+        }
+    }
+
+    pub(crate) fn with_held_parent(
+        root: PathBuf,
+        parent: Arc<PrivateDirectory>,
+        leaf: &'static OsStr,
+        durability: Durability,
+    ) -> Self {
+        Self {
+            root,
+            held_parent: Some((parent, leaf)),
             backend: None,
             durability,
         }
@@ -432,6 +448,7 @@ impl ContentStore {
     ) -> Self {
         Self {
             root,
+            held_parent: None,
             backend: Some(backend),
             durability,
         }
@@ -632,7 +649,17 @@ impl ContentStore {
         self.write_loose(&root, id, None, || Ok(std::borrow::Cow::Borrowed(envelope)))
     }
 
+    fn open_read_root(&self) -> io::Result<PrivateDirectory> {
+        if let Some((parent, leaf)) = &self.held_parent {
+            return parent.open_child(leaf);
+        }
+        PrivateDirectory::open(nonempty_path(&self.root), false)
+    }
+
     fn open_write_root(&self) -> io::Result<PrivateDirectory> {
+        if let Some((parent, leaf)) = &self.held_parent {
+            return parent.provision_child(leaf, self.durability == Durability::Durable);
+        }
         let path = nonempty_path(&self.root);
         if let (Some(parent), Some(name)) = (nonempty_parent(path), path.file_name()) {
             let parent = PrivateDirectory::open(parent, true)?;
@@ -773,15 +800,19 @@ impl ContentStore {
         &self,
         id: ContentId,
     ) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
-        let path = self.path(id);
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
+        read_envelope(self.open_local_envelope(id)?, id)
+    }
+
+    fn open_local_envelope(&self, id: ContentId) -> Result<fs::File, ContentStoreError> {
+        let mut hex = [0; 64];
+        let (prefix, leaf) = loose_name(id, &mut hex);
+        let read = || self.open_read_root()?.open_child(prefix)?.read_file(leaf);
+        match read() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ContentStoreError::Missing(id));
+                Err(ContentStoreError::Missing(id))
             }
-            Err(error) => return Err(ContentStoreError::Io(error)),
-        };
-        read_envelope(file, id)
+            result => Ok(result?),
+        }
     }
 
     /// The byte length of `id`'s content, from stored metadata alone. No payload is read
@@ -799,13 +830,7 @@ impl ContentStore {
         &self,
         id: ContentId,
     ) -> Result<u64, ContentStoreError> {
-        let mut file = match fs::File::open(self.path(id)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ContentStoreError::Missing(id));
-            }
-            Err(error) => return Err(ContentStoreError::Io(error)),
-        };
+        let mut file = self.open_local_envelope(id)?;
         let physical_length = file.metadata()?.len();
         codec::read_envelope_file_header(&mut file, physical_length)
             .map(|header| header.logical_length)
@@ -819,7 +844,16 @@ impl ContentStore {
         if let Some(backend) = &self.backend {
             return backend.logical_length(id).is_ok();
         }
-        self.path(id).is_file()
+        self.open_read_root()
+            .is_ok_and(|root| Self::contains_in(&root, id))
+    }
+
+    fn contains_in(root: &PrivateDirectory, id: ContentId) -> bool {
+        let mut hex = [0; 64];
+        let (prefix, leaf) = loose_name(id, &mut hex);
+        root.open_child(prefix)
+            .and_then(|shard| shard.regular_file_len(leaf))
+            .is_ok_and(|len| len.is_some())
     }
 
     /// Which of `candidates` are stored. A blob store answers with concurrent
@@ -829,15 +863,23 @@ impl ContentStore {
         &self,
         candidates: &[ContentId],
     ) -> Result<HashSet<ContentId>, ContentStoreError> {
-        if let Some(backend) = &self.backend
-            && let Some(found) = backend.existing_ids(candidates)
-        {
-            return found;
+        if let Some(backend) = &self.backend {
+            if let Some(found) = backend.existing_ids(candidates) {
+                return found;
+            }
+            return Ok(candidates
+                .iter()
+                .copied()
+                .filter(|id| self.contains(*id))
+                .collect());
         }
+        let Ok(root) = self.open_read_root() else {
+            return Ok(HashSet::new());
+        };
         Ok(candidates
             .iter()
             .copied()
-            .filter(|id| self.contains(*id))
+            .filter(|id| Self::contains_in(&root, *id))
             .collect())
     }
 
@@ -919,6 +961,12 @@ impl ContentStore {
         }
         Ok(())
     }
+}
+
+fn loose_name(id: ContentId, hex: &mut [u8; 64]) -> (&OsStr, &OsStr) {
+    hex::encode_to_slice(id.as_bytes(), &mut hex[..]).expect("digest has fixed size");
+    let hex = std::str::from_utf8(hex).expect("hex is ASCII");
+    (OsStr::new(&hex[..2]), OsStr::new(&hex[2..]))
 }
 
 fn read_envelope(
@@ -1004,6 +1052,41 @@ mod tests {
             "whole: {whole:?}; envelope: {envelope:?}"
         );
         assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn held_loose_content_uses_original_parent_after_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let displaced = temp.path().join("displaced");
+        let parent = Arc::new(PrivateDirectory::open(&path, true).unwrap());
+        let content_root = path.join("loose-content");
+        let store = ContentStore::with_held_parent(
+            content_root.clone(),
+            parent,
+            OsStr::new("loose-content"),
+            Durability::Deferred,
+        );
+        fs::rename(&path, &displaced).unwrap();
+        let replacement = ContentStore::with_durability(content_root, Durability::Deferred);
+        let id = replacement.put(b"replacement").unwrap();
+        assert!(!store.contains(id));
+        assert!(matches!(store.get(id), Err(ContentStoreError::Missing(missing)) if missing == id));
+        let original = store.put(b"original").unwrap();
+        assert_eq!(store.get(original).unwrap(), b"original");
+        assert_eq!(store.logical_length(original).unwrap(), 8);
+        assert_eq!(
+            store.existing_ids(&[id, original]).unwrap(),
+            HashSet::from([original])
+        );
+        assert!(!replacement.contains(original));
+        assert_eq!(
+            ContentStore::new(displaced.join("loose-content"))
+                .get(original)
+                .unwrap(),
+            b"original"
+        );
     }
 
     fn raw_envelope(bytes: &[u8]) -> (codec::EnvelopeHeader, Vec<u8>) {

@@ -40,6 +40,8 @@ mod directory_fs;
 mod disposable_index;
 mod durability;
 mod frontier_index;
+#[doc(hidden)]
+pub mod publication_fault;
 pub use frontier_index::{FrontierIndex, FrontierIndexError};
 mod conflict_index;
 mod path_history_index;

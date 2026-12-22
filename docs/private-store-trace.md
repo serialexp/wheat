@@ -219,3 +219,73 @@ profile attributed 410.353 s to head validation and 12.318 s to collection.
 The collection marked 191,007 objects and wrote 1.006471 bytes per kept byte.
 The profile retained a full span timeline; its case wall time and RSS are
 not an uninstrumented performance comparison.
+### Audit limits
+
+The Linux parser does not cover `sendfile`, `splice`, `copy_file_range`, or
+`io_uring`. It cannot see namespace changes by external processes that are
+not under strace. The origin and open flags of traced leaf descriptors do not
+by themselves prove how every ancestor was opened. Source checks and the
+root-move regressions cover the specific authority paths separately. Both
+process-exit and returned-error sweeps exercise software recovery; neither
+proves behavior after a physical power cut.
+## Seventh-review returned-error and authority checks
+
+The syscall replay alone did not catch normal error unwinding after a head
+rename or a coherent replacement root supplying a different catalog. In the
+red tests, the sync error erased the session hint, and the root move caused
+both the catalog and sealed segment in the locked original to be retired.
+The recovery barrier now runs before destructive authority use, even without
+the hint; reads, probes, and retirement share the originally held directories.
+
+The extended source guard audits by-name access and gives exact allowances for
+separate boundaries (file descriptors, standalone inspection, SQLite VFS,
+private scratch, and platform fallback). The frozen pre-repair inventory is
+`target/seventh-review-pre-repair-path-io.md`. It found these packed authority
+or maintenance accesses:
+
+| Module | Former pathname access |
+| --- | --- |
+| `packed/catalog.rs` | Locator-backed sealed source lookup, sealed reader loading, active retirement proof, head and selected snapshot reads, missing-head enumeration/read/segment stat, ancestor sync |
+| `packed/store.rs` | Loose content root and shard listing; selected index and shard stamps; generation-check cache read and publication parent; manifest lookup and pack validation; storage-size queries |
+| `content_generation.rs`, `packed/generation_reader.rs` | Generation index and shard manifests, cold shard pack opens |
+| `loose.rs`, `content_store.rs` | Loose metadata listing/open/provision, temporary publication and cleanup, content presence/length/envelope reads and the loose content write parent |
+
+The lowest-descriptor deep bundle fixture also exposed import reaching 64
+open descriptors before opening the destination file. The source cursor
+now keeps a smaller shallow prefix plus the active parent; deep sibling
+copies still reuse the same open parent. The 64-descriptor limit is unchanged.
+Linux returned-error sweeps count executed occurrences, not unique source
+lines. Catalog: 11 init, 19 seal, 26 repack, 15 old-head rollback, 15 new-head
+recovery. Packed maintenance: 43 sweep, six content staging, 12 generation
+cleanup, three loose reconciliation, four retired-tree cleanup, and two
+repacked-loose retirement. Loose metadata publication: five. Remote and store
+metadata each exercise four publication cuts and one distinct cleanup unlink.
+Git journal: nine durable-open, four deferred-open, nine rollover-open and
+two checkpoint cuts, plus the two-failure ancestor-retry regression. Journal
+cuts at SQLite handoffs do not inject faults into the VFS itself.
+
+The packed sweep originally lost old-reader access at occurrences 35–38
+(post-publication catalog and intent retirement), and loose install discarded
+pending evidence after the failed shard barrier. Store identity originally
+left either an empty file after a write error or a visible, unsynced identity
+after file sync failed. The repair retains old reader pins before fallible
+retirement, settles failed loose writes only after shard durability is
+re-established, and stages store identity before no-replace publication.
+The seventh-review Linux live run completed all 34 operations in 71.440 s.
+Retained replay counted 3,345 operands: 538 Git checkout, 41 Git projection,
+2,766 SQLite VFS, and zero unclassified. Raw captures and `reviewed-findings.log`
+are under `target/private-store-trace-baseline/seventh-review/`. Observed totals
+are not fixed budgets; the reviewed provenance rules are unchanged.
+The native selection comprised 320 tests on each APFS layout. Case-sensitive
+APFS passed 320/320. Default APFS passed 318 unchanged tests, and both tests
+that initially expected Linux's sync-event label passed after correcting that
+assertion to recognize Darwin's `fsync` event. Both layouts also passed the
+600-commit Git import at the native 256-descriptor soft limit and the deep
+bundle test at its unchanged 64-descriptor limit.
+The final-source Linux release run completed all six full-scale cases (packed
+append, packed open, large blob, network export/import, incremental Git pull)
+with zero case failures and all 13 contract limits met. The measured export
+finish and import steps were 22.14 s and 23.74 s respectively against their
+45 s limits; whole-case times include setup. The retained result is
+`bench/results/wheat-quick/20261222-040441-b587653a6327.tsv`. Its revision is
+marked dirty because the frozen payload was measured before it was committed.

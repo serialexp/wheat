@@ -7,9 +7,9 @@
 //! target open; any more is evicted least-recently-used. A new head replaces
 //! the whole reader before any lookup against the new generation.
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
 };
 
 use wheat_core::{ContentId, PhysicalContentGeneration};
@@ -17,8 +17,10 @@ use wheat_core::{ContentId, PhysicalContentGeneration};
 use crate::content_store::MAX_DELTA_CHAIN_DEPTH;
 use crate::{
     ContentGenerationEntry, ContentGenerationIndex, ContentStoreError, codec,
-    content_generation_shard_manifest_path, content_generation_shard_pack_path,
-    read_content_generation_index,
+    content_generation::{
+        content_generation_shard_pack_leaf, read_content_generation_index_in, read_content_shard_in,
+    },
+    directory_fs::PrivateDirectory,
 };
 
 /// Shards one chain read can touch: every base plus the target.
@@ -32,20 +34,28 @@ struct OpenShard {
 
 pub(super) struct GenerationReader {
     authority: PhysicalContentGeneration,
-    generations: PathBuf,
+    directory: PrivateDirectory,
     index: ContentGenerationIndex,
     /// Most recently used last.
     open: Vec<OpenShard>,
 }
 
 impl GenerationReader {
-    pub(super) fn open(root: &Path, authority: PhysicalContentGeneration) -> Result<Self, String> {
-        let generations = root.join("content-generations");
-        let index = read_content_generation_index(&generations, authority)
+    pub(super) fn open(
+        root: &PrivateDirectory,
+        authority: PhysicalContentGeneration,
+    ) -> Result<Self, String> {
+        let generations = root
+            .open_child(OsStr::new("content-generations"))
+            .map_err(|error| error.to_string())?;
+        let directory = generations
+            .open_child(OsStr::new(&authority.generation.to_string()))
+            .map_err(|error| error.to_string())?;
+        let index = read_content_generation_index_in(&generations, authority)
             .map_err(|error| error.to_string())?;
         Ok(Self {
             authority,
-            generations,
+            directory,
             index,
             open: Vec::with_capacity(OPEN_SHARDS),
         })
@@ -61,21 +71,14 @@ impl GenerationReader {
             let open = self.open.remove(position);
             self.open.push(open);
         } else {
-            let generation = self.authority.generation;
-            let encoded = std::fs::read(content_generation_shard_manifest_path(
-                &self.generations,
-                generation,
-                shard,
-            ))?;
+            let encoded = read_content_shard_in(&self.directory, shard)?;
             let entries = self
                 .index
                 .decode_shard(shard, &encoded)
                 .map_err(|error| ContentStoreError::Io(std::io::Error::other(error.to_string())))?;
-            let pack = File::open(content_generation_shard_pack_path(
-                &self.generations,
-                generation,
-                shard,
-            ))?;
+            let pack = self
+                .directory
+                .read_file(OsStr::new(&content_generation_shard_pack_leaf(shard)))?;
             if pack.metadata()?.len() != self.index.shards[shard].pack_length {
                 return Err(ContentStoreError::Io(std::io::Error::other(
                     "content shard pack length differs from its manifest",
@@ -155,5 +158,69 @@ impl GenerationReader {
             }
         })?;
         Ok(Some((header, payload)))
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::{
+        ContentGenerationManifest, content_generation_index_path,
+        content_generation_shard_manifest_path, content_generation_shard_pack_path,
+    };
+    use std::fs;
+
+    #[test]
+    fn cold_shard_stays_in_held_generation_after_directory_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let generations = temp.path().join("content-generations");
+        let live = generations.join("1");
+        fs::create_dir_all(&live).unwrap();
+        let body = b"held generation";
+        let id = ContentId::of(body);
+        let envelope = codec::encode_envelope(body).unwrap();
+        let manifest = ContentGenerationManifest::new(
+            1,
+            vec![ContentGenerationEntry {
+                id,
+                pack_offset: 0,
+                physical_length: envelope.len() as u64,
+                logical_length: body.len() as u64,
+                envelope_digest: *blake3::hash(&envelope).as_bytes(),
+                delta_base: None,
+                delta_depth: 0,
+            }],
+        )
+        .unwrap();
+        let index_bytes = manifest.index().unwrap().encoded().unwrap();
+        let authority = PhysicalContentGeneration {
+            generation: 1,
+            manifest: *blake3::hash(&index_bytes).as_bytes(),
+        };
+        fs::write(
+            content_generation_index_path(&generations, 1, &authority.manifest),
+            index_bytes,
+        )
+        .unwrap();
+        fs::write(
+            content_generation_shard_manifest_path(&generations, 1, 0),
+            manifest.encode_shard(0).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            content_generation_shard_pack_path(&generations, 1, 0),
+            envelope,
+        )
+        .unwrap();
+        let root = PrivateDirectory::open(temp.path(), false).unwrap();
+        let mut reader = GenerationReader::open(&root, authority).unwrap();
+        fs::rename(&live, generations.join("displaced")).unwrap();
+        fs::create_dir(&live).unwrap();
+        fs::write(
+            content_generation_shard_manifest_path(&generations, 1, 0),
+            b"replacement",
+        )
+        .unwrap();
+        assert_eq!(reader.logical_length(id).unwrap(), Some(body.len() as u64));
     }
 }

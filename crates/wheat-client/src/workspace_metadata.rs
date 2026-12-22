@@ -186,20 +186,15 @@ impl StoreMetadata {
         let bytes = encode_store_metadata(StoreMetadataRecord {
             store_id: metadata.store_id,
         })?;
-        let mut file = sys::open_file_at(
-            directory,
+        // Do not expose an empty, partial, or unsynced identity under the
+        // final name. A previous publisher's identity is never replaced.
+        PreparedMetadata::new_with_mode(
+            directory.try_clone()?,
             STORE_METADATA_FILE,
-            OpenFile {
-                read: false,
-                write: true,
-                append: false,
-                creation: Creation::New,
-                mode: 0o666,
-            },
-        )?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        sys::sync_directory(directory)?;
+            &bytes,
+            0o666,
+        )?
+        .publish(Rename::NoReplace)?;
         Ok(metadata)
     }
 
@@ -425,6 +420,15 @@ impl PreparedMetadata {
         destination: &'static str,
         bytes: &[u8],
     ) -> io::Result<Self> {
+        Self::new_with_mode(directory, destination, bytes, 0o600)
+    }
+
+    fn new_with_mode(
+        directory: File,
+        destination: &'static str,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<Self> {
         let name = format!(".{destination}-{}", Uuid::new_v4());
         let file = sys::open_file_at(
             &directory,
@@ -434,7 +438,7 @@ impl PreparedMetadata {
                 write: true,
                 append: false,
                 creation: Creation::New,
-                mode: 0o600,
+                mode,
             },
         )?;
         // Arm cleanup before writing so that a failed write or sync does not
@@ -449,7 +453,9 @@ impl PreparedMetadata {
             .as_mut()
             .expect("new metadata tempfile")
             .file;
+        wheat_store::publication_fault::before("client.prepared-metadata.write")?;
         file.write_all(bytes)?;
+        wheat_store::publication_fault::before("client.prepared-metadata.sync-file")?;
         file.sync_all()?;
         Ok(prepared)
     }
@@ -470,6 +476,7 @@ impl PreparedMetadata {
         if !temporary.is_current(&self.directory)? {
             return Err(io::Error::other("metadata temporary file changed"));
         }
+        wheat_store::publication_fault::before("client.prepared-metadata.rename")?;
         sys::rename_at(
             &self.directory,
             &temporary.name,
@@ -485,7 +492,8 @@ impl Drop for PreparedMetadata {
         if let Some(temporary) = &self.temporary
             && temporary.is_current(&self.directory).unwrap_or(false)
         {
-            let _ = sys::remove_file_at(&self.directory, &temporary.name);
+            let _ = wheat_store::publication_fault::before("client.prepared-metadata.unlink")
+                .and_then(|()| sys::remove_file_at(&self.directory, &temporary.name));
         }
     }
 }
@@ -565,6 +573,117 @@ mod tests {
         assert!(StoreMetadata::create(root.path()).is_err());
         assert_eq!(fs::read_link(identity_link).unwrap(), outside_identity);
         assert_eq!(fs::read(outside_identity).unwrap(), b"outside identity");
+    }
+
+    #[test]
+    fn store_metadata_creation_returned_error_sweep() {
+        use wheat_store::publication_fault::capture;
+
+        let setup = || {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(root.path().join(".store.meta-unowned"), b"keep").unwrap();
+            root
+        };
+        let baseline = setup();
+        let (result, sites) = capture(None, || StoreMetadata::create(baseline.path()));
+        result.unwrap();
+        assert_eq!(sites.len(), 4, "{sites:?}");
+        for (ordinal, site) in sites.iter().enumerate() {
+            let root = setup();
+            let (result, reached) = capture(Some(ordinal), || StoreMetadata::create(root.path()));
+            let label = format!("{ordinal}: {site}, trace {reached:?}");
+            assert_eq!(reached.get(ordinal), Some(site), "{label}");
+            let error = result.expect_err(&label);
+            let path = root.path().join(STORE_METADATA_FILE);
+            if site.starts_with("durability.") {
+                // Once published, a valid identity is authoritative even if the
+                // directory sync reports that it may not survive a crash.
+                assert!(
+                    matches!(
+                        error.downcast_ref::<WorkspaceMetadataPublishError>(),
+                        Some(WorkspaceMetadataPublishError::PublishedButUnsynced(_))
+                    ),
+                    "{label}"
+                );
+                let bytes = fs::read(&path).unwrap();
+                let identity = StoreMetadata::read(root.path()).unwrap();
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2, "{label}");
+                let retry = StoreMetadata::create(root.path()).expect_err(&label);
+                assert!(
+                    matches!(
+                        retry.downcast_ref::<WorkspaceMetadataPublishError>(),
+                        Some(WorkspaceMetadataPublishError::BeforePublish(error)) if error.kind() == io::ErrorKind::AlreadyExists
+                    ),
+                    "{label}: {retry:#}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+                assert_eq!(
+                    StoreMetadata::read(root.path()).unwrap(),
+                    identity,
+                    "{label}"
+                );
+            } else {
+                assert_eq!(
+                    fs::symlink_metadata(&path).unwrap_err().kind(),
+                    io::ErrorKind::NotFound,
+                    "{label}"
+                );
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1, "{label}");
+                let created = StoreMetadata::create(root.path()).unwrap();
+                assert_eq!(
+                    StoreMetadata::read(root.path()).unwrap(),
+                    created,
+                    "{label}"
+                );
+            }
+            assert_eq!(
+                fs::read(root.path().join(".store.meta-unowned")).unwrap(),
+                b"keep",
+                "{label}"
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2, "{label}");
+        }
+    }
+
+    #[test]
+    fn store_metadata_existing_identity_cleanup_returned_error_sweep() {
+        use wheat_store::publication_fault::capture;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(STORE_METADATA_FILE);
+        let original = StoreMetadata::create(root.path()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let (result, sites) = capture(None, || StoreMetadata::create(root.path()));
+        result.unwrap_err();
+        assert_eq!(sites.len(), 4, "{sites:?}");
+        // No-replace naturally fails, reaching best-effort cleanup without a
+        // second injected error. This is the extra site beyond creation.
+        let unlink = sites
+            .iter()
+            .position(|site| *site == "client.prepared-metadata.unlink")
+            .unwrap();
+        let (result, reached) = capture(Some(unlink), || StoreMetadata::create(root.path()));
+        let error = result.unwrap_err();
+        assert_eq!(reached, sites);
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkspaceMetadataPublishError>(),
+                Some(WorkspaceMetadataPublishError::BeforePublish(error)) if error.kind() == io::ErrorKind::AlreadyExists
+            ),
+            "{error:#}"
+        );
+        let temporary = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| *entry != path)
+            .expect("the injected unlink failure leaves a temporary entry");
+        fs::remove_file(&temporary).unwrap();
+        fs::write(&temporary, b"new owner").unwrap();
+        StoreMetadata::create(root.path()).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(StoreMetadata::read(root.path()).unwrap(), original);
+        assert_eq!(fs::read(temporary).unwrap(), b"new owner");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     #[test]

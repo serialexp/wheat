@@ -626,6 +626,7 @@ impl SegmentBuilder {
             index_start,
             &mut self.io_buffer,
         )?;
+        crate::publication_fault::before("packed.segment.seal-flush")?;
         self.file.as_file_mut().flush()?;
 
         Ok(SealedSegment {

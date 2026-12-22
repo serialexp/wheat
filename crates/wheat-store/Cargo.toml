@@ -4,6 +4,9 @@ version.workspace = true
 edition = "2024"
 autotests = false
 
+[features]
+publication-test-faults = []
+
 [dependencies]
 async-trait = "0.1"
 blake3 = { workspace = true }
