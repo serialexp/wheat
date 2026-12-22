@@ -916,6 +916,25 @@ impl PrivateDirectory {
         }
     }
 
+    pub(crate) fn names(
+        &self,
+        #[allow(unused_mut)] mut visit: impl FnMut(&OsStr, bool, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.names(visit)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            for entry in std::fs::read_dir(&self.path)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                visit(&entry.file_name(), kind.is_dir(), kind.is_file())?;
+            }
+            Ok(())
+        }
+    }
+
     pub(crate) fn install(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {

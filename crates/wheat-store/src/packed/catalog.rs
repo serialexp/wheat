@@ -415,6 +415,36 @@ mod session_tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn interrupted_cleanup_uses_the_held_segment_directory_and_exact_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let segments = scratch.path().join(SEGMENTS_DIRECTORY);
+        fs::create_dir(&segments).unwrap();
+        let held = PrivateDirectory::open(&segments, false).unwrap();
+        let displaced = scratch.path().join("displaced");
+        fs::rename(&segments, &displaced).unwrap();
+        fs::create_dir(&segments).unwrap();
+        for name in [
+            ".tmpDead01",
+            "bulk-9.segment",
+            "bulk-notes",
+            "bulk-09.segment",
+        ] {
+            fs::write(displaced.join(name), b"original").unwrap();
+            fs::write(segments.join(name), b"replacement").unwrap();
+        }
+
+        remove_interrupted_writes(&held, true, Durability::Deferred).unwrap();
+        for name in [".tmpDead01", "bulk-9.segment"] {
+            assert!(!displaced.join(name).exists());
+            assert_eq!(fs::read(segments.join(name)).unwrap(), b"replacement");
+        }
+        for name in ["bulk-notes", "bulk-09.segment"] {
+            assert_eq!(fs::read(displaced.join(name)).unwrap(), b"original");
+        }
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -777,7 +807,8 @@ impl PackedCatalog {
         let directory = PrivateDirectory::provision_without_sync(&root)?;
         let lock = directory.write_file(OsStr::new(CATALOG_LOCK_FILE), true)?;
         try_lock_exclusive(&lock)?;
-        let (_, segments_created) = directory.ensure_child(OsStr::new(SEGMENTS_DIRECTORY))?;
+        let (held_segments, segments_created) =
+            directory.ensure_child(OsStr::new(SEGMENTS_DIRECTORY))?;
         let (_, catalogs_created) = directory.ensure_child(OsStr::new(CATALOGS_DIRECTORY))?;
         let created = segments_created || catalogs_created;
         let (unclean, session) = Session::begin(directory)?;
@@ -812,8 +843,8 @@ impl PackedCatalog {
             }
             retire_active(&session.root, &mut active, durability, false)?;
         }
-        remove_unpublished_bulk_files(&segments, durability)?;
-        remove_temporary_files(&root, &segments, durability)?;
+        remove_interrupted_writes(&session.root, false, durability)?;
+        remove_interrupted_writes(&held_segments, true, durability)?;
         remove_unreachable_publications(
             &segments,
             &catalogs,
@@ -2929,25 +2960,6 @@ fn connect_index(
     Ok((connection, !existed))
 }
 
-fn remove_unpublished_bulk_files(
-    segments: &Path,
-    durability: Durability,
-) -> Result<(), CatalogError> {
-    let mut removed = false;
-    for entry in fs::read_dir(segments)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(BULK_FILE_PREFIX) {
-            fs::remove_file(entry.path())?;
-            removed = true;
-        }
-    }
-    if removed {
-        durability.sync_directory(segments)?;
-    }
-    Ok(())
-}
-
 fn stored_length_sum(sources: &[SealedSource]) -> Result<u64, CatalogError> {
     sources.iter().try_fold(0_u64, |sum, source| {
         sum.checked_add(source.stored_length)
@@ -2964,29 +2976,38 @@ pub(super) fn is_temporary_file_name(name: &str) -> bool {
     })
 }
 
-/// Removes what crashed writes left behind in the catalog root and `segments`: their
-/// temporary files and an unrenamed next active segment. Runs under the writer lock,
-/// so no live write owns them.
-fn remove_temporary_files(
-    root: &Path,
-    segments: &Path,
+/// The writer lock excludes live writers. Use just one flat scan per directory,
+/// and sync the held directory only if something was removed.
+fn remove_interrupted_writes(
+    directory: &PrivateDirectory,
+    segments: bool,
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    for directory in [root, segments] {
-        let mut removed = false;
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let leftover = entry.file_name().to_str().is_some_and(|name| {
-                is_temporary_file_name(name) || (directory == root && name == NEXT_ACTIVE_FILE)
-            });
-            if leftover && entry.file_type()?.is_file() {
-                fs::remove_file(entry.path())?;
-                removed = true;
-            }
+    let mut removed = false;
+    directory.names(|name, _, regular| {
+        if regular
+            && name.to_str().is_some_and(|name| {
+                is_temporary_file_name(name)
+                    || if segments {
+                        name.strip_prefix(BULK_FILE_PREFIX)
+                            .and_then(|name| name.strip_suffix(".segment"))
+                            .is_some_and(|generation| {
+                                generation.parse::<u64>().is_ok()
+                                    && generation.bytes().all(|byte| byte.is_ascii_digit())
+                                    && (generation == "0" || !generation.starts_with('0'))
+                            })
+                    } else {
+                        name == NEXT_ACTIVE_FILE
+                    }
+            })
+        {
+            directory.unlink(name)?;
+            removed = true;
         }
-        if removed {
-            durability.sync_directory(directory)?;
-        }
+        Ok(())
+    })?;
+    if removed && durability == Durability::Durable {
+        directory.sync()?;
     }
     Ok(())
 }
