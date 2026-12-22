@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wheat_store::RepositoryHead;
+use wheat_store::{PublicationBarrier, RepositoryHead};
 
 use crate::{
     local::LocalRepository,
@@ -28,6 +28,7 @@ use crate::{
 const FORMAT: &str = "wheat-store-rewrite-transaction";
 const VERSION: u32 = 1;
 const TRANSACTION_FILE: &str = "rewrite-transaction.json";
+const RETIRED_TRANSACTION_FILE: &str = ".rewrite-transaction.retired";
 const LOCK_FILE: &str = "rewrite.lock";
 const MAX_WORKSPACES: usize = 4096;
 const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -82,6 +83,7 @@ fn recover(store_root: &Path, repository: &LocalRepository) -> Result<()> {
 
 fn stage_with_guard(plan: RewritePlan, guard: &RewriteGuard<'_>) -> Result<()> {
     let store_root = guard.store_root;
+    settle_retired_transaction(&guard.directory)?;
     ensure!(
         sys::entry_kind_at(&guard.directory, TRANSACTION_FILE)?.is_none(),
         "a store rewrite transaction already requires recovery"
@@ -175,9 +177,12 @@ impl<'a> StoreOperationGuard<'a> {
     #[tracing::instrument(name = "store_lock", level = "debug", skip_all)]
     pub fn acquire(store_root: &'a Path, repository: &LocalRepository) -> Result<Self> {
         let rewrite = RewriteGuard::acquire(store_root)?;
-        if let Some(transaction) = read_transaction(&rewrite.directory)? {
+        settle_retired_transaction(&rewrite.directory)?;
+        if let Some((transaction, witness)) =
+            read_transaction_file(&rewrite.directory, TRANSACTION_FILE)?
+        {
             rewrite.lock_transaction_workspaces(&transaction)?;
-            recover_transaction(&rewrite, repository, &transaction)?;
+            recover_transaction(&rewrite, repository, &transaction, &witness)?;
             rewrite.workspace_locks.borrow_mut().clear();
         }
         Ok(Self { _rewrite: rewrite })
@@ -208,8 +213,8 @@ pub fn recover_locked(
         guard.store_root == store_root,
         "rewrite guard belongs to another store"
     );
-    let transaction =
-        read_transaction(&guard.directory)?.context("rewrite transaction is not staged")?;
+    let (transaction, witness) = read_transaction_file(&guard.directory, TRANSACTION_FILE)?
+        .context("rewrite transaction is not staged")?;
     ensure!(
         transaction.store_id == repository.store_id,
         "rewrite transaction store identity mismatch"
@@ -217,13 +222,14 @@ pub fn recover_locked(
     if guard.workspace_locks.borrow().len() != transaction.workspaces.len() {
         guard.lock_transaction_workspaces(&transaction)?;
     }
-    recover_transaction(guard, repository, &transaction)
+    recover_transaction(guard, repository, &transaction, &witness)
 }
 
 fn recover_transaction(
     guard: &RewriteGuard<'_>,
     repository: &LocalRepository,
     transaction: &Transaction,
+    witness: &File,
 ) -> Result<()> {
     let expected: RepositoryHead = transaction.expected_head.into();
     let proposed: RepositoryHead = transaction.proposed_head.into();
@@ -238,15 +244,18 @@ fn recover_transaction(
             head.generation
         );
     };
-    apply_side(guard, transaction, use_new, |_| Ok(()))
+    apply_side(guard, transaction, witness, use_new, |_| Ok(()))
 }
 
 fn apply_side(
     guard: &RewriteGuard<'_>,
     transaction: &Transaction,
+    witness: &File,
     use_new: bool,
     mut checkpoint: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
+    let barrier = PublicationBarrier::new("client.rewrite-intent.retire", witness)?;
+    barrier.check_directory(&guard.directory)?;
     let registry = WorkspaceRegistry::new(guard.store_root, transaction.store_id)?;
     for (index, item) in transaction.workspaces.iter().enumerate() {
         let (metadata, pin) = if use_new {
@@ -262,9 +271,44 @@ fn apply_side(
         registry.publish(pin)?;
         checkpoint(index + 1)?;
     }
-    sys::remove_file_at(&guard.directory, TRANSACTION_FILE)
-        .context("remove completed rewrite transaction")?;
-    sys::sync_directory(&guard.directory).context("sync completed rewrite transaction removal")?;
+    let current = sys::open_file_at(&guard.directory, TRANSACTION_FILE, OpenFile::READ)?;
+    ensure!(
+        sys::same_file_handles(&current, witness)?,
+        "rewrite intent changed before retirement"
+    );
+    sys::rename_at(
+        &guard.directory,
+        TRANSACTION_FILE,
+        &guard.directory,
+        RETIRED_TRANSACTION_FILE,
+        Rename::NoReplace,
+    )
+    .context("retire completed rewrite transaction")?;
+    barrier.mutated();
+    finish_retirement(&guard.directory, barrier)
+}
+
+fn settle_retired_transaction(directory: &File) -> Result<()> {
+    let Some((_, file)) = read_transaction_file(directory, RETIRED_TRANSACTION_FILE)? else {
+        return Ok(());
+    };
+    ensure!(
+        sys::entry_kind_at(directory, TRANSACTION_FILE)?.is_none(),
+        "active and retired rewrite intents coexist"
+    );
+    let barrier = PublicationBarrier::new("client.rewrite-intent.retire-retry", &file)?;
+    finish_retirement(directory, barrier)
+}
+
+fn finish_retirement(directory: &File, barrier: PublicationBarrier<'_>) -> Result<()> {
+    // A visible tombstone is not yet proof that the original intent is gone.
+    // Once the rename is durable, the tombstone is garbage: its disappearance
+    // need not persist, and future admission can settle it again if it returns.
+    barrier.sync_directory(directory)?;
+    let durable = barrier.finish()?;
+    sys::remove_file_at(directory, RETIRED_TRANSACTION_FILE)
+        .context("discard retired rewrite transaction")?;
+    durable.acknowledge();
     Ok(())
 }
 
@@ -404,7 +448,7 @@ fn write_transaction(directory: &File, transaction: &Transaction) -> Result<()> 
         "rewrite transaction exceeds the {MAX_DOCUMENT_BYTES}-byte limit"
     );
     let name = format!(".rewrite-{}.tmp", Uuid::new_v4());
-    let mut temporary = sys::open_file_at(
+    let temporary = sys::open_file_at(
         directory,
         &name,
         OpenFile {
@@ -416,24 +460,34 @@ fn write_transaction(directory: &File, transaction: &Transaction) -> Result<()> 
         },
     )
     .context("create rewrite transaction temporary file")?;
-    let publish = (|| -> io::Result<()> {
-        temporary.write_all(&bytes)?;
+    let publish = (|| -> io::Result<_> {
+        (&temporary).write_all(&bytes)?;
         temporary.sync_all()?;
+        let barrier = PublicationBarrier::new("client.rewrite-intent.install", &temporary)?;
+        barrier.check_directory(directory)?;
         sys::rename_at(
             directory,
             &name,
             directory,
             TRANSACTION_FILE,
             Rename::NoReplace,
-        )
+        )?;
+        Ok(barrier)
     })();
-    if let Err(error) = publish {
-        // Only clean up after our exclusive create succeeded. Once the rename
-        // succeeds the transaction must remain available for recovery, even if sync fails.
-        let _ = sys::remove_file_at(directory, &name);
-        return Err(error).context("publish rewrite transaction");
-    }
-    sys::sync_directory(directory).context("sync staged rewrite transaction")?;
+    let barrier = match publish {
+        Ok(barrier) => barrier,
+        Err(error) => {
+            // Only clean up after our exclusive create succeeded. After rename,
+            // leave the visible intent available even if the barrier fails.
+            let _ = sys::remove_file_at(directory, &name);
+            return Err(error).context("publish rewrite transaction");
+        }
+    };
+    barrier.mutated();
+    barrier
+        .sync_directory(directory)
+        .context("sync staged rewrite transaction")?;
+    barrier.finish()?.acknowledge();
     Ok(())
 }
 
@@ -458,18 +512,24 @@ pub fn pinned_roots(store_root: &Path) -> Result<crate::workspace_registry::Work
 }
 
 fn read_transaction(directory: &File) -> Result<Option<Transaction>> {
-    let file = match sys::open_file_at(directory, TRANSACTION_FILE, OpenFile::READ) {
+    Ok(read_transaction_file(directory, TRANSACTION_FILE)?.map(|(transaction, _)| transaction))
+}
+
+fn read_transaction_file(directory: &File, name: &str) -> Result<Option<(Transaction, File)>> {
+    let file = match sys::open_file_at(directory, name, OpenFile::READ) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("open rewrite transaction"),
     };
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() <= MAX_DOCUMENT_BYTES,
+        metadata.is_file() && metadata.len() <= MAX_DOCUMENT_BYTES && single_link(&file)?,
         "invalid rewrite transaction file"
     );
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
+    (&file)
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= MAX_DOCUMENT_BYTES,
         "rewrite transaction is too large"
@@ -487,7 +547,7 @@ fn read_transaction(directory: &File) -> Result<Option<Transaction>> {
         !transaction.workspaces.is_empty() && transaction.workspaces.len() <= MAX_WORKSPACES,
         "invalid rewrite workspace count"
     );
-    Ok(Some(transaction))
+    Ok(Some((transaction, file)))
 }
 
 pub struct RewriteGuard<'a> {
@@ -709,9 +769,11 @@ mod tests {
             .heads
             .compare_and_advance(repository.heads.read().unwrap(), proposed)
             .unwrap();
-        let transaction = read_transaction(&guard.directory).unwrap().unwrap();
+        let (transaction, witness) = read_transaction_file(&guard.directory, TRANSACTION_FILE)
+            .unwrap()
+            .unwrap();
         assert!(
-            apply_side(&guard, &transaction, true, |completed| {
+            apply_side(&guard, &transaction, &witness, true, |completed| {
                 if completed == 1 {
                     bail!("simulated crash")
                 } else {
@@ -824,6 +886,69 @@ mod tests {
         let _guard = StoreOperationGuard::acquire(&store_root, &repository).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rewrite_intent_install_and_retirement_retry_terminal_barriers() {
+        use wheat_store::publication_fault::capture;
+
+        let dir_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+        let expected = [dir_sync, "durability.device-flush"];
+        for cut in 0..expected.len() {
+            let (_temporary, store, workspace, repository, old) = setup();
+            let guard = RewriteGuard::acquire(&store).unwrap();
+            let (result, sites) = capture(Some(cut), || {
+                stage_with_guard(plan(&repository, workspace, old), &guard)
+            });
+            result.unwrap_err();
+            assert_eq!(sites, expected[..=cut]);
+            assert!(transaction_path(&store).is_file());
+            drop(guard);
+            recover(&store, &repository).unwrap();
+            assert!(!transaction_path(&store).exists());
+        }
+
+        let run = |cut| {
+            let (_temporary, store, workspace, repository, old) = setup();
+            let rewrite = plan(&repository, workspace.clone(), old);
+            let next = rewrite.workspaces[0].new.clone();
+            let guard = begin(&store, rewrite).unwrap();
+            repository
+                .heads
+                .compare_and_advance(
+                    repository.heads.read().unwrap(),
+                    RepositoryHead::from(
+                        read_transaction(&guard.directory)
+                            .unwrap()
+                            .unwrap()
+                            .proposed_head,
+                    ),
+                )
+                .unwrap();
+            let (result, sites) = capture(cut, || recover_locked(&store, &repository, &guard));
+            assert_eq!(WorkspaceMetadata::read(&workspace).unwrap(), next);
+            assert!(!transaction_path(&store).exists());
+            drop(guard);
+            if cut.is_some() {
+                let (retry, reached) = capture(None, || recover(&store, &repository));
+                retry.unwrap();
+                assert_eq!(reached, expected);
+            }
+            (result, sites)
+        };
+        let (result, sites) = run(None);
+        result.unwrap();
+        assert_eq!(sites[sites.len() - 2..], expected);
+        for cut in sites.len() - 2..sites.len() {
+            let (result, reached) = run(Some(cut));
+            result.unwrap_err();
+            assert_eq!(reached, sites[..=cut]);
+        }
+    }
+
     #[test]
     fn publishing_a_transaction_does_not_replace_an_existing_entry() {
         let (_temporary, store_root, workspace_root, repository, old) = setup();
@@ -850,10 +975,12 @@ mod tests {
     fn recovery_removes_the_transaction_from_the_held_store_directory() {
         let (temporary, store_root, workspace_root, repository, old) = setup();
         let guard = begin(&store_root, plan(&repository, workspace_root, old)).unwrap();
-        let transaction = read_transaction(&guard.directory).unwrap().unwrap();
+        let (transaction, witness) = read_transaction_file(&guard.directory, TRANSACTION_FILE)
+            .unwrap()
+            .unwrap();
         let moved = temporary.path().join("moved-store");
 
-        apply_side(&guard, &transaction, false, |_| {
+        apply_side(&guard, &transaction, &witness, false, |_| {
             fs::rename(&store_root, &moved)?;
             fs::create_dir(&store_root)?;
             fs::write(transaction_path(&store_root), b"unrelated entry")?;

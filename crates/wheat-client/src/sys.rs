@@ -12,6 +12,10 @@ pub(crate) fn matches_file_identity(file: &File, expected: &std::fs::Metadata) -
     Ok(same_file(expected, &file.metadata()?))
 }
 
+pub(crate) fn same_file_handles(left: &File, right: &File) -> io::Result<bool> {
+    matches_file_identity(left, &right.metadata()?)
+}
+
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {

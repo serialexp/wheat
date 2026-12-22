@@ -257,9 +257,9 @@ wheat-client/src/rewrite_transaction.rs	authenticated_registry	metadata.is_dir()
 wheat-client/src/rewrite_transaction.rs	authenticate	store_root.canonicalize()
 wheat-client/src/rewrite_transaction.rs	authenticate_pair	store_root.canonicalize()
 # Metadata from an already-open file handle; no fresh Path resolution.
-wheat-client/src/rewrite_transaction.rs	read_transaction	file.metadata()
+wheat-client/src/rewrite_transaction.rs	read_transaction_file	file.metadata()
 # Tests existing Metadata/FileType (not a Path query).
-wheat-client/src/rewrite_transaction.rs	read_transaction	metadata.is_file()
+wheat-client/src/rewrite_transaction.rs	read_transaction_file	metadata.is_file()
 # SQLite stat cache exception: stock SQLite VFS needs the database/sidecar pathname. Main open uses NOFOLLOW; held parent and main-file identity are checked after open (including SQLite HAS_MOVED). Only a cooperative private control namespace is assumed; not protection against hostile concurrent substitution or ABA.
 wheat-client/src/stat_cache.rs	connect	Connection::open_with_flags( parent.join(STAT_CACHE_FILE), OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW, )
 # Metadata from an already-open file handle; no fresh Path resolution.

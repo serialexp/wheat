@@ -61,6 +61,14 @@ check. Five classes are documentable limits and one is not applicable.
 | N7 | Not applicable to the current held publication path | closed · `2cb2647` | **Clone and platform-specific copy APIs.** Any future `clonefile`, `copyfile` or accelerated copy must preserve the existing source identity, destination exclusivity, error and durability contract. The audited store-copy path uses a byte stream and has no explicit dependency on those APIs. An APFS clone by itself supplies neither the persistence guarantee nor the metadata policy. See `crates/wheat-store/src/repository_directory.rs:255`. |
 | N8 | Gate | open · `2cb2647` | **Descriptor exhaustion and bounded work.** Descriptor use must stay bounded with depth, width, concurrency and helper processes, and exhaustion or short directory reads must propagate as errors. Native evidence already covers 600-commit import at 256 descriptors and deep bundle import at 64. The stage walker is bounded and the vendored ODB has typed-error coverage. Extend the contract to status, materialization, repack, recovery, SQLite sidecars and Git child startup with inherited descriptors already in use. Assert results and maximum opens instead of elapsed time. Also check path-length and entry-count ceilings with large directories and foreign entries. See `crates/wheat-store/src/durability.rs:81`, `docs/private-store-trace.md:279` and `crates/wheat-store/tests/network_import.rs:1052`. |
 
+## Candidate progress (gate not closed)
+
+| Classes | Covered transitions | Focused evidence and pending scope |
+| --- | --- | --- |
+| D1, D2, D4, D5, D8 | Prepared metadata, logical heads/receipts, and workspace intent before a head CAS | `016ad56`, `26f86fd`, `37f2ca0`: both APFS layouts and Linux; label move also checks separate-volume order. Enclosing setup links and aggregate operation coverage are pending. |
+| D1, D4–D6, D8 | Materialization journal and target retry; registry publish, equality and removal | `6db6e0b`, `0a1b0d0`: both APFS layouts and Linux; child-ancestor replay and detachment are separate open rows. |
+| D1, D4–D6, D8 | Rewrite intent publication and retirement (inventory A10/A11) | Red `4c6c5af0203a`; Linux `5300f7071abc` and APFS `4a91351682d8`. Returned directory/device cuts exercise both ends and retry of a visible retirement. Whole-operation native replay and compound-error coverage remain open. |
+
 ## Evidence required to close the gate
 
 1. **Keep an operation inventory, with a test or a stated exception for every
