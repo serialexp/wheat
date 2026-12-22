@@ -19,6 +19,8 @@ mod journal;
 mod lfs;
 #[path = "../push.rs"]
 mod push;
+#[path = "../sqlite_version.rs"]
+mod sqlite_version;
 #[path = "../staged_import.rs"]
 mod staged_import;
 #[path = "../submodule.rs"]

@@ -17,7 +17,7 @@ imara-diff = { workspace = true }
 libc = { workspace = true }
 lru = "0.12"
 object_store = { version = "0.14.1", features = ["aws"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }

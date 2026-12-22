@@ -11,7 +11,7 @@ gix = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 lru = "0.12"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
