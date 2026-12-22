@@ -588,7 +588,6 @@ wheat-store/src/packed/catalog.rs	remove_unreachable_segments	entry.file_type()?
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	remove_unreachable_segments	File::open(entry.path())
 wheat-store/src/packed/catalog.rs	remove_unreachable_segments	fs::remove_file(entry.path())
-wheat-store/src/packed/catalog.rs	remove_superseded_catalog	fs::remove_file(path)
 wheat-store/src/packed/catalog.rs	read_catalog_head	fs::read(path)
 wheat-store/src/packed/catalog.rs	read_catalog_bytes	fs::read(path)
 wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::read_dir(directory)

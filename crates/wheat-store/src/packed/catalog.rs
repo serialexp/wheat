@@ -551,6 +551,29 @@ mod session_tests {
         assert_eq!(fs::read(unrelated).unwrap(), encoded);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn superseded_catalog_cleanup_stays_in_the_held_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open(scratch.path(), false).unwrap();
+        let catalogs = root
+            .create_directory(OsStr::new(CATALOGS_DIRECTORY))
+            .unwrap();
+        let digest =
+            publish_catalog_bytes(&root, &catalogs, 0, b"snapshot", Durability::Deferred).unwrap();
+        let path = scratch.path().join(CATALOGS_DIRECTORY);
+        let displaced = scratch.path().join("displaced");
+        fs::rename(&path, &displaced).unwrap();
+        fs::create_dir(&path).unwrap();
+        let name = catalog_snapshot_name(0, &digest);
+        fs::write(path.join(&name), b"unrelated").unwrap();
+
+        remove_superseded_catalog(&catalogs, Some((0, digest)), Durability::Durable).unwrap();
+        assert!(!displaced.join(&name).exists());
+        assert_eq!(fs::read(path.join(&name)).unwrap(), b"unrelated");
+        remove_superseded_catalog(&catalogs, Some((0, digest)), Durability::Durable).unwrap();
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -1553,7 +1576,7 @@ impl PackedCatalog {
             segment: finalized.id.0,
             stored_length: finalized.metadata.total_length,
         })?;
-        remove_superseded_catalog(&self.catalogs, superseded, self.durability)?;
+        remove_superseded_catalog(&self.held_catalogs, superseded, self.durability)?;
         self.poisoned = false;
         Ok(())
     }
@@ -1969,7 +1992,7 @@ impl PackedCatalog {
             fail_during_retirement,
         )?;
         self.index_active_and_checkpoint()?;
-        remove_superseded_catalog(&self.catalogs, superseded, self.durability)?;
+        remove_superseded_catalog(&self.held_catalogs, superseded, self.durability)?;
         self.poisoned = false;
         Ok(())
     }
@@ -3391,20 +3414,15 @@ fn write_checkpoint(
 /// only after the new head is durable; a crash before this point leaves the
 /// old snapshot for open-time cleanup of unreachable publications.
 fn remove_superseded_catalog(
-    catalogs: &Path,
+    catalogs: &PrivateDirectory,
     superseded: CatalogHead,
     durability: Durability,
 ) -> Result<(), CatalogError> {
     let Some((generation, digest)) = superseded else {
         return Ok(());
     };
-    let path = catalogs.join(format!("{}-{}{}", generation, hex(&digest), CATALOG_SUFFIX));
-    match fs::remove_file(path) {
-        Ok(()) => durability.sync_directory(catalogs)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    let name = catalog_snapshot_name(generation, &digest);
+    remove_durable_file(catalogs, OsStr::new(&name), durability)
 }
 
 fn publish_physical_snapshot(
