@@ -19,6 +19,8 @@ use wheat_core::{
     encode_workspace_pin,
 };
 
+use wheat_store::PublicationBarrier;
+
 use crate::{sys, workspace_metadata::WorkspaceMetadata};
 
 const REGISTRY_DIRECTORY: &str = "workspaces";
@@ -316,10 +318,10 @@ impl WorkspaceRegistry {
         pin.validate(self.store_id, pin.workspace_id)?;
         let lock = self.lock()?;
         let directory = self.ensure_registry_directory(&lock.store)?;
-        self.publish_pin(&directory, pin)
+        self.publish_pin(&lock.store, &directory, pin)
     }
 
-    fn publish_pin(&self, directory: &File, pin: &WorkspacePin) -> Result<()> {
+    fn publish_pin(&self, store: &File, directory: &File, pin: &WorkspacePin) -> Result<()> {
         let name = document_name(pin.workspace_id);
         let previous = match self.open_pin(directory, &name) {
             Ok(file) => Some(file),
@@ -343,9 +345,8 @@ impl WorkspaceRegistry {
                 );
             }
             if existing == *pin {
-                // Most commands publish the pin they read. Syncing the directory
-                // still makes an earlier rename durable if its sync was cut off.
-                sys::sync_directory(directory)?;
+                let barrier = PublicationBarrier::new("client.workspace-pin.observed", file)?;
+                Self::settle_pin(barrier, store, directory)?;
                 return Ok(());
             }
         }
@@ -364,9 +365,21 @@ impl WorkspaceRegistry {
         temporary.file.write_all(&bytes)?;
         temporary.file.sync_all()?;
         temporary
-            .persist(&name, previous.as_ref())
-            .with_context(|| format!("publish workspace pin {}", self.pin_path(&name).display()))?;
-        sys::sync_directory(directory)?;
+            .publish(store, &name, previous.as_ref())
+            .with_context(|| format!("publish workspace pin {}", self.pin_path(&name).display()))
+    }
+
+    fn settle_pin(
+        barrier: PublicationBarrier<'_>,
+        store: &File,
+        directory: &File,
+    ) -> io::Result<()> {
+        // A visible registry directory is not proof its enclosing link survived
+        // a previous failed publication. Replay both syncs on an unchanged pin.
+        barrier.check_directory(store)?;
+        barrier.sync_directory(directory)?;
+        barrier.sync_directory(store)?;
+        barrier.finish()?.acknowledge();
         Ok(())
     }
 
@@ -407,9 +420,13 @@ impl WorkspaceRegistry {
             "workspace pin changed before removal: {}",
             self.pin_path(&name).display()
         );
+        let barrier = PublicationBarrier::new("client.workspace-pin.remove", &file)?;
+        barrier.check_directory(directory)?;
         sys::remove_file_at(directory, &name)
             .with_context(|| format!("remove workspace pin {}", self.pin_path(&name).display()))?;
-        sys::sync_directory(directory)?;
+        barrier.mutated();
+        barrier.sync_directory(directory)?;
+        barrier.finish()?.acknowledge();
         Ok(())
     }
 
@@ -520,7 +537,7 @@ impl WorkspaceRegistry {
 
     fn ensure_registry_directory(&self, store: &File) -> Result<File> {
         match sys::make_directory_at(store, REGISTRY_DIRECTORY, 0o777) {
-            Ok(()) => sys::sync_directory(store)?,
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -584,7 +601,24 @@ impl<'a> TemporaryPin<'a> {
         })
     }
 
-    fn persist(mut self, destination: &str, previous: Option<&File>) -> io::Result<()> {
+    fn publish(
+        mut self,
+        store: &File,
+        destination: &str,
+        previous: Option<&File>,
+    ) -> io::Result<()> {
+        // Borrow the file field independently from the cleanup flag. Keep the
+        // renamed inode alive through the entire durability phase.
+        let barrier = PublicationBarrier::new("client.workspace-pin.publish", &self.file)?;
+        barrier.check_directory(self.directory)?;
+        barrier.check_directory(store)?;
+        self.rename(destination, previous)?;
+        self.pending = false;
+        barrier.mutated();
+        WorkspaceRegistry::settle_pin(barrier, store, self.directory)
+    }
+
+    fn rename(&self, destination: &str, previous: Option<&File>) -> io::Result<()> {
         let mode = if let Some(previous) = previous {
             if !named_file_is_current(self.directory, destination, previous)? {
                 return Err(io::Error::other("workspace pin changed before publication"));
@@ -602,9 +636,7 @@ impl<'a> TemporaryPin<'a> {
             self.directory,
             destination,
             mode,
-        )?;
-        self.pending = false;
-        Ok(())
+        )
     }
 }
 
@@ -714,6 +746,43 @@ mod tests {
         let store_id = Uuid::now_v7();
         let registry = WorkspaceRegistry::new(root.path(), store_id).unwrap();
         (root, registry, store_id)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn registry_publication_retries_directory_and_device_failures() {
+        use wheat_store::publication_fault::capture;
+
+        let dir_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+        let expected = [dir_sync, dir_sync, "durability.device-flush"];
+        for cut in 0..expected.len() {
+            let (_root, registry, store) = registry();
+            let pin = pin(store, Uuid::now_v7(), 1);
+            let (published, sites) = capture(Some(cut), || registry.publish(&pin));
+            published.unwrap_err();
+            assert_eq!(sites, expected[..=cut]);
+            assert_eq!(registry.read(pin.workspace_id).unwrap(), pin);
+            let (replayed, sites) = capture(None, || registry.publish(&pin));
+            replayed.unwrap();
+            assert_eq!(sites, expected);
+        }
+        for cut in 0..2 {
+            let (_root, registry, store) = registry();
+            let pin = pin(store, Uuid::now_v7(), 1);
+            registry.publish(&pin).unwrap();
+            let remove = || registry.remove(pin.workspace_id, pin.registration_token);
+            let (result, sites) = capture(Some(cut), remove);
+            result.unwrap_err();
+            assert_eq!(sites, [dir_sync, "durability.device-flush"][..=cut]);
+            assert!(
+                remove().is_err(),
+                "absence is not an authenticated removal receipt"
+            );
+        }
     }
 
     #[test]
@@ -906,7 +975,9 @@ mod tests {
 
         let mut changed = first.clone();
         changed.stable.basis = view(9);
-        registry.publish_pin(&directory, &changed).unwrap();
+        registry
+            .publish_pin(&lock.store, &directory, &changed)
+            .unwrap();
         assert_eq!(
             fs::read(moved.join(&name)).unwrap(),
             changed.encode().unwrap()
@@ -943,7 +1014,10 @@ mod tests {
         fs::write(moved.join(&destination), b"already published").unwrap();
 
         assert_eq!(
-            temporary.persist(&destination, None).unwrap_err().kind(),
+            temporary
+                .publish(&lock.store, &destination, None)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
         assert!(!moved.join(&name).exists());
@@ -966,7 +1040,9 @@ mod tests {
         fs::write(&name, b"replacement temporary").unwrap();
         let destination = document_name(Uuid::now_v7());
 
-        let error = temporary.persist(&destination, None).unwrap_err();
+        let error = temporary
+            .publish(&lock.store, &destination, None)
+            .unwrap_err();
         assert!(error.to_string().contains("temporary file changed"));
         assert!(!path.join(destination).exists());
         assert_eq!(fs::read(name).unwrap(), b"replacement temporary");
