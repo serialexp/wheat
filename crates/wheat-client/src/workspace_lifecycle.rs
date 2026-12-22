@@ -6,6 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
+use wheat_store::PublicationBarrier;
 
 use crate::{
     discovery::{canonical_store_path, discover_workspace},
@@ -462,6 +463,10 @@ fn remove_control_directory(root: &fs::File, control: &fs::File) -> Result<()> {
         Ok(())
     };
     verify()?;
+    let witness = sys::open_file_at(control, WORKSPACE_METADATA_FILE, sys::OpenFile::READ)?;
+    let barrier = PublicationBarrier::new("client.workspace.detach", &witness)?;
+    barrier.check_directory(root)?;
+    barrier.check_directory(control)?;
     for name in crate::stat_cache::cache_entries() {
         unlink_control_entry(control, name, false)?;
     }
@@ -472,8 +477,13 @@ fn remove_control_directory(root: &fs::File, control: &fs::File) -> Result<()> {
     // final name in the held parent; the workspace lock excludes other Wheat
     // writers, not an unrelated process racing this final name lookup.
     verify()?;
+    // Keep the metadata inode open across unlink. Until the local namespace
+    // barrier completes, the caller must leave the independently stored pin.
+    barrier.mutated();
+    barrier.sync_directory(control)?;
     sys::remove_directory_at(root, ".wheat")?;
-    sys::sync_directory(root)?;
+    barrier.sync_directory(root)?;
+    barrier.finish()?.acknowledge();
     Ok(())
 }
 
@@ -511,6 +521,35 @@ pub fn initialize_workspace_directory(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn detachment_reports_a_failed_terminal_barrier_after_removing_control() {
+        use wheat_store::publication_fault::capture;
+
+        let dir_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+        let expected = [dir_sync, dir_sync, "durability.device-flush"];
+        for cut in 0..expected.len() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = sys::open_directory(tmp.path()).unwrap();
+            fs::create_dir(tmp.path().join(".wheat")).unwrap();
+            fs::write(
+                tmp.path().join(".wheat").join(WORKSPACE_METADATA_FILE),
+                b"metadata",
+            )
+            .unwrap();
+            fs::write(tmp.path().join("payload"), b"keep").unwrap();
+            let control = sys::open_directory_at(&root, ".wheat").unwrap();
+            let (result, sites) = capture(Some(cut), || remove_control_directory(&root, &control));
+            result.unwrap_err();
+            assert_eq!(sites, expected[..=cut]);
+            assert_eq!(fs::read(tmp.path().join("payload")).unwrap(), b"keep");
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

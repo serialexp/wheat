@@ -68,6 +68,7 @@ check. Five classes are documentable limits and one is not applicable.
 | D1, D2, D4, D5, D8 | Prepared metadata, logical heads/receipts, and workspace intent before a head CAS | `016ad56`, `26f86fd`, `37f2ca0`: both APFS layouts and Linux; label move also checks separate-volume order. Enclosing setup links and aggregate operation coverage are pending. |
 | D1, D4–D6, D8 | Materialization journal and target retry; registry publish, equality and removal | `6db6e0b`, `0a1b0d0`: both APFS layouts and Linux; child-ancestor replay and detachment are separate open rows. |
 | D1, D4–D6, D8 | Rewrite intent publication and retirement (inventory A10/A11) | Red `4c6c5af0203a`; Linux `5300f7071abc` and APFS `4a91351682d8`. Returned directory/device cuts exercise both ends and retry of a visible retirement. Whole-operation native replay and compound-error coverage remain open. |
+| D2, D6, D8 | Workspace detachment before independent registry pin removal (A09/N16) | Red `2d08732ac978`; Linux `9a2621ac88f3` and APFS `668a08e23a30`, 9/9 each. Any local barrier failure prevents pin removal; an uncertain detachment may conservatively leave a stale pin. |
 
 ## Evidence required to close the gate
 
