@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use wheat_store::PublicationStore;
 
 use crate::{
     local::LocalRepository, materialization::WorkspaceLock, workspace_metadata::WorkspaceMetadata,
@@ -16,9 +15,9 @@ pub fn recover(
     let Some(pending) = metadata.pending_repository_operation.clone() else {
         return Ok(());
     };
-    let head = repository.heads.read()?;
-    let expected: wheat_store::RepositoryHead = pending.expected_head.into();
-    let proposed: wheat_store::RepositoryHead = pending.proposed_head.into();
+    let expected = pending.expected_head.into();
+    let proposed = pending.proposed_head.into();
+    let head = repository.heads.read_for_recovery(expected, proposed)?;
     if head == proposed {
         metadata.complete_repository_operation();
     } else {

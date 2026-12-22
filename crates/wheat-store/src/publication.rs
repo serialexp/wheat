@@ -200,6 +200,24 @@ impl LocalPublicationStore {
         Ok((RepositoryHead::of(&record), record.receipts))
     }
 
+    /// Reads the head to resolve a pending local operation. Only the two
+    /// recorded candidates can authorize settlement, so a different head is
+    /// returned for diagnostics without acknowledging it.
+    pub fn read_for_recovery(
+        &self,
+        expected: RepositoryHead,
+        proposed: RepositoryHead,
+    ) -> Result<RepositoryHead, PublicationError> {
+        self.with_lock(|directory| {
+            let (record, file) = self.open_record_unlocked(directory)?;
+            let head = RepositoryHead::of(&record);
+            if head == expected || head == proposed {
+                self.settle_observed_record(directory, &file)?;
+            }
+            Ok(head)
+        })
+    }
+
     /// Reads the current head and receipts for a potential replay. Only a hit
     /// can acknowledge an existing publication, so settle its record under the
     /// same lock, through the inode that supplied the receipt. A miss is read-only.

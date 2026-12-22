@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wheat_store::{PublicationStore, RepositoryHead};
+use wheat_store::RepositoryHead;
 
 use crate::{
     local::LocalRepository,
@@ -225,9 +225,9 @@ fn recover_transaction(
     repository: &LocalRepository,
     transaction: &Transaction,
 ) -> Result<()> {
-    let head = repository.heads.read()?;
     let expected: RepositoryHead = transaction.expected_head.into();
     let proposed: RepositoryHead = transaction.proposed_head.into();
+    let head = repository.heads.read_for_recovery(expected, proposed)?;
     let use_new = if head == expected {
         false
     } else if head == proposed {
@@ -567,6 +567,7 @@ impl<'a> RewriteGuard<'a> {
 mod tests {
     use super::*;
     use wheat_core::{RepositoryEnvelopeId, TreeId, ViewId};
+    use wheat_store::PublicationStore;
 
     fn transaction_path(store_root: &Path) -> PathBuf {
         store_root.join(TRANSACTION_FILE)
@@ -639,6 +640,29 @@ mod tests {
                     .heads
                     .compare_and_advance(repository.heads.read().unwrap(), proposed)
                     .unwrap();
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let parent_sync = if cfg!(target_os = "macos") {
+                    "durability.fsync"
+                } else {
+                    "durability.directory-sync"
+                };
+                // No workspace writes or evidence retirement may start until the
+                // selected side's observed head crosses both barriers.
+                for (cut, site) in [parent_sync, "durability.device-flush"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (result, sites) =
+                        wheat_store::publication_fault::capture(Some(cut), || {
+                            recover_locked(&store_root, &repository, &guard)
+                        });
+                    result.unwrap_err();
+                    assert_eq!(sites.get(cut), Some(&site), "{sites:?}");
+                    assert_eq!(WorkspaceMetadata::read(&workspace_root).unwrap(), old);
+                    assert!(transaction_path(&store_root).is_file());
+                }
             }
             recover_locked(&store_root, &repository, &guard).unwrap();
             assert_eq!(

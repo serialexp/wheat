@@ -21,10 +21,14 @@ struct Local {
 impl Local {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        Self::with_workspace(root, workspace)
+    }
+
+    fn with_workspace(root: tempfile::TempDir, workspace: PathBuf) -> Self {
         let config = root.path().join("config");
         write_config(&config);
         let stores = root.path().join("stores");
-        let workspace = root.path().join("workspace");
         ok(
             root.path(),
             &stores,
@@ -221,6 +225,76 @@ fn without_a_workspace_the_view_is_required() {
     );
     assert_eq!(moved["rebound"], false, "{moved}");
     assert_eq!(local.label_view("main"), frontier);
+}
+
+#[test]
+fn label_move_persists_workspace_intent_before_head_on_another_volume() {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    let other = std::env::var_os("WHEAT_TEST_OTHER_VOLUME");
+    #[cfg(target_os = "linux")]
+    let other = other.or_else(|| Some("/dev/shm".into()));
+    let Some(other) = other else { return };
+    let store_root = tempfile::tempdir().unwrap();
+    let workspace_root = tempfile::tempdir_in(other).unwrap();
+    let store_device = store_root.path().metadata().unwrap().dev();
+    let workspace_device = workspace_root.path().metadata().unwrap().dev();
+    assert_ne!(store_device, workspace_device);
+    let local = Local::with_workspace(store_root, workspace_root.path().join("workspace"));
+    let frontier = local.change("a.txt");
+    let evidence = local
+        ._root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("publication-evidence");
+    fs::create_dir(&evidence).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_wheat"))
+        .current_dir(&local.workspace)
+        .args(["label", "move", "main"])
+        .env("WHEAT_STORE_HOME", &local.stores)
+        .env("XDG_CONFIG_HOME", &local.config)
+        .env("WHEAT_PUBLICATION_TEST_TRACE_DIR", &evidence)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(local.label_view("main"), frontier);
+    let counts = crate::publication_order::check_capture(&evidence).unwrap();
+    assert_eq!(counts.get("client.workspace-metadata.replace"), Some(&2));
+    assert_eq!(counts.get("store.repository-head.replace"), Some(&1));
+    let mut files = fs::read_dir(&evidence).unwrap();
+    let trace = fs::read_to_string(files.next().unwrap().unwrap().path()).unwrap();
+    assert!(
+        files.next().is_none(),
+        "expected only the label move's trace"
+    );
+    let workspace = "client.workspace-metadata.replace";
+    let store = "store.repository-head.replace";
+    let events: Vec<_> = trace
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').skip(1);
+            let (site, phase, device) = (fields.next()?, fields.next()?, fields.next()?);
+            (site == workspace || site == store)
+                .then(|| (site, phase, device.parse::<u64>().unwrap()))
+        })
+        .filter(|(site, phase, _)| {
+            *phase == "acknowledgement" || (*site == store && *phase == "mutation")
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (workspace, "acknowledgement", workspace_device),
+            (store, "mutation", store_device),
+            (store, "acknowledgement", store_device),
+            (workspace, "acknowledgement", workspace_device),
+        ]
+    );
 }
 
 #[test]
