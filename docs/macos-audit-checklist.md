@@ -73,6 +73,8 @@ check. Five classes are documentable limits and one is not applicable.
 | D1, D2, D5, D6, D8 | Loose-content leaf and successful packed batch settlement (A28/N18 and part of A45) | Red `3fa97198aab1`; 36/36 in Linux `0fb091112b53` and each APFS layout `5b06a86af069`. Failed terminal seal leaves pending rows; same-boot adoption flushes once, and reopen reconciles them. EEXIST race, manifest dependencies, failed/removal settlement volume proof and D7 remain open. |
 | D2, D5, D6, D8 | Packed loose reconciliation and retirement (A46/N48/N49) | Wrong-volume regression red on APFS; green 9/9 per APFS layout and Linux `f486b9ce53e2`. Root, kind root and every visited shard must match the held lock witness before pending rows are settled. This is the post-namespace boundary, not D7’s pre-mutation SQLite commit. |
 
+| D1, D2, D5, D8 | Local and global config replacement (A12/A13/N04) | The CLI promises durable atomic replacement in both scopes, including same-volume enclosing links at the global path. Post-rename sync errors can leave the new bytes visible; direct editor writes are outside the guarantee. Linux `ae73e97f2363` regression passes; APFS `c325548b8d2b` passed 7/7 on each layout. |
+
 ## Evidence required to close the gate
 
 1. **Keep an operation inventory, with a test or a stated exception for every

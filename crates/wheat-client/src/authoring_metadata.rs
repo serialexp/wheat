@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +11,10 @@ use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use wheat_core::{Actor, ChangeMetadata, RevisionMetadata, Timestamp};
 
-use crate::sys::{self, Creation, OpenFile, Rename, verified_path::single_link};
+use crate::{
+    sys::{self, OpenFile, Rename, verified_path::single_link},
+    workspace_metadata::PreparedMetadata,
+};
 
 const CONFIG_FORMAT: &str = "wheat-config";
 const CONFIG_VERSION: u32 = 2;
@@ -482,45 +485,33 @@ fn config_bytes(config: &Config) -> Result<Vec<u8>> {
 }
 
 fn write_config_at(directory: &fs::File, config: &Config) -> Result<()> {
-    let bytes = config_bytes(config)?;
-    let name = format!(".config-{}.tmp", uuid::Uuid::new_v4());
-    let mut temporary = sys::open_file_at(
-        directory,
-        &name,
-        OpenFile {
-            read: false,
-            write: true,
-            append: false,
-            creation: Creation::New,
-            mode: 0o600,
-        },
-    )?;
-    let publish = (|| -> io::Result<()> {
-        temporary.write_all(&bytes)?;
-        temporary.sync_all()?;
-        sys::rename_at(directory, &name, directory, "config.json", Rename::Replace)
-    })();
-    if let Err(error) = publish {
-        let _ = sys::remove_file_at(directory, &name);
-        return Err(error).context("publish Wheat store config.json");
-    }
-    sys::sync_directory(directory)?;
+    PreparedMetadata::new(
+        directory.try_clone()?,
+        "config.json",
+        &config_bytes(config)?,
+    )?
+    .publish(Rename::Replace, "client.store-config.replace")?;
     Ok(())
 }
 
 fn write_config(path: &Path, config: &Config) -> Result<()> {
     let parent = path.parent().context("Wheat config path has no parent")?;
+    // The user chooses the global config location. Preserve traversal of system
+    // aliases at this boundary, then hold the resolved directory for publication.
     fs::create_dir_all(parent)
         .with_context(|| format!("create Wheat config directory {}", parent.display()))?;
-    let bytes = config_bytes(config)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("publish Wheat config {}", path.display()))?;
-    crate::sys::sync_directory(&fs::File::open(parent)?)?;
+    let directory = fs::File::open(parent)?;
+    PreparedMetadata::new(
+        directory.try_clone()?,
+        "config.json",
+        &config_bytes(config)?,
+    )?
+    .publish_with_parent(
+        Rename::Replace,
+        "client.user-config.replace",
+        Some(&directory),
+    )
+    .with_context(|| format!("publish Wheat config {}", path.display()))?;
     Ok(())
 }
 
@@ -556,6 +547,61 @@ pub fn display_timestamp(value: Timestamp) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn config_replacement_reports_terminal_barrier_errors_on_both_scopes() {
+        use wheat_store::publication_fault::capture;
+
+        for global in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("settings").join("wheat");
+            let path = parent.join("config.json");
+            if !global {
+                fs::create_dir_all(&parent).unwrap();
+            }
+            let write = |config: &Config| {
+                if global {
+                    write_config(&path, config)
+                } else {
+                    write_config_at(&sys::open_directory(&parent).unwrap(), config)
+                }
+            };
+            let (first, setup_sites) = capture(None, || write(&Config::default()));
+            first.unwrap();
+            assert!(path.is_file());
+            if global {
+                let dir_sync = if cfg!(target_os = "macos") {
+                    "durability.fsync"
+                } else {
+                    "durability.directory-sync"
+                };
+                assert!(setup_sites.iter().filter(|site| **site == dir_sync).count() >= 3);
+            }
+            let mut replacement = Config::default();
+            replacement.actor.name = Some("Test Actor".into());
+            let (result, sites) = capture(None, || write(&replacement));
+            result.unwrap();
+            assert_eq!(sites.last(), Some(&"durability.device-flush"));
+            for cut in 0..sites.len() {
+                write(&Config::default()).unwrap();
+                let (result, reached) = capture(Some(cut), || write(&replacement));
+                let error = result.unwrap_err();
+                assert_eq!(&reached[..=cut], &sites[..=cut]);
+                let publish_cut = sites
+                    .iter()
+                    .position(|site| *site == "client.prepared-metadata.rename")
+                    .unwrap();
+                let observed = read_optional(&path).unwrap().unwrap().actor.name;
+                if cut <= publish_cut {
+                    assert_eq!(observed, None, "{error:#}");
+                } else {
+                    assert_eq!(observed, replacement.actor.name, "{error:#}");
+                }
+            }
+            write(&replacement).unwrap();
+        }
+    }
 
     #[test]
     fn message_first_line_is_the_title() {

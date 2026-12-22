@@ -492,7 +492,7 @@ impl PreparedMetadata {
         self.publish_with_parent(how, site, None)
     }
 
-    fn publish_with_parent(
+    pub(crate) fn publish_with_parent(
         mut self,
         how: Rename,
         site: &'static str,

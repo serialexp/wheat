@@ -1,10 +1,10 @@
 # Wheat Phase 2 — Local Tooling Design
 
-Status: partial — Phase 0 discovery and Phase 1 ignore-aware status landed; the
-extended configuration, `--exclude`, `add --all` follow-ups, hooks, and remotes
-are outstanding
+Status: partial — Phase 0 discovery, durable `config set`, and Phase 1
+ignore-aware status landed; parts of extended configuration, `--exclude`,
+`add --all` follow-ups, hooks, and remotes are outstanding
 Owner: bart
-Last updated: 2026-09-25
+Last updated: 2026-12-21
 
 ## Implementation status
 
@@ -60,6 +60,9 @@ land; move whole sections to "done" once everything inside them is checked.
   excludes new untracked files. (Tests in
   `crates/wheat-cli/tests/workspace_add_all.rs`.) The `--include-untracked` flag
   and the pre-mutation capture plan are outstanding below.
+
+- [x] **Phase 0 — durable `wheat config set`.** Atomically replace the local
+  or global file and finish its durability barrier before reporting success.
 
 ### Outstanding
 
@@ -197,7 +200,11 @@ The Phase 1 CLI already has:
   `${XDG_CONFIG_HOME:-~/.config}/wheat/config.json`.
 - **Precedence:** repository values replace user values per key.
 - **Mutation:** `wheat config set [--global] <key> <value>` writes one typed key
-  atomically.
+  by atomically replacing the selected file. Success means the replacement is
+  durable, including same-volume enclosing links at the global path. A sync
+  failure after the rename can still leave the new file visible; repeating the
+  command performs a new durable replacement. Direct edits to `config.json`
+  made outside Wheat are not covered by this guarantee.
 
 ### Extended keys
 
