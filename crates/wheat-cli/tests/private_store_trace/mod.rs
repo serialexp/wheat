@@ -12,7 +12,6 @@ use wheat_store::RepositoriesDirectory;
 
 use crate::remote_support::{git, serve_repos_dir_configured, workspace_store, write_config};
 
-#[path = "private_store_trace/checker.rs"]
 mod checker;
 
 const WHEAT: &str = env!("CARGO_BIN_EXE_wheat");
