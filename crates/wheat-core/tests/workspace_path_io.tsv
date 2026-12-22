@@ -542,7 +542,7 @@ wheat-store/src/network_bundle.rs	copy_hashed	File::open(source)
 wheat-store/src/network_import.rs	copy_incoming	opened.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
 # Metadata on an already-open handle or reader; does not resolve a path.
-wheat-store/src/packed/active.rs	ActiveSegment::recover	file.metadata()
+wheat-store/src/packed/active.rs	ActiveSegment::recover_in	file.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
 wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	File::open(path)
 # Metadata on an already-open handle or reader; does not resolve a path.
@@ -574,10 +574,7 @@ wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	File::open(
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	recover_active	fs::remove_file(&active_path)
 wheat-store/src/packed/catalog.rs	active_was_sealed	File::open(&path)
-wheat-store/src/packed/catalog.rs	retire_active	fs::remove_file(&temporary_path)
-wheat-store/src/packed/catalog.rs	retire_active	fs::rename(&temporary_path, &active_path)
 # Other targets retain the existing pathname backend for the locator.
 wheat-store/src/packed/catalog.rs	validate_index_files	parent.join(LOCATOR_FILE).exists()
 # Stock SQLite VFS pathname handoff; on macOS/Linux the catalog lock, held-directory entry and identity checks, and SQLITE_OPEN_NOFOLLOW guard it. The directory must remain under cooperative control.

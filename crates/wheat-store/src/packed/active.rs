@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
 };
 
 use thiserror::Error;
@@ -311,7 +312,7 @@ struct Scanned {
 }
 
 pub(crate) struct ActiveSegment {
-    directory: PrivateDirectory,
+    directory: Arc<PrivateDirectory>,
     name: OsString,
     file: File,
     state: ActivePublishedState,
@@ -324,8 +325,17 @@ pub(crate) struct ActiveSegment {
 
 impl ActiveSegment {
     /// Creates a new, empty log whose state is at `generation`.
+    #[cfg(test)]
     pub(crate) fn create(path: impl AsRef<Path>, generation: u64) -> Result<Self, ActiveError> {
         let (directory, name) = segment_location(path.as_ref())?;
+        Self::create_in(directory, name, generation)
+    }
+
+    pub(super) fn create_in(
+        directory: Arc<PrivateDirectory>,
+        name: OsString,
+        generation: u64,
+    ) -> Result<Self, ActiveError> {
         let mut file = directory.create_read_write(&name)?;
         let header = encode_active_log_header(generation).map_err(SegmentError::from)?;
         file.write_all(&header)?;
@@ -340,7 +350,7 @@ impl ActiveSegment {
     }
 
     fn new(
-        directory: PrivateDirectory,
+        directory: Arc<PrivateDirectory>,
         name: OsString,
         file: File,
         state: ActivePublishedState,
@@ -367,8 +377,16 @@ impl ActiveSegment {
     /// Opens the log for appending at its newest verified frame and truncates the
     /// bytes of an append a crash interrupted. Returns whether it truncated any,
     /// which the caller makes durable with [`Self::sync`].
+    #[cfg(test)]
     pub(crate) fn recover(path: impl AsRef<Path>) -> Result<(Self, bool), ActiveError> {
         let (directory, name) = segment_location(path.as_ref())?;
+        Self::recover_in(directory, name)
+    }
+
+    pub(super) fn recover_in(
+        directory: Arc<PrivateDirectory>,
+        name: OsString,
+    ) -> Result<(Self, bool), ActiveError> {
         let mut file = directory.write_file(&name, false)?;
         let length = file.metadata()?.len();
         let Scanned { state, entries } = scan(&mut file, length)?;
@@ -645,10 +663,13 @@ impl ActiveSegment {
     }
 }
 
-fn segment_location(path: &Path) -> io::Result<(PrivateDirectory, OsString)> {
+fn segment_location(path: &Path) -> io::Result<(Arc<PrivateDirectory>, OsString)> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    Ok((PrivateDirectory::open(parent, false)?, name.to_owned()))
+    Ok((
+        Arc::new(PrivateDirectory::open(parent, false)?),
+        name.to_owned(),
+    ))
 }
 
 /// Reads the log's frames in order, verifying each one's chain digest and index.

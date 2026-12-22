@@ -333,7 +333,7 @@ pub(crate) struct PackedCatalog {
 
 /// Removes the session marker when the catalog that wrote it closes or drops.
 struct Session {
-    root: PrivateDirectory,
+    root: Arc<PrivateDirectory>,
     clean: bool,
 }
 
@@ -351,13 +351,44 @@ impl Session {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok((unclean, Self { root, clean: true }))
+        Ok((
+            unclean,
+            Self {
+                root: Arc::new(root),
+                clean: true,
+            },
+        ))
     }
 }
 
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn active_retirement_stays_with_the_locked_catalog_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("packed");
+        fs::create_dir(&root).unwrap();
+        let mut catalog = PackedCatalog::open(&root, Durability::Deferred).unwrap();
+        let displaced = scratch.path().join("displaced");
+        fs::rename(&root, &displaced).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(NEXT_ACTIVE_FILE), b"unrelated").unwrap();
+
+        retire_active(
+            &catalog.session.root,
+            &mut catalog.active,
+            Durability::Deferred,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join(NEXT_ACTIVE_FILE)).unwrap(), b"unrelated");
+        assert!(!root.join(ACTIVE_FILE).exists());
+        let active = ActiveSegment::open_read_only(displaced.join(ACTIVE_FILE)).unwrap();
+        assert_eq!(active.state().generation, 1);
+    }
 
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
@@ -751,13 +782,13 @@ impl PackedCatalog {
         };
         recover_repack_intent(&root, durable_head, durability)?;
         let authority = read_catalog_authority(&catalogs, durable_head)?;
-        let mut active = recover_active(&root, durability)?;
+        let mut active = recover_active(&session.root, durability)?;
         if active_was_sealed(&root, authority.as_ref(), &active)? {
             if ancestors_pending {
                 sync_created_ancestors(&root, durability)?;
                 ancestors_pending = false;
             }
-            retire_active(&root, &mut active, durability, false)?;
+            retire_active(&session.root, &mut active, durability, false)?;
         }
         remove_unpublished_bulk_files(&segments, durability)?;
         remove_temporary_files(&root, &segments, durability)?;
@@ -1762,7 +1793,7 @@ impl PackedCatalog {
         #[cfg(not(test))]
         let fail_during_retirement = false;
         retire_active(
-            &self.root,
+            &self.session.root,
             &mut self.active,
             self.durability,
             fail_during_retirement,
@@ -2640,9 +2671,12 @@ fn delta_layout(
 
 /// Opens the active segment at its newest verified frame, dropping an append a
 /// crash interrupted, or creates it.
-fn recover_active(root: &Path, durability: Durability) -> Result<ActiveSegment, CatalogError> {
-    let active_path = root.join(ACTIVE_FILE);
-    match ActiveSegment::recover(&active_path) {
+fn recover_active(
+    root: &Arc<PrivateDirectory>,
+    durability: Durability,
+) -> Result<ActiveSegment, CatalogError> {
+    let name = OsStr::new(ACTIVE_FILE);
+    match ActiveSegment::recover_in(Arc::clone(root), name.to_owned()) {
         Ok((active, torn)) => {
             if torn {
                 active.sync(durability)?;
@@ -2652,12 +2686,14 @@ fn recover_active(root: &Path, durability: Durability) -> Result<ActiveSegment, 
         Err(ActiveError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         // Only the first creation writes this path in place: retirement renames
         // a synced log over it. No append can have followed an unfinished header.
-        Err(ActiveError::Unwritten) => fs::remove_file(&active_path)?,
+        Err(ActiveError::Unwritten) => root.unlink(name)?,
         Err(error) => return Err(error.into()),
     }
-    let active = ActiveSegment::create(&active_path, 0)?;
+    let active = ActiveSegment::create_in(Arc::clone(root), name.to_owned(), 0)?;
     active.sync(durability)?;
-    durability.sync_directory(root)?;
+    if durability == Durability::Durable {
+        root.sync()?;
+    }
     Ok(active)
 }
 
@@ -2712,7 +2748,7 @@ fn active_was_sealed(
 /// The block-compressed replacement need not equal the active segment's byte
 /// identity; publication authenticated the replacement before this step.
 fn retire_active(
-    root: &Path,
+    root: &Arc<PrivateDirectory>,
     active: &mut ActiveSegment,
     durability: Durability,
     fail_before_rename: bool,
@@ -2722,23 +2758,26 @@ fn retire_active(
         .generation
         .checked_add(1)
         .ok_or(CatalogError::Corrupt("active generation overflow"))?;
-    let temporary_path = root.join(NEXT_ACTIVE_FILE);
-    match fs::remove_file(&temporary_path) {
+    let temporary = OsStr::new(NEXT_ACTIVE_FILE);
+    match root.unlink(temporary) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let mut replacement = ActiveSegment::create(&temporary_path, next_generation)?;
+    let mut replacement =
+        ActiveSegment::create_in(Arc::clone(root), temporary.to_owned(), next_generation)?;
     replacement.sync(durability)?;
     if fail_before_rename {
         return Err(CatalogError::Corrupt(
             "test failure during active retirement",
         ));
     }
-    let active_path = root.join(ACTIVE_FILE);
-    fs::rename(&temporary_path, &active_path)?;
-    replacement.renamed(OsStr::new(ACTIVE_FILE));
-    durability.sync_directory(root)?;
+    let name = OsStr::new(ACTIVE_FILE);
+    root.replace(temporary, name)?;
+    replacement.renamed(name);
+    if durability == Durability::Durable {
+        root.sync()?;
+    }
     *active = replacement;
     Ok(())
 }
