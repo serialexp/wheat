@@ -83,6 +83,15 @@ impl PackedCatalog {
         Ok(())
     }
 
+    pub(in crate::packed) fn loose_namespace_barrier(
+        &self,
+        site: &'static str,
+    ) -> std::io::Result<Option<crate::PublicationBarrier<'_>>> {
+        (self.durability == Durability::Durable)
+            .then(|| crate::PublicationBarrier::new(site, &self._lock))
+            .transpose()
+    }
+
     pub(in crate::packed) fn flush_loose_namespace(&self) -> std::io::Result<()> {
         if self.durability == Durability::Durable {
             // The callers have already synced the affected directories.

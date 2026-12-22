@@ -8,7 +8,7 @@ use std::{collections::HashSet, ffi::OsStr, io, path::Path, sync::Arc};
 
 use wheat_core::ContentId;
 
-use crate::{Durability, directory_fs::PrivateDirectory};
+use crate::{Durability, PublicationBarrier, directory_fs::PrivateDirectory};
 
 use super::catalog::{CatalogError, LooseKind, PackedCatalog};
 
@@ -92,7 +92,7 @@ impl LooseDirectories {
         &self,
         kind: LooseKind,
         ids: &[[u8; 32]],
-        recovery: Option<Durability>,
+        recovery: Option<&PublicationBarrier<'_>>,
         remove_temporaries: bool,
     ) -> io::Result<Vec<LooseLength>> {
         let mut lengths: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
@@ -123,10 +123,10 @@ impl LooseDirectories {
         kind: LooseKind,
         ids: &[[u8; 32]],
         target: Option<&PrivateDirectory>,
-        durability: Durability,
+        barrier: Option<&PublicationBarrier<'_>>,
     ) -> io::Result<(u64, u64)> {
         let (mut count, mut bytes) = (0, 0);
-        self.visit_shards(kind, ids, Some(durability), |_, prefix, shard, indices| {
+        self.visit_shards(kind, ids, barrier, |_, prefix, shard, indices| {
             let mut destination = None;
             let mut hex = [0; 62];
             for index in indices {
@@ -157,7 +157,7 @@ impl LooseDirectories {
         &self,
         kind: LooseKind,
         ids: &[[u8; 32]],
-        barrier: Option<Durability>,
+        barrier: Option<&PublicationBarrier<'_>>,
         mut visit: impl FnMut(
             u8,
             &OsStr,
@@ -168,14 +168,18 @@ impl LooseDirectories {
         let Some(first) = ids.first() else {
             return Ok(());
         };
-        let durable = barrier == Some(Durability::Durable);
+        if let Some(barrier) = barrier {
+            barrier.check_private_directory(&self.root)?;
+        }
         let Some(root) = self.open_kind(kind)? else {
-            if durable {
-                self.root.sync()?;
+            if let Some(barrier) = barrier {
+                barrier.sync_private_directory(&self.root)?;
             }
             return Ok(());
         };
-        let mut absent_shard = false;
+        if let Some(barrier) = barrier {
+            barrier.check_private_directory(&root)?;
+        }
         let mut shard = |prefix, indices: &mut dyn Iterator<Item = usize>| {
             let mut hex = [0; 2];
             let name = encode_name(&[prefix], &mut hex);
@@ -184,14 +188,15 @@ impl LooseDirectories {
             #[cfg(test)]
             SHARD_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
             if let Some(shard) = if_present(root.open_child(name))? {
+                if let Some(barrier) = barrier {
+                    barrier.check_private_directory(&shard)?;
+                }
                 visit(prefix, name, &shard, indices)?;
-                if durable {
+                if let Some(barrier) = barrier {
                     #[cfg(test)]
                     SHARD_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
-                    shard.sync()?;
+                    barrier.sync_private_directory(&shard)?;
                 }
-            } else {
-                absent_shard = true;
             }
             Ok::<_, io::Error>(())
         };
@@ -209,8 +214,10 @@ impl LooseDirectories {
                 }
             }
         }
-        if absent_shard && durable {
-            root.sync()?;
+        if let Some(barrier) = barrier {
+            // Replay previously visible enclosing links as well as shards.
+            barrier.sync_private_directory(&root)?;
+            barrier.sync_private_directory(&self.root)?;
         }
         Ok(())
     }
@@ -255,11 +262,19 @@ impl LooseDirectories {
         durability: Durability,
         remove_temporaries: bool,
     ) -> Result<(), CatalogError> {
-        let settled = self.measure(kind, ids, Some(durability), remove_temporaries)?;
-        if !settled.is_empty() {
-            catalog.flush_loose_namespace()?;
-            catalog.settle_loose(kind, &settled)?;
+        if ids.is_empty() {
+            return Ok(());
         }
+        let barrier = if durability == Durability::Durable {
+            catalog.loose_namespace_barrier("store.packed-loose.reconcile")?
+        } else {
+            None
+        };
+        let settled = self.measure(kind, ids, barrier.as_ref(), remove_temporaries)?;
+        if let Some(barrier) = barrier {
+            barrier.finish()?.acknowledge();
+        }
+        catalog.settle_loose(kind, &settled)?;
         Ok(())
     }
 }
@@ -539,11 +554,13 @@ mod tests {
             fs::write(&path, b"content").unwrap();
             ids.push(id);
         }
+        let file = fs::File::create(fixture.path().join("witness")).unwrap();
         for expected in [(4096, 4096 * 7), (0, 0)] {
+            let barrier = PublicationBarrier::new("test.loose-retirement", &file).unwrap();
             SHARD_WORK.with(|work| work.set((0, 0)));
             assert_eq!(
                 loose
-                    .retire(LooseKind::Content, &ids, None, Durability::Durable)
+                    .retire(LooseKind::Content, &ids, None, Some(&barrier))
                     .unwrap(),
                 expected
             );
@@ -556,6 +573,28 @@ mod tests {
                 .into_iter()
                 .all(|(_, size)| size.is_none())
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn durable_reconcile_refuses_a_witness_on_the_wrong_volume() {
+        let store = tempfile::tempdir().unwrap();
+        let foreign = std::env::var_os("WHEAT_TEST_OTHER_VOLUME");
+        #[cfg(target_os = "linux")]
+        let foreign = foreign.or_else(|| Some("/dev/shm".into()));
+        let Some(foreign) = foreign else { return };
+        let foreign = tempfile::tempdir_in(foreign).unwrap();
+        let loose = LooseDirectories::of(foreign.path()).unwrap();
+        let mut catalog =
+            PackedCatalog::open(store.path().join("packed"), Durability::Durable).unwrap();
+        // Bootstrap only, then leave a pending row naming an absent kind root.
+        loose.reconcile(&mut catalog, Durability::Durable).unwrap();
+        let id = [0x45; 32];
+        catalog
+            .intend_loose_writes(LooseKind::Content, &[id])
+            .unwrap();
+        assert!(loose.reconcile(&mut catalog, Durability::Durable).is_err());
+        assert_eq!(catalog.pending_loose().unwrap(), [(LooseKind::Content, id)]);
     }
 
     #[test]

@@ -280,6 +280,7 @@ impl CollectableStructure for PackedObjectStore {
             let holder = retired
                 .loose
                 .insert(RetiredLoose::create(&self.engine.loose.root)?);
+            let barrier = catalog.loose_namespace_barrier("store.packed-loose-object.sweep")?;
             (
                 report.loose_objects_retired,
                 report.loose_object_bytes_retired,
@@ -287,8 +288,9 @@ impl CollectableStructure for PackedObjectStore {
                 LooseKind::Object,
                 &recorded,
                 Some(&holder.directory),
-                self.engine.durability,
+                barrier.as_ref(),
             )?;
+            super::finish_loose_retirement(barrier, &recorded)?;
             settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
                 .map_err(object_catalog_error)?;
             Ok(report)

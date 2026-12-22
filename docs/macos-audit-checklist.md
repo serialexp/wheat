@@ -71,6 +71,7 @@ check. Five classes are documentable limits and one is not applicable.
 | D2, D6, D8 | Workspace detachment before independent registry pin removal (A09/N16) | Red `2d08732ac978`; Linux `9a2621ac88f3` and APFS `668a08e23a30`, 9/9 each. Any local barrier failure prevents pin removal; an uncertain detachment may conservatively leave a stale pin. |
 | D1, D2, D5, D8 | First workspace and owned store root enclosing links (N01/N02) | Red `f1f0f1facb28`; 26/26 in Linux `81d3ad0ffda9` and both APFS layouts `808bd1d3f35c`. Held same-volume walk covers visible but previously unsynced setup links; separately placed workspace and store retain independent witnesses. |
 | D1, D2, D5, D6, D8 | Loose-content leaf and successful packed batch settlement (A28/N18 and part of A45) | Red `3fa97198aab1`; 36/36 in Linux `0fb091112b53` and each APFS layout `5b06a86af069`. Failed terminal seal leaves pending rows; same-boot adoption flushes once, and reopen reconciles them. EEXIST race, manifest dependencies, failed/removal settlement volume proof and D7 remain open. |
+| D2, D5, D6, D8 | Packed loose reconciliation and retirement (A46/N48/N49) | Wrong-volume regression red on APFS; green 9/9 per APFS layout and Linux `f486b9ce53e2`. Root, kind root and every visited shard must match the held lock witness before pending rows are settled. This is the post-namespace boundary, not D7’s pre-mutation SQLite commit. |
 
 ## Evidence required to close the gate
 

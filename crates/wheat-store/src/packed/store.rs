@@ -886,9 +886,11 @@ impl PackedObjectStore {
         let recorded = catalog
             .intend_loose_removals(LooseKind::Object, &report.absorbed_loose)
             .map_err(repack_catalog_error)?;
+        let barrier = catalog.loose_namespace_barrier("store.packed-loose-object.retire")?;
         self.engine
             .loose
-            .retire(LooseKind::Object, &recorded, None, self.engine.durability)?;
+            .retire(LooseKind::Object, &recorded, None, barrier.as_ref())?;
+        finish_loose_retirement(barrier, &recorded)?;
         settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
             .map_err(repack_catalog_error)?;
         // The old generation's packs are retired only when a new one replaced it.
@@ -1737,6 +1739,18 @@ fn generation_cleanup_cut(_phase: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn finish_loose_retirement(
+    barrier: Option<crate::PublicationBarrier<'_>>,
+    ids: &[[u8; 32]],
+) -> io::Result<()> {
+    if !ids.is_empty()
+        && let Some(barrier) = barrier
+    {
+        barrier.finish()?.acknowledge();
+    }
+    Ok(())
+}
+
 pub(super) fn settle_removed_loose(
     catalog: &mut PackedCatalog,
     kind: LooseKind,
@@ -1745,7 +1759,6 @@ pub(super) fn settle_removed_loose(
     if removed.is_empty() {
         return Ok(());
     }
-    catalog.flush_loose_namespace()?;
     let files: Vec<_> = removed.iter().map(|&id| (id, None)).collect();
     catalog.settle_loose(kind, &files)
 }
@@ -1795,7 +1808,9 @@ fn retire_repacked_content(
     let recorded = catalog
         .intend_loose_removals(LooseKind::Content, &covered)
         .map_err(repack_catalog_error)?;
-    loose.retire(LooseKind::Content, &recorded, None, Durability::Durable)?;
+    let barrier = catalog.loose_namespace_barrier("store.packed-loose-content.retire")?;
+    loose.retire(LooseKind::Content, &recorded, None, barrier.as_ref())?;
+    finish_loose_retirement(barrier, &recorded)?;
     settle_removed_loose(catalog, LooseKind::Content, &recorded).map_err(repack_catalog_error)?;
 
     retire_stale_generations(catalog, &loose.root, selected_number(retained))
