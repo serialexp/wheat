@@ -634,22 +634,15 @@ wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	std::fs::rea
 wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	File::open(content_generation_shard_pack_path( &self.generations, generation, shard, ))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	pack.metadata()
-# Loose packed-store payload enumeration/cleanup inside deterministic typed shards, not external namespace publication.
-wheat-store/src/packed/loose_files.rs	LooseDirectories::length	fs::metadata(self.path(kind, id))
-wheat-store/src/packed/loose_files.rs	list	fs::read_dir(directory)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/loose_files.rs	list	shard.file_type()?.is_dir()
-# Loose packed-store payload enumeration/cleanup inside deterministic typed shards, not external namespace publication.
-wheat-store/src/packed/loose_files.rs	list	fs::read_dir(shard.path())
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/loose_files.rs	list	entry.file_type()?.is_file()
-# Loose packed-store payload enumeration/cleanup inside deterministic typed shards, not external namespace publication.
-wheat-store/src/packed/loose_files.rs	list	fs::remove_file(entry.path())
-# Read-only metadata on a DirEntry in a store-owned payload listing.
-wheat-store/src/packed/loose_files.rs	list	entry.metadata()
-# Loose packed-store payload enumeration/cleanup inside deterministic typed shards, not external namespace publication.
-wheat-store/src/packed/loose_files.rs	remove_temporaries_of	fs::read_dir(shard)
-wheat-store/src/packed/loose_files.rs	remove_temporaries_of	fs::remove_file(entry.path())
+# Non-Linux/macOS server fallback for flat typed loose shards; Linux/macOS use dirfd operations.
+wheat-store/src/packed/loose_files.rs	portable::open_dir	fs::symlink_metadata(&path)?.is_dir()
+wheat-store/src/packed/loose_files.rs	portable::open_dir	fs::symlink_metadata(&path)
+wheat-store/src/packed/loose_files.rs	portable::Directory::names	fs::read_dir(&self.0)
+wheat-store/src/packed/loose_files.rs	portable::Directory::names	kind.is_dir()
+wheat-store/src/packed/loose_files.rs	portable::Directory::names	kind.is_file()
+wheat-store/src/packed/loose_files.rs	portable::Directory::regular_file_len	fs::symlink_metadata(self.0.join(name))
+wheat-store/src/packed/loose_files.rs	portable::Directory::regular_file_len	metadata.is_file()
+wheat-store/src/packed/loose_files.rs	portable::Directory::unlink	fs::remove_file(self.0.join(name))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/segment.rs	SegmentReader::open	file.metadata()
 wheat-store/src/packed/segment.rs	claimed_object_count	file.metadata()

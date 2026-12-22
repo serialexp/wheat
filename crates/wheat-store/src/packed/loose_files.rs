@@ -3,11 +3,18 @@
 //! directories once for a new index.
 
 use std::{
-    fs, io,
+    collections::HashSet,
+    ffi::OsStr,
+    io,
     path::{Path, PathBuf},
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::directory_fs::Directory;
+
 use super::catalog::{CatalogError, LooseKind, PackedCatalog};
+
+type LooseLength = ([u8; 32], Option<u64>);
 
 /// The loose directories of a packed store.
 #[derive(Clone, Debug)]
@@ -38,24 +45,74 @@ impl LooseDirectories {
         self.directory(kind).join(&hex[..2]).join(&hex[2..])
     }
 
-    /// The length of `id`'s loose file, or `None` if there is none.
-    pub(super) fn length(&self, kind: LooseKind, id: &[u8; 32]) -> io::Result<Option<u64>> {
-        match fs::metadata(self.path(kind, id)) {
-            Ok(metadata) => Ok(Some(metadata.len())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// What is on disk for each of `ids`, to settle them with.
+    /// What is on disk for each of `ids`, to settle them without scanning shards.
     pub(super) fn lengths(
         &self,
         kind: LooseKind,
         ids: &[[u8; 32]],
-    ) -> io::Result<Vec<([u8; 32], Option<u64>)>> {
-        ids.iter()
-            .map(|id| Ok((*id, self.length(kind, id)?)))
-            .collect()
+    ) -> io::Result<Vec<LooseLength>> {
+        self.measure(kind, ids, false)
+    }
+
+    fn measure(
+        &self,
+        kind: LooseKind,
+        ids: &[[u8; 32]],
+        clean_pending: bool,
+    ) -> io::Result<Vec<LooseLength>> {
+        let mut lengths: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
+        if ids.is_empty() {
+            return Ok(lengths);
+        }
+        let Some(root) = if_present(open_root(self.directory(kind)))? else {
+            return Ok(lengths);
+        };
+
+        // Group work by prefix while preserving input order in the returned vector.
+        // Hold only the current shard. Single-shard writes need no grouping allocation.
+        // Test each temporary against this kind's pending set in expected constant time.
+        let pending = clean_pending.then(|| ids.iter().copied().collect::<HashSet<_>>());
+        let mut measure_shard = |prefix, indices: &mut dyn Iterator<Item = usize>| {
+            let mut prefix_hex = [0; 2];
+            hex::encode_to_slice([prefix], &mut prefix_hex).expect("one-byte prefix");
+            let prefix_name = std::str::from_utf8(&prefix_hex).expect("hex is ASCII");
+            // Indexed recovery uses the canonical lowercase slot without listing
+            // the root. On case-insensitive filesystems this doesn't verify the
+            // stored spelling; bootstrap instead filters the names it enumerates.
+            let Some(shard) = if_present(root.child(OsStr::new(prefix_name)))? else {
+                return Ok::<_, io::Error>(());
+            };
+            if let Some(pending) = &pending {
+                scan_shard(&shard, |name, text| {
+                    if temporary_id(kind, prefix, text).is_some_and(|id| pending.contains(&id)) {
+                        if_present(shard.unlink(name))?;
+                    }
+                    Ok(())
+                })?;
+            }
+            let mut hex = [0; 62];
+            for index in indices {
+                hex::encode_to_slice(&ids[index][1..], &mut hex).expect("fixed-size suffix");
+                let leaf = std::str::from_utf8(&hex).expect("hex is ASCII");
+                lengths[index].1 = shard.regular_file_len(OsStr::new(leaf))?;
+            }
+            Ok(())
+        };
+        let prefix = ids[0][0];
+        if ids.iter().all(|id| id[0] == prefix) {
+            measure_shard(prefix, &mut (0..ids.len()))?;
+        } else {
+            let mut groups: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+            for (index, id) in ids.iter().enumerate() {
+                groups[usize::from(id[0])].push(index);
+            }
+            for (prefix, indices) in (0_u8..=255).zip(groups) {
+                if !indices.is_empty() {
+                    measure_shard(prefix, &mut indices.into_iter())?;
+                }
+            }
+        }
+        Ok(lengths)
     }
 
     /// Records the loose files in `catalog` as they are on disk: by one listing for a
@@ -70,88 +127,426 @@ impl LooseDirectories {
             return catalog.record_loose(&files);
         }
         let pending = catalog.pending_loose()?;
+        let mut ids = Vec::new();
         for kind in [LooseKind::Object, LooseKind::Content] {
-            let mut settled = Vec::new();
-            for (_, id) in pending.iter().filter(|(pending, _)| *pending == kind) {
-                let path = self.path(kind, id);
-                remove_temporaries_of(&path, id)?;
-                settled.push((*id, self.length(kind, id)?));
-            }
+            ids.clear();
+            ids.extend(
+                pending
+                    .iter()
+                    .filter_map(|&(k, id)| (k == kind).then_some(id)),
+            );
+            let settled = self.measure(kind, &ids, true)?;
             catalog.settle_loose(kind, &settled)?;
         }
         Ok(())
     }
 }
 
-/// Whether `name` is a temporary file of a loose write: `.{id}.` and `.tmp`
-/// around the writer's process and sequence numbers.
-fn is_temporary(name: &str) -> bool {
-    name.starts_with('.') && name.ends_with(".tmp")
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-/// Appends every loose file under `directory` to `files`, removing temporary files.
-/// Names that are neither are left alone.
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn canonical_decimal(number: &str) -> bool {
+    !number.is_empty()
+        && (number == "0" || !number.starts_with('0'))
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn process_id(number: &str) -> bool {
+    canonical_decimal(number) && number.parse::<u32>().is_ok()
+}
+
+/// Only recognize the names produced by the typed loose writers. In particular a
+/// leading dot and `.tmp` suffix are not enough to establish ownership.
+fn temporary_id(kind: LooseKind, prefix: u8, name: &str) -> Option<[u8; 32]> {
+    let (digest, stamp) = name
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .split_once('.')?;
+    if digest.len() != 64 || !is_lower_hex(digest.as_bytes()) {
+        return None;
+    }
+    let writer_stamp = match kind {
+        // LooseObjectStore uses the PID and a process-local sequence.
+        LooseKind::Object => stamp.split_once('.').is_some_and(|(pid, sequence)| {
+            process_id(pid) && canonical_decimal(sequence) && sequence.parse::<u64>().is_ok()
+        }),
+        // ContentStore uses a simple UUID; old writes used just the PID.
+        LooseKind::Content => {
+            let bytes = stamp.as_bytes();
+            process_id(stamp)
+                || (bytes.len() == 32
+                    && bytes[12] == b'4'
+                    && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
+                    && is_lower_hex(bytes))
+        }
+    };
+    let mut id = [0_u8; 32];
+    if !writer_stamp || hex::decode_to_slice(digest, &mut id).is_err() || id[0] != prefix {
+        return None;
+    }
+    Some(id)
+}
+
+/// Visit regular UTF-8 leaves in one flat shard scan; never descend into them.
+fn scan_shard(
+    shard: &Directory,
+    mut visit: impl FnMut(&OsStr, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    WORK.with(|work| {
+        let (scans, entries) = work.get();
+        work.set((scans + 1, entries));
+    });
+    shard.names(|name, _, is_file| {
+        #[cfg(test)]
+        WORK.with(|work| {
+            let (scans, entries) = work.get();
+            work.set((scans, entries + 1));
+        });
+        let Some(text) = name.to_str().filter(|_| is_file) else {
+            return Ok(());
+        };
+        visit(name, text)
+    })
+}
+
+/// Appends every loose file under the typed root, removing its writer temporaries.
 fn list(
     directory: &Path,
     kind: LooseKind,
     files: &mut Vec<(LooseKind, [u8; 32], u64)>,
-) -> Result<(), CatalogError> {
-    let shards = match fs::read_dir(directory) {
-        Ok(shards) => shards,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for shard in shards {
-        let shard = shard?;
-        let Some(prefix) = shard.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if prefix.len() != 2 || !shard.file_type()?.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(shard.path())? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            if is_temporary(&name) {
-                fs::remove_file(entry.path())?;
-                continue;
-            }
-            let mut id = [0_u8; 32];
-            if hex::decode_to_slice(format!("{prefix}{name}"), &mut id).is_ok()
-                && hex::encode(id) == format!("{prefix}{name}")
-            {
-                files.push((kind, id, entry.metadata()?.len()));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Removes the temporary files a crashed write of `id` left beside `path`.
-fn remove_temporaries_of(path: &Path, id: &[u8; 32]) -> io::Result<()> {
-    let Some(shard) = path.parent() else {
+) -> io::Result<()> {
+    let Some(root) = if_present(open_root(directory))? else {
         return Ok(());
     };
-    let prefix = format!(".{}.", hex::encode(id));
-    let entries = match fs::read_dir(shard) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry
-            .file_name()
+    root.names(|name, is_dir, _| {
+        let Some(text) = name
             .to_str()
-            .is_some_and(|name| name.starts_with(&prefix) && is_temporary(name))
-        {
-            fs::remove_file(entry.path())?;
+            .filter(|text| is_dir && text.len() == 2 && is_lower_hex(text.as_bytes()))
+        else {
+            return Ok(());
+        };
+        let prefix = u8::from_str_radix(text, 16).expect("validated lowercase hex");
+        let Some(shard) = if_present(root.child(name))? else {
+            return Ok(());
+        };
+        scan_shard(&shard, |name, text| {
+            if temporary_id(kind, prefix, text).is_some() {
+                if_present(shard.unlink(name))?;
+            } else if text.len() == 62
+                && is_lower_hex(text.as_bytes())
+                && let Some(length) = shard.regular_file_len(name)?
+            {
+                let mut id = [0_u8; 32];
+                id[0] = prefix;
+                hex::decode_to_slice(text, &mut id[1..]).expect("validated lowercase hex");
+                files.push((kind, id, length));
+            }
+            Ok(())
+        })
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_root(path: &Path) -> io::Result<Directory> {
+    Directory::open(path)
+}
+
+// The server backend on other targets still uses paths. Keep its operations here
+// so the validation and indexed work bound are shared with the held-directory path.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod portable {
+    use std::fs;
+
+    use super::{OsStr, Path, PathBuf, if_present, io};
+
+    pub(super) struct Directory(PathBuf);
+
+    pub(super) fn open_root(path: &Path) -> io::Result<Directory> {
+        open_dir(path.to_owned())
+    }
+
+    fn open_dir(path: PathBuf) -> io::Result<Directory> {
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Directory(path))
+    }
+
+    impl Directory {
+        pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+            open_dir(self.0.join(name))
+        }
+
+        pub(super) fn names(
+            &self,
+            mut visit: impl FnMut(&OsStr, bool, bool) -> io::Result<()>,
+        ) -> io::Result<()> {
+            for entry in fs::read_dir(&self.0)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                visit(&entry.file_name(), kind.is_dir(), kind.is_file())?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn regular_file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
+            let Some(metadata) = if_present(fs::symlink_metadata(self.0.join(name)))? else {
+                return Ok(None);
+            };
+            if !metadata.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(metadata.len()))
+        }
+
+        pub(super) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+            fs::remove_file(self.0.join(name))
         }
     }
-    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use portable::{Directory, open_root};
+
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Durability;
+    use std::fs;
+
+    #[test]
+    fn bootstrap_only_cleans_writer_temporaries_in_valid_typed_shards() {
+        let fixture = tempfile::tempdir().unwrap();
+        let loose = LooseDirectories::of(fixture.path());
+        let mut catalog =
+            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        let id = [0xab; 32];
+        let object = loose.path(LooseKind::Object, &id);
+        let content = loose.path(LooseKind::Content, &id);
+        for path in [&object, &content] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"loose").unwrap();
+        }
+        let object_tmp = object.with_file_name(format!(".{}.4242.0.tmp", hex::encode(id)));
+        let content_tmp = content.with_file_name(format!(
+            ".{}.0123456789ab4def8123456789abcdef.tmp",
+            hex::encode(id)
+        ));
+        // Older content writers used only the process ID.
+        let content_pid_tmp = content.with_file_name(format!(".{}.4242.tmp", hex::encode(id)));
+        let unrelated = [
+            object.with_file_name(".unrelated.tmp"),
+            object.with_file_name(format!(".{}.notes.tmp", hex::encode(id))),
+            object.with_file_name(format!(".{}.4242.tmp", hex::encode(id))),
+            content.with_file_name(format!(".{}.4242.0.tmp", hex::encode(id))),
+            content.with_file_name(format!(
+                ".{}.0123456789ab4def0123456789abcdef.tmp",
+                hex::encode(id)
+            )),
+            object.with_file_name(format!(".{}.4242.0.tmp", hex::encode([0xcd; 32]))),
+            loose
+                .objects
+                .join("CD")
+                .join(format!(".{}.4242.0.tmp", hex::encode([0xcd; 32]))),
+            loose
+                .objects
+                .join("zz")
+                .join(object_tmp.file_name().unwrap()),
+            loose
+                .objects
+                .join("abc")
+                .join(object_tmp.file_name().unwrap()),
+        ];
+        for path in unrelated
+            .iter()
+            .chain([&object_tmp, &content_tmp, &content_pid_tmp])
+        {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"partial").unwrap();
+        }
+
+        loose.reconcile(&mut catalog).unwrap();
+        for path in unrelated {
+            assert_eq!(fs::read(path).unwrap(), b"partial");
+        }
+        for path in [object_tmp, content_tmp, content_pid_tmp] {
+            assert!(!path.exists());
+        }
+        assert_eq!(catalog.loose_ids(LooseKind::Object).unwrap(), [id]);
+        assert_eq!(catalog.loose_ids(LooseKind::Content).unwrap(), [id]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reconcile_refuses_linked_typed_root_and_pending_shard() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let loose = LooseDirectories::of(fixture.path());
+        let mut catalog =
+            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        let id = [0xab; 32];
+        let outside = fixture.path().join("outside");
+        let outside_shard = outside.join("ab");
+        fs::create_dir_all(&outside_shard).unwrap();
+        let temporary = outside_shard.join(format!(".{}.4242.0.tmp", hex::encode(id)));
+        fs::write(&temporary, b"keep").unwrap();
+        fs::write(outside_shard.join(&hex::encode(id)[2..]), b"keep").unwrap();
+        symlink(&outside, &loose.objects).unwrap();
+
+        assert!(loose.reconcile(&mut catalog).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"keep");
+        assert!(!catalog.loose_recorded().unwrap());
+
+        fs::remove_file(&loose.objects).unwrap();
+        fs::create_dir(&loose.objects).unwrap();
+        let shard = loose.objects.join("ab");
+        symlink(&outside_shard, &shard).unwrap();
+        loose.reconcile(&mut catalog).unwrap();
+        assert_eq!(fs::read(&temporary).unwrap(), b"keep");
+        assert!(catalog.loose_ids(LooseKind::Object).unwrap().is_empty());
+
+        catalog
+            .intend_loose_writes(LooseKind::Object, &[id])
+            .unwrap();
+        assert!(loose.reconcile(&mut catalog).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"keep");
+        assert_eq!(catalog.pending_loose().unwrap(), [(LooseKind::Object, id)]);
+
+        // A nonregular final leaf must not settle by following its referent either.
+        fs::remove_file(&shard).unwrap();
+        fs::create_dir(&shard).unwrap();
+        let leaf = loose.path(LooseKind::Object, &id);
+        symlink(&temporary, &leaf).unwrap();
+        let linked_temp = shard.join(temporary.file_name().unwrap());
+        symlink(&temporary, &linked_temp).unwrap();
+        assert!(loose.reconcile(&mut catalog).is_err());
+        assert!(loose.lengths(LooseKind::Object, &[id]).is_err());
+        assert_eq!(fs::read_link(&linked_temp).unwrap(), temporary);
+        assert_eq!(fs::read(&temporary).unwrap(), b"keep");
+        assert_eq!(catalog.pending_loose().unwrap(), [(LooseKind::Object, id)]);
+    }
+
+    #[test]
+    fn indexed_reconcile_scans_each_affected_shard_once() {
+        let fixture = tempfile::tempdir().unwrap();
+        let loose = LooseDirectories::of(fixture.path());
+        let mut catalog =
+            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        loose.reconcile(&mut catalog).unwrap();
+
+        const PER_SHARD: usize = 128;
+        let mut pending = Vec::new();
+        let mut installed = Vec::new();
+        for prefix in [0x12, 0xab] {
+            for n in 0..PER_SHARD as u8 {
+                let mut id = [prefix; 32];
+                id[1] = n;
+                let path = loose.path(LooseKind::Object, &id);
+                if n == 0 {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                }
+                fs::write(
+                    path.with_file_name(format!(".{}.123.0.tmp", hex::encode(id))),
+                    b"partial",
+                )
+                .unwrap();
+                pending.push(id);
+                if n % 2 == 0 {
+                    fs::write(&path, b"data").unwrap();
+                    installed.push(id);
+                }
+            }
+        }
+        pending.push([0xff; 32]); // The shard itself is missing.
+        catalog
+            .intend_loose_writes(LooseKind::Object, &pending)
+            .unwrap();
+
+        let mut unindexed = [0x12; 32];
+        unindexed[1] = 0xfe;
+        let unindexed_path = loose.path(LooseKind::Object, &unindexed);
+        let unindexed_tmp =
+            unindexed_path.with_file_name(format!(".{}.123.0.tmp", hex::encode(unindexed)));
+        let malformed_tmp =
+            unindexed_path.with_file_name(format!(".{}.notes.tmp", hex::encode(pending[0])));
+        for path in [&unindexed_path, &unindexed_tmp, &malformed_tmp] {
+            fs::write(path, b"keep").unwrap();
+        }
+        let untouched = [0x34; 32];
+        let untouched_path = loose.path(LooseKind::Object, &untouched);
+        fs::create_dir(untouched_path.parent().unwrap()).unwrap();
+        for n in 0..PER_SHARD {
+            fs::write(
+                untouched_path.with_file_name(format!(".{}.123.{n}.tmp", hex::encode(untouched))),
+                b"keep",
+            )
+            .unwrap();
+        }
+
+        WORK.set((0, 0));
+        let present = pending[PER_SHARD];
+        let absent = pending[1];
+        let missing_shard = *pending.last().unwrap();
+        assert_eq!(
+            loose
+                .lengths(
+                    LooseKind::Object,
+                    &[present, absent, missing_shard, present]
+                )
+                .unwrap(),
+            [
+                (present, Some(4)),
+                (absent, None),
+                (missing_shard, None),
+                (present, Some(4))
+            ]
+        );
+        assert_eq!(WORK.get(), (0, 0));
+
+        loose.reconcile(&mut catalog).unwrap();
+        assert_eq!(WORK.get(), (2, 3 * PER_SHARD + 3));
+        let mut indexed = catalog.loose_ids(LooseKind::Object).unwrap();
+        indexed.sort_unstable();
+        assert_eq!(indexed, installed);
+        assert_eq!(catalog.loose_bytes().unwrap().objects, 4 * PER_SHARD as u64);
+        assert!(catalog.pending_loose().unwrap().is_empty());
+        for id in &pending[..2 * PER_SHARD] {
+            let path = loose.path(LooseKind::Object, id);
+            assert!(
+                !path
+                    .with_file_name(format!(".{}.123.0.tmp", hex::encode(id)))
+                    .exists()
+            );
+        }
+        for path in [unindexed_path, unindexed_tmp, malformed_tmp] {
+            assert_eq!(fs::read(path).unwrap(), b"keep");
+        }
+        assert_eq!(
+            fs::read_dir(untouched_path.parent().unwrap())
+                .unwrap()
+                .count(),
+            PER_SHARD
+        );
+        WORK.set((0, 0));
+        loose.reconcile(&mut catalog).unwrap();
+        assert_eq!(WORK.get(), (0, 0));
+    }
 }

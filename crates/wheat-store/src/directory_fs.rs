@@ -255,6 +255,20 @@ mod platform {
             }
         }
 
+        /// Reads a regular leaf's length without following links or opening it.
+        pub(crate) fn regular_file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
+            match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                    u64::try_from(stat.st_size)
+                        .map(Some)
+                        .map_err(|_| io::ErrorKind::InvalidData.into())
+                }
+                Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+
         pub(crate) fn contains(&self, name: &OsStr) -> io::Result<bool> {
             match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => Ok(true),
