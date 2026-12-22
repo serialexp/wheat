@@ -42,5 +42,15 @@ The reusable u32 pack location token is not a decode cache key. A successful
 mapping gains a checked process-local u64 identity once at open. All `DecodeEntry`
 implementations pass along the full ID, so a retained decode cache cannot return
 old bytes when a pack slot is reused. The warm path does not allocate an ID or
-acquire a lock. This port retains Wheat's final-only cache policy and does not
-import Gothab's unrelated base caching, LRU eviction, or ref-delta output changes.
+acquire a lock. Wheat retains its final-only cache policy and does not import
+Gothab's base caching or ref-delta output changes.
+
+## Static decode-cache capacity (`98b442502`, Gothab)
+
+The static cache now charges actual buffer capacity, debits evicted buffers,
+and evicts least-recent entries only as needed. The recency list is bounded by
+its entry limit; evicted buffers are reused when possible and a buffer that
+still exceeds the available capacity is not retained. This ports only the
+static eviction and accounting change, retaining Wheat's u64 mapping IDs.
+The tiny-budget regression and warm allocation test run with
+`cargo nextest run -j 2 -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.

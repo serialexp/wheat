@@ -126,8 +126,8 @@ retained by a caller. The location API still needs the original slot token.
 MIDX discovery omits covered individual indexes. Reuse a mapped MIDX only
 when its trailer checksum matches the one that supplied coverage as well as
 its timestamp. This identifies immutable Git replacements, not corruption
-verification. Test with `just test-integration -p gothab-git --test git_storage`
-(`odb_inventory_faults`, `pack_delta_cache_tests`, `structural_pack_tests`).
+verification. In Wheat, run
+`cargo nextest run -j 2 -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.
 
 ### Load failure reporting
 
@@ -169,6 +169,6 @@ single and multi-index packs before applying offsets. Loose iteration rejects
 non-files at object paths and propagates traversal failures; only a missing
 prefix root is empty. Verification retries on traversal errors.
 
-Regression module: `crates/gothab-git/tests/odb_inventory_faults.rs` (cold and
+Regression module: `crates/wheat-git/tests/odb_inventory_faults.rs` (cold and
 warm missing index, both refresh modes, same-handle recovery, single-slot
 repack during a paused load, loose entry ENOENT and object-shaped directory).

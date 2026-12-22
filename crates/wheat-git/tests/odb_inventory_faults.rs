@@ -477,6 +477,43 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// Exercise actual decode-cache hits, not just a full commit or an OID cache.
 #[test]
+fn tiny_delta_cache_budget_does_not_underflow() {
+    use gix_pack::cache::{DecodeEntry, lru::StaticLinkedList};
+
+    let mut cache = StaticLinkedList::<10>::new(10);
+    for (offset, data) in [(1, &[1][..]), (2, &[2, 3][..]), (3, &[4][..])] {
+        cache.put(0, offset, data, gix_object::Kind::Blob, data.len());
+    }
+    let mut out = Vec::new();
+    assert_eq!(cache.get(0, 3, &mut out), Some((gix_object::Kind::Blob, 1)));
+    assert_eq!(out, [4]);
+}
+
+#[test]
+fn delta_cache_evicts_only_the_least_recent_entries() {
+    use gix_pack::cache::{DecodeEntry, lru::StaticLinkedList};
+
+    let mut cache = StaticLinkedList::<3>::new(24);
+    let pack = u64::from(u32::MAX) + 1;
+    let kind = gix_object::Kind::Blob;
+    for offset in 1..=3 {
+        cache.put(pack, offset, &[1; 8], kind, 8);
+    }
+    let mut out = Vec::new();
+    assert!(cache.get(pack, 1, &mut out).is_some());
+    cache.put(pack, 4, &[4; 8], kind, 8);
+    assert!(cache.get(pack, 2, &mut out).is_none());
+    assert!(cache.get(pack, 3, &mut out).is_some());
+    assert!(cache.get(pack, 1, &mut out).is_some());
+    cache.put(pack, 4, &[5; 16], kind, 16);
+    assert!(cache.get(pack, 3, &mut out).is_none());
+    assert!(cache.get(pack, 1, &mut out).is_some());
+    assert_eq!(cache.get(pack, 4, &mut out), Some((kind, 16)));
+    assert_eq!(out, [5; 16]);
+    assert!(cache.get(0, 4, &mut out).is_none());
+}
+
+#[test]
 fn warm_delta_cache_hits() {
     use gix_object::Find;
     use gix_odb::gothab_seam::{incomplete_check_count, lock_count};

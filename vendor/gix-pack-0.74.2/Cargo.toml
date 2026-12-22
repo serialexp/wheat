@@ -58,7 +58,7 @@ object-cache-dynamic = [
     "dep:gix-hashtable",
 ]
 pack-cache-lru-dynamic = ["dep:clru"]
-pack-cache-lru-static = ["dep:uluru"]
+pack-cache-lru-static = []
 parallel = [
     "gix-features/parallel",
     "dep:crossbeam-deque",
@@ -151,10 +151,6 @@ version = "1.15.1"
 
 [dependencies.thiserror]
 version = "2.0.18"
-
-[dependencies.uluru]
-version = "3.0.0"
-optional = true
 
 [dev-dependencies.bstr]
 version = "1.12.0"

@@ -98,11 +98,15 @@ mod _static {
     }
 
     /// A cache using a least-recently-used implementation capable of storing the `SIZE` most recent objects.
-    /// The cache must be small as the search is 'naive' and the underlying data structure is a linked list.
-    /// Values of 64 seem to improve performance.
+    /// The cache must be small as the search is 'naive' and the underlying data structure is a list ordered
+    /// by recency. Values of 64 seem to improve performance.
+    ///
+    /// When a new object doesn't fit, the least recently used ones are evicted until it does (Gothab patch;
+    /// upstream clears the whole cache instead, which the decoder's caching of delta bases would hit on
+    /// nearly every put).
     pub struct StaticLinkedList<const SIZE: usize> {
-        inner: uluru::LRUCache<Entry, SIZE>,
-        last_evicted: Vec<u8>,
+        /// Most recently used first.
+        entries: Vec<Entry>,
         debug: gix_features::cache::Debug,
         /// the amount of bytes we are currently holding, taking into account the capacities of all Vecs we keep.
         mem_used: usize,
@@ -114,12 +118,24 @@ mod _static {
         /// Create a new list with a memory limit of `mem_limit` in bytes. If 0, there is no memory limit.
         pub fn new(mem_limit: usize) -> Self {
             StaticLinkedList {
-                inner: Default::default(),
-                last_evicted: Vec::new(),
+                entries: Vec::new(),
                 debug: gix_features::cache::Debug::new(format!("StaticLinkedList<{SIZE}>")),
                 mem_used: 0,
                 mem_limit: if mem_limit == 0 { usize::MAX } else { mem_limit },
             }
+        }
+
+        fn position(&self, pack_id: u64, offset: u64) -> Option<usize> {
+            self.entries
+                .iter()
+                .position(|e| e.pack_id == pack_id && e.offset == offset)
+        }
+
+        /// Remove the entry at `index`, returning its buffer for reuse.
+        fn evict(&mut self, index: usize) -> Vec<u8> {
+            let entry = self.entries.remove(index);
+            self.mem_used -= entry.data.capacity();
+            entry.data
         }
     }
 
@@ -132,50 +148,52 @@ mod _static {
     impl<const SIZE: usize> DecodeEntry for StaticLinkedList<SIZE> {
         fn put(&mut self, pack_id: u64, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize) {
             // We cannot possibly hold this much.
-            if data.len() > self.mem_limit {
+            if SIZE == 0 || data.len() > self.mem_limit {
                 return;
             }
-            // If we could hold it but are at limit, all we can do is make space.
-            let mem_free = self.mem_limit - self.mem_used;
-            if data.len() > mem_free {
-                // prefer freeing free-lists instead of clearing our cache
-                let free_list_cap = self.last_evicted.len();
-                self.last_evicted = Vec::new();
-                // still not enough? clear everything
-                if data.len() > mem_free + free_list_cap {
-                    self.inner.clear();
-                    self.mem_used = 0;
-                } else {
-                    self.mem_used -= free_list_cap;
+            let mut buffer = match self.position(pack_id, offset) {
+                Some(index) => self.evict(index),
+                None => Vec::new(),
+            };
+            // Make room, least recently used first.
+            while !self.entries.is_empty()
+                && (self.entries.len() >= SIZE || data.len() > self.mem_limit - self.mem_used)
+            {
+                let evicted = self.evict(self.entries.len() - 1);
+                if evicted.capacity() > buffer.capacity() {
+                    buffer = evicted;
+                }
+            }
+            if set_vec_to_slice(&mut buffer, data).is_none() {
+                return;
+            }
+            if buffer.capacity() > self.mem_limit - self.mem_used {
+                buffer.shrink_to_fit();
+                if buffer.capacity() > self.mem_limit - self.mem_used {
+                    return;
                 }
             }
             self.debug.put();
-            let mut v = std::mem::take(&mut self.last_evicted);
-            self.mem_used -= v.capacity();
-            if set_vec_to_slice(&mut v, data).is_none() {
-                return;
-            }
-            self.mem_used += v.capacity();
-            if let Some(previous) = self.inner.insert(Entry {
-                offset,
-                pack_id,
-                data: v,
-                kind,
-                compressed_size,
-            }) {
-                // No need to adjust capacity as we already counted it.
-                self.last_evicted = previous.data;
-            }
+            self.mem_used += buffer.capacity();
+            self.entries.insert(
+                0,
+                Entry {
+                    pack_id,
+                    offset,
+                    data: buffer,
+                    kind,
+                    compressed_size,
+                },
+            );
         }
 
         fn get(&mut self, pack_id: u64, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
-            let res = self.inner.lookup(|e: &mut Entry| {
-                if e.pack_id == pack_id && e.offset == offset {
-                    set_vec_to_slice(&mut *out, &e.data)?;
-                    Some((e.kind, e.compressed_size))
-                } else {
-                    None
-                }
+            let res = self.position(pack_id, offset).and_then(|index| {
+                let entry = &self.entries[index];
+                set_vec_to_slice(&mut *out, &entry.data)?;
+                let found = (entry.kind, entry.compressed_size);
+                self.entries[..=index].rotate_right(1);
+                Some(found)
             });
             if res.is_some() {
                 self.debug.hit();
@@ -208,31 +226,38 @@ mod _static {
 
             // enough memory for normal operation
             let mut last_mem_used = 0;
-            for _ in 0..10 {
-                c.put(0, 0, &[0], gix_object::Kind::Blob, 1);
+            for offset in 0..10 {
+                c.put(0, offset, &[0], gix_object::Kind::Blob, 1);
                 assert!(c.mem_used > last_mem_used);
                 last_mem_used = c.mem_used;
             }
             assert_eq!(c.mem_used, 80, "there is a minimal vec size");
-            assert_eq!(c.inner.len(), 10);
-            assert_eq!(c.last_evicted.len(), 0);
+            assert_eq!(c.entries.len(), 10);
 
-            c.put(0, 0, &(0..20).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
-            assert_eq!(c.inner.len(), 10);
-            assert_eq!(c.mem_used, 80 + 20);
-            assert_eq!(c.last_evicted.len(), 1);
+            // A full list evicts its least recently used entry.
+            let mut out = Vec::new();
+            assert!(c.get(0, 0, &mut out).is_some());
+            c.put(0, 10, &(0..20).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
+            assert_eq!(c.entries.len(), 10);
+            assert!(c.get(0, 1, &mut out).is_none(), "the least recently used entry went");
+            assert!(c.get(0, 0, &mut out).is_some(), "the recently read entry stayed");
+            assert_eq!(c.mem_used, 72 + 20);
 
-            c.put(0, 0, &(0..50).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
-            assert_eq!(c.inner.len(), 1, "cache clearance wasn't necessary");
-            assert_eq!(c.last_evicted.len(), 0, "the free list was cleared");
-            assert_eq!(c.mem_used, 50);
+            // Over the memory limit, just enough of the least recently used entries go.
+            c.put(0, 11, &(0..50).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
+            assert_eq!(c.mem_used, 50 + 20 + 3 * 8);
+            assert!(c.get(0, 10, &mut out).is_some());
+            assert!(c.get(0, 0, &mut out).is_some());
 
-            c.put(0, 0, &(0..101).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
-            assert_eq!(
-                c.inner.len(),
-                1,
-                "objects that won't ever fit within the memory limit are ignored"
-            );
+            // Putting a key again replaces its entry.
+            c.put(0, 11, &[1, 2, 3], gix_object::Kind::Tree, 7);
+            assert_eq!(c.get(0, 11, &mut out), Some((gix_object::Kind::Tree, 7)));
+            assert_eq!(out, [1, 2, 3]);
+
+            let held = c.entries.len();
+            c.put(0, 12, &(0..101).collect::<Vec<_>>(), gix_object::Kind::Blob, 1);
+            assert_eq!(c.entries.len(), held, "objects that won't ever fit within the memory limit are ignored");
+            assert!(c.mem_used <= c.mem_limit);
         }
     }
 }
