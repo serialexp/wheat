@@ -83,6 +83,83 @@ with plain `fsync` and 3,119.626 µs with successful `F_FULLFSYNC`. The sparse
 case-sensitive image is not independent hardware and its slower costs are
 recorded separately. Do not use the earlier clean-file timing as an estimate.
 
+## D7 proposal: checked Darwin SQLite syncs (review required)
+
+**Status:** proposed, not implemented; **last updated:** 2026-12-21.
+The existing post-commit barriers and same-boot adoption tests are necessary
+at the Wheat API boundary, but they do not close the checkpoint window inside
+stock SQLite. Its bundled Unix VFS falls back from a failed `F_FULLFSYNC` to
+`fsync`, and its one-time WAL-parent sync does not propagate all errors. A
+later successful Wheat flush cannot retroactively protect a crash after WAL
+reset or unlink. Leave D7 and the publication gate open.
+
+- [ ] **Strict VFS adapter.** On Darwin register a non-default named VFS with
+  `sqlite3_vfs_register`, wrapping the bundled default Unix VFS. Keep the
+  amalgamation, pager, WAL and stock locking untouched. Delegate VFS methods
+  and `sqlite3_io_methods` (including the applicable SHM, mmap and locking
+  callbacks) except the checked persistence boundaries. Use public ABI only:
+  correctly align base file storage and honor its method version; do not infer
+  a descriptor from SQLite's private `unixFile` layout or open a second DB fd.
+  Each strict open has a cooperatively held parent and a stable **different**
+  regular-file witness on the same volume. Track exact DB and sidecar names
+  through the lifetime of that connection, including last close. Refuse
+  unsupported paths, modes or ambiguous ownership; reopening a user-supplied
+  pathname is not authority. Linux and ordinary cache VFS behavior stay unchanged.
+- [ ] **Checked `xSync`.** For a strict database, WAL or persistent journal
+  `xSync`, delegate the ordinary data sync first (`SQLITE_SYNC_NORMAL` and
+  preserve `SQLITE_SYNC_DATAONLY` where SQLite requested it). Then perform a
+  checked directory sync for the tracked parent when a dependent name was
+  created (conservatively retry on uncertain state) and `F_FULLFSYNC` through
+  the held regular witness. Do not rely on the base VFS's optional directory
+  sync or fall back from a failed full flush. Apple's [XNU `fcntl(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
+  says this drains the device queue and covers earlier data fsynced on the same
+  device, not dirty host buffers for unrelated fds. Return a SQLite I/O error
+  identifying file sync vs directory sync; do not report success from unwind or
+  panic across the C boundary. Also check a durability-relevant `xDelete`
+  directory sync on the held parent, or explicitly show ordering makes that
+  delete repeatable. SQLite must not see acknowledged database `xSync` before
+  the full barrier, so its subsequent checkpoint/WAL reset relies on the right
+  order. A failed strict hook latches the connection unusable for durable
+  writes/claims until rollback/close and re-open/re-authentication; close must
+  retain the witness through SQLite cleanup and must not silently checkpoint
+  past a failed barrier. Define and test last-close behavior explicitly.
+- [ ] **Policy and reconstruction.** Import journal durable WAL connections
+  use the shim; schedule/prepare/promotion/rollover already operate in bounded
+  transactions. Prepared hints and discovery can be reconstructed from pinned
+  inputs, but acknowledged mappings, rollover identity and pruning cannot be
+  classified as disposable without changing the resume contract. Keep
+  `synchronous=FULL` at authoritative commits; `fullfsync` and
+  `checkpoint_fullfsync` influence requested flags/timing, not the guarantee.
+  Use strict sync on required checkpoint database/WAL syncs regardless of
+  whether the stock callback would select fullfsync. Deeply deferred private
+  imports remain stock/OFF. Packed locator rows can generally be rebuilt from
+  authenticated segments and loose files, but current shard reconciliation
+  enumerates only explicit pending IDs after a normal open; loss of a pending
+  row can hide an unrecorded admission/deletion. Until a tested reconstruction
+  protocol covers that case, pending adds/removals require strict batched
+  transactions, and both connections that can checkpoint or close their common
+  WAL must participate. Keep NORMAL for ordinary derived locator commits and
+  do not add a flush per SQL row. Other disposable indexes remain stock.
+  Content-GC marks have no WAL: unfinished files are disposable, finished
+  marker relies on a separate prior payload barrier, then a held-file and
+  enclosing namespace barrier before finish/observed admission. A caller can
+  re-mark from the original head set; a missing or unfinished file is refused
+  by both open and merge. Do not require strict VFS on the unsynced mark loop.
+- [ ] **Cost and evidence.** Internal APFS calibration is about 3.12 ms for a
+  full flush of newly dirtied data; budget by VFS syncs per authoritative
+  transaction or checkpoint, not SQL rows. Measure real frame and xSync counts
+  and before/after native cost (including first WAL creation, passive/automatic
+  checkpoint and last close) on both APFS layouts. Inject returned errors at
+  base file sync, explicit directory sync and terminal device sync for main DB
+  and WAL, and at their checkpoint/order edges; inject a second failure during
+  retry/close. Assert no protected namespace mutation, WAL reset past a failed
+  database sync, false unchanged receipt, or premature acknowledgement.
+  Verify reopened state, WAL creation/reset/reuse and stable mode across fault
+  recovery. Capture native target identity, flags, sync results and ordering;
+  a trace of a requested pragma or a successful `fcntl` is not a hardware
+  power-cut test. Keep reconstruction/source-guard and bounded-work regressions
+  for ordinary paths. Review this proposal before implementing the adapter.
+
 ## Evidence required to close the gate
 
 1. **Keep an operation inventory, with a test or a stated exception for every
