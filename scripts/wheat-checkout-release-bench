@@ -306,6 +306,21 @@ def count_command(argv, fixture, directory, library):
     return output, read_native(directory)
 
 
+def is_internal_physical_store(partition, whole):
+    for disk in (partition, whole):
+        if (disk.get("Internal") is not True or disk.get("BusProtocol") in (None, "Disk Image")
+                or disk.get("VirtualOrPhysical") not in (None, "Unknown", "Physical")):
+            return False
+    if whole.get("VirtualOrPhysical") == "Physical":
+        return True
+    # Apple Fabric SSDs can report Unknown on the whole disk and omit the field
+    # on its partition. Require affirmative hardware evidence in that case.
+    return all(disk.get("BusProtocol") == "Apple Fabric" and disk.get("SolidState") is True
+               and disk.get("Removable") is False
+               and (disk.get("DeviceTreePath") or "").startswith("IODeviceTree:/arm-io@")
+               for disk in (partition, whole))
+
+
 def device_record(path):
     if sys.platform == "linux":
         record = json.loads(command(["findmnt", "-J", "-T", path, "-o", "SOURCE,TARGET,FSTYPE,OPTIONS"], clean_env()))
@@ -318,7 +333,8 @@ def device_record(path):
         return plistlib.loads(command(["/usr/sbin/diskutil", "info", "-plist", disk], clean_env()))
 
     keys = ("DeviceIdentifier", "ParentWholeDisk", "FilesystemType", "FilesystemName",
-            "Internal", "BusProtocol", "MountPoint", "VirtualOrPhysical")
+            "Internal", "BusProtocol", "MountPoint", "VirtualOrPhysical",
+            "SolidState", "Removable", "DeviceTreePath")
     record = info(mounted)
     result = {key: record.get(key) for key in keys}
     if result["FilesystemType"] == "apfs":
@@ -326,8 +342,14 @@ def device_record(path):
         for container in listing["Containers"]:
             if any(volume["DeviceIdentifier"] == record["DeviceIdentifier"]
                    for volume in container.get("Volumes", ())):
-                disks = [info(store["DeviceIdentifier"]) for store in container.get("PhysicalStores", ())]
-                result["physical_stores"] = [{key: disk.get(key) for key in keys} for disk in disks]
+                result["physical_stores"] = []
+                for store in container.get("PhysicalStores", ()):
+                    disk = info(store["DeviceIdentifier"])
+                    whole = info(disk["ParentWholeDisk"])
+                    result["physical_stores"].append({
+                        **{key: disk.get(key) for key in keys},
+                        "whole_disk": {key: whole.get(key) for key in keys},
+                    })
                 break
     return result
 
@@ -375,8 +397,7 @@ def main():
     if sys.platform == "darwin" and not args.smoke:
         disks = device.get("physical_stores", ())
         require(device["FilesystemType"] == "apfs" and disks and
-                all(disk["Internal"] is True and disk["VirtualOrPhysical"] == "Physical" and
-                    disk["BusProtocol"] != "Disk Image" for disk in disks),
+                all(is_internal_physical_store(disk, disk["whole_disk"]) for disk in disks),
                 f"canonical macOS timing requires a physical internal APFS volume: {device}")
     output = args.output.resolve()
     output.mkdir()

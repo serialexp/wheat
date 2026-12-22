@@ -97,7 +97,13 @@ No test hooks or existing materialization state are reused across samples.
 Preparation, status/pin verification and cleanup are outside the timing.
 Page cache is not dropped: these are matched, freshly prepared (not cold-cache)
 workloads. A case-sensitive APFS disk image can run smoke but is not timing
-evidence for physical internal APFS, or independent hardware.
+evidence for physical internal APFS, or independent hardware. The runner checks
+all backing stores and their whole disks. When Apple Fabric does not report a
+physical class, it requires an internal fixed SSD on a hardware device-tree
+path; a disk image or an unclassified device without that evidence is refused.
+Run `scripts/wheat-checkout-release-bench-smoke --volume-guard-only` to exercise
+that admission without a CLI binary. On Darwin, append paths on the internal
+APFS volume and an APFS disk image respectively to check real `diskutil` data.
 
 Timing is three fresh pairs per workload, alternating pair order, with monotonic
 wall elapsed and child peak RSS (`wait4`, normalized to bytes). Count mode makes

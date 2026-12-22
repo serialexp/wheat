@@ -4,6 +4,7 @@
 import csv
 import json
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import sys
@@ -14,11 +15,43 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+runner = Path(__file__).resolve().with_name("wheat-checkout-release-bench")
+
+
+def check_volume_guard():
+    admits = runpy.run_path(str(runner))["is_internal_physical_store"]
+    hardware = {"Internal": True, "BusProtocol": "Apple Fabric", "SolidState": True,
+                "Removable": False, "DeviceTreePath": "IODeviceTree:/arm-io@10F00000/ans@21600000"}
+    require(admits(hardware, dict(hardware, VirtualOrPhysical="Unknown")),
+            "valid Apple Fabric SSD rejected when diskutil omits its physical class")
+    sata = {"Internal": True, "BusProtocol": "SATA"}
+    require(admits(sata, dict(sata, VirtualOrPhysical="Physical")),
+            "valid explicitly physical internal disk rejected")
+    for invalid in ({"BusProtocol": "Disk Image"}, {"VirtualOrPhysical": "Virtual"},
+                    {"DeviceTreePath": "IODeviceTree:/"}, {"Internal": False},
+                    {"SolidState": None}, {"Removable": True}):
+        require(not admits(hardware, dict(hardware, **invalid)), f"unsupported whole disk admitted: {invalid}")
+        require(not admits(dict(hardware, **invalid), hardware), f"unsupported partition admitted: {invalid}")
+    require(not admits(sata, sata), "unclassified disk lacking hardware proof admitted")
+
+
+check_volume_guard()
+if sys.argv[1:2] == ["--volume-guard-only"]:
+    if len(sys.argv) == 4 and sys.platform == "darwin":
+        hooks = runpy.run_path(str(runner))
+        for path, expected in zip(sys.argv[2:], (True, False)):
+            record = hooks["device_record"](Path(path))
+            stores = record.get("physical_stores", [])
+            require(record["FilesystemType"] == "apfs" and stores, f"not an APFS test volume: {record}")
+            admitted = all(hooks["is_internal_physical_store"](store, store["whole_disk"]) for store in stores)
+            require(admitted == expected, f"incorrect admission for {path}: {record}")
+    else:
+        require(len(sys.argv) == 2, "use --volume-guard-only [INTERNAL_APFS APFS_IMAGE] (volume paths on Darwin)")
+    sys.exit(0)
 if len(sys.argv) != 4:
-    raise SystemExit(f"usage: {sys.argv[0]} PREBUILT_WHEAT SCRATCH_PARENT NEW_OUTPUT_DIR")
+    raise SystemExit(f"usage: {sys.argv[0]} PREBUILT_WHEAT SCRATCH_PARENT NEW_OUTPUT_DIR | --volume-guard-only")
 
 wheat, scratch, output = map(Path, sys.argv[1:])
-runner = Path(__file__).resolve().with_name("wheat-checkout-release-bench")
 subprocess.run([sys.executable, runner, "--smoke", "--baseline", wheat,
                 "--scratch-parent", scratch, "--output", output], check=True)
 report = json.loads((output / "report.json").read_text())
