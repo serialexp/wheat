@@ -1,0 +1,22 @@
+# host: ruth; macOS 27.0 (26A425), Darwin 27.0.0 arm64
+# filesystem: internal SSD APFS /dev/disk3s5 (/System/Volumes/Data); 44 GiB available
+# preflight load averages: 2.28 2.98 3.12; checkout test job 0943fbcd6376 completed before run
+# source snapshot: /Users/bart/wheat-eighth.SdBBYKLx/add-integrity-fix
+# workspace.rs SHA-256: 6d93f06a07d68f40404480515f2b16df24e26b9f8c90b241d2cabc0c9445aa85
+# snapshot Cargo.lock SHA-256: dc9c8c2ba87e8b75e00f3473b5c82229a886e70df6101fd7ddac74fad03fb728
+# probe source SHA-256: 10a33487e0a0d8e44c628add7225dbb2662ebe3991c3ad443837874191ab97c5
+# probe binary SHA-256: db185f83768c4bbcfe82f9b3d88021f12cc5c58422e1b6e531163ea8533b026a
+# wheat binary SHA-256: 1eee4244706a23b0d1f7b8e68af14d46b1b95ae8c09c7e851dc918c97f8474cf
+# toolchain: cargo 1.99.1 (5f94df478), rustc 1.99.1 (58cf8f9c3), release --locked -j 2
+# validation: example nextest 713c6fc6-fc30-4eb5-aeab-d2562d948153 (2/2); 24 MiB CLI smoke passed; scale job 1c0786f9c636
+# fixture: distinct regular files with identical bytes; 64 KiB blocks have a deterministic varied 2 KiB prefix and a zero tail
+# units: per-child wait4 peak RSS in bytes; net sum of store file lengths, not physical write bytes; wall time is informational
+# cli: /Users/bart/wheat-eighth.SdBBYKLx/wheat-release-add-integrity-6d93f06a (wheat 0.3.16)
+# platform: macos aarch64
+# scratch_parent: /Users/bart/wheat-eighth.SdBBYKLx/tmp-default
+# rss_budget_bytes: 201326592
+# observed_store_growth_budget_bytes: 1048576
+phase	file_bytes	wall_seconds	peak_rss_bytes	logical_store_growth_bytes	revision	content
+first_add	1073741824	4.528857	68583424	33685147	5347bf0331fed0110ab13ca70d45d7c08cac8138d09649a4329f0a459b5d4811	269bfe0b88b64139ef540cb203ff4ff7df8a44ebafe391510e1e93f43d78a4fc
+observed_add	1073741824	1.793640	75808768	11808	e15736256cc9e3d2081cdf0afb7de2b0a9f744eef90e39b57a7c05d67051450a	269bfe0b88b64139ef540cb203ff4ff7df8a44ebafe391510e1e93f43d78a4fc
+read_back	1073741824	0.958288	34406400	-	-	269bfe0b88b64139ef540cb203ff4ff7df8a44ebafe391510e1e93f43d78a4fc

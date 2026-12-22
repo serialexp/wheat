@@ -6,6 +6,13 @@ use std::{
 };
 
 use sandbox::{Sandbox, sandbox};
+use wheat_client::workspace_metadata::WorkspaceMetadata;
+use wheat_client::workspace_registry::{WorkspacePin, WorkspaceRegistry};
+use wheat_core::{
+    CONTENT_ENVELOPE_HEADER_ENCODED_SIZE, ContentId, ContentManifestEntries,
+    encode_content_chunk_manifest,
+};
+use wheat_store::{ContentStoreError, MerkleTreeStore, PackedObjectStore};
 
 use crate::sandbox;
 
@@ -685,6 +692,164 @@ fn a_file_past_the_guarded_bound_is_added_whole_through_the_store() {
     let fourth = add(&dir, &change, &third, "long.bin");
     let edits = shown_edits(&dir, &fourth);
     assert!(edits.contains("exact-file"), "{edits}");
+}
+
+const OBSERVED_PATH: &str = "observed.bin";
+const OBSERVED_LENGTH: usize = 18 << 20;
+
+/// Populate the packed store independently of workspace capture. No tree or
+/// edit refers to this manifest before the tested add.
+fn observed_long_file() -> (Sandbox, String, String, ContentId) {
+    let (dir, change, predecessor) = setup();
+    ok(dir.path(), &["materialize"]);
+    let bytes = noise(7, OBSERVED_LENGTH);
+    fs::write(dir.path().join(OBSERVED_PATH), &bytes).unwrap();
+    let objects = PackedObjectStore::open(store_path(dir.path()).join("storage")).unwrap();
+    let content = objects.content_store();
+    let id = ContentId::of(&bytes);
+    assert_eq!(content.put(&bytes).unwrap(), id);
+    assert!(content.chunk_manifest(id).unwrap().is_some());
+    content.verify(id).unwrap();
+    drop(content);
+    objects.close().unwrap();
+    (dir, change, predecessor, id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AddPublication {
+    head: Vec<u8>,
+    metadata: WorkspaceMetadata,
+    pin: WorkspacePin,
+}
+
+fn add_publication(dir: &Sandbox) -> AddPublication {
+    let head = fs::read(store_path(dir.path()).join("repository.head")).unwrap();
+    let metadata = WorkspaceMetadata::read(dir.path()).unwrap();
+    // Do not run another CLI command before checking: reconciliation could
+    // obscure an unintended change to the durable pin.
+    let pin = WorkspaceRegistry::new(&metadata.store.path, metadata.store.store_id)
+        .unwrap()
+        .read(metadata.workspace_id)
+        .unwrap();
+    AddPublication {
+        head,
+        metadata,
+        pin,
+    }
+}
+
+fn assert_observed_add_refused(dir: &Sandbox, change: &str, predecessor: &str) {
+    let before = add_publication(dir);
+    assert_eq!(
+        before.pin.stable.materialized.unwrap().view,
+        before.metadata.effective_view()
+    );
+    assert!(before.metadata.pending_repository_operation.is_none());
+    assert!(before.pin.pending_repository_cas.is_none());
+    assert!(before.pin.pending_materialization.is_none());
+    let output = wheat(
+        dir.path(),
+        &[
+            "add",
+            "--change",
+            change,
+            "--predecessor",
+            predecessor,
+            OBSERVED_PATH,
+        ],
+    );
+    let after = add_publication(dir);
+    let head_unchanged = after.head == before.head;
+    let selection_unchanged = after.metadata == before.metadata;
+    let pin_unchanged = after.pin == before.pin;
+    assert!(
+        matches!(output.status.code(), Some(code) if code != 0)
+            && head_unchanged
+            && selection_unchanged
+            && pin_unchanged,
+        "add must refuse before publication: head unchanged={head_unchanged}, \
+         selection unchanged={selection_unchanged}, pin unchanged={pin_unchanged}; {output:?}"
+    );
+}
+
+#[test]
+fn add_refuses_an_observed_manifest_with_the_wrong_logical_content() {
+    let (dir, change, predecessor, id) = observed_long_file();
+    let objects = PackedObjectStore::open(store_path(dir.path()).join("storage")).unwrap();
+    let content = objects.content_store();
+    let mut manifest = content.chunk_manifest(id).unwrap().unwrap();
+    let ContentManifestEntries::Chunks(chunks) = &mut manifest.entries else {
+        panic!("expected direct chunk references");
+    };
+    // All referenced chunks are intact. Rearranging the first two changes the
+    // reconstructed bytes without changing the canonical payload size or header.
+    assert_ne!(chunks[0].id, chunks[1].id);
+    chunks.swap(0, 1);
+    let payload = encode_content_chunk_manifest(&manifest).unwrap();
+    let path = content.path(id);
+    let mut envelope = fs::read(&path).unwrap();
+    envelope[CONTENT_ENVELOPE_HEADER_ENCODED_SIZE..].copy_from_slice(&payload);
+    fs::write(path, envelope).unwrap();
+    assert_eq!(content.logical_length(id).unwrap(), OBSERVED_LENGTH as u64);
+    assert_eq!(content.chunk_manifest(id).unwrap(), Some(manifest));
+    assert!(matches!(
+        content.verify(id),
+        Err(ContentStoreError::Corrupt { expected, .. }) if expected == id
+    ));
+    drop(content);
+    objects.close().unwrap();
+
+    assert_observed_add_refused(&dir, &change, &predecessor);
+}
+
+#[test]
+fn add_refuses_an_observed_manifest_with_a_missing_chunk() {
+    let (dir, change, predecessor, id) = observed_long_file();
+    let objects = PackedObjectStore::open(store_path(dir.path()).join("storage")).unwrap();
+    let content = objects.content_store();
+    let manifest = content.chunk_manifest(id).unwrap().unwrap();
+    let ContentManifestEntries::Chunks(chunks) = &manifest.entries else {
+        panic!("expected direct chunk references");
+    };
+    let missing = chunks[0].id;
+    fs::remove_file(content.path(missing)).unwrap();
+    assert_eq!(content.chunk_manifest(id).unwrap(), Some(manifest));
+    assert!(matches!(
+        content.verify(id),
+        Err(ContentStoreError::Missing(chunk)) if chunk == missing
+    ));
+    drop(content);
+    objects.close().unwrap();
+
+    assert_observed_add_refused(&dir, &change, &predecessor);
+}
+
+#[tokio::test]
+async fn add_accepts_an_observed_manifest_with_a_valid_closure() {
+    let (dir, change, predecessor, id) = observed_long_file();
+    let before = add_publication(&dir);
+    let revision = add(&dir, &change, &predecessor, OBSERVED_PATH);
+    let after = add_publication(&dir);
+    assert_ne!(revision, predecessor);
+    assert_ne!(after.head, before.head);
+    assert_ne!(
+        after.metadata.effective_view(),
+        before.metadata.effective_view()
+    );
+    assert_eq!(
+        after.pin.stable.materialized.unwrap().view,
+        after.metadata.effective_view()
+    );
+    let pinned_tree = after.pin.stable.materialized.unwrap().tree;
+    let objects = PackedObjectStore::open(store_path(dir.path()).join("storage")).unwrap();
+    let captured = MerkleTreeStore::new(&objects)
+        .lookup(pinned_tree, &[OBSERVED_PATH.to_owned()])
+        .await
+        .unwrap()
+        .expect("add pinned the captured file");
+    assert_eq!(captured.content, id);
+    objects.content_store().verify(captured.content).unwrap();
+    objects.close().unwrap();
 }
 
 #[test]

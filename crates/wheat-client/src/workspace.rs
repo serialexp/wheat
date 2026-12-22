@@ -667,8 +667,9 @@ pub fn store_workspace_value(
 }
 
 /// Streams a workspace file too long to hold into the store and returns its value. One
-/// pass finds its canonical ID, as status does; unless the store already has that, a
-/// second writes it, and the store checks the bytes are the same.
+/// pass finds its canonical ID, as status does. An observed stored value is read
+/// and authenticated before it can be published; otherwise a second input pass
+/// writes the value and the writer checks the bytes still have the same ID.
 #[tracing::instrument(level = "debug", skip_all, fields(path = path))]
 fn store_long_file(
     root: &Path,
@@ -699,8 +700,14 @@ fn store_long_file(
         content: file.content,
         kind: file.kind,
     };
-    if store.contains(value.content) {
-        return Ok(Some(value));
+    let observed = || format!("cannot authenticate stored content for workspace path {path:?}");
+    match store.logical_length(value.content) {
+        Ok(_) => {
+            store.verify(value.content).with_context(observed)?;
+            return Ok(Some(value));
+        }
+        Err(wheat_store::ContentStoreError::Missing(_)) => {}
+        Err(error) => return Err(error).with_context(observed),
     }
     let changed = || {
         CliFailure::stale(format!(
