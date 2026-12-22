@@ -527,14 +527,24 @@ mod platform {
         }
 
         pub(super) fn sync_ancestors(&self) -> io::Result<()> {
+            self.visit_ancestors(false, sync_directory_handle)
+        }
+
+        pub(crate) fn visit_ancestors(
+            &self,
+            same_volume: bool,
+            mut visit: impl FnMut(&File) -> io::Result<()>,
+        ) -> io::Result<()> {
             let mut current = self.0.try_clone()?;
             // Bound recovery even if a cooperating caller moves the root during the walk.
             for _ in 0..1024 {
-                sync_directory_handle(&current)?;
+                visit(&current)?;
                 let parent: File = fs::openat(&current, "..", DIR_FLAGS, Mode::empty())?.into();
                 let a = fs::fstat(&current)?;
                 let b = fs::fstat(&parent)?;
-                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) {
+                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+                    || (same_volume && a.st_dev != b.st_dev)
+                {
                     return Ok(());
                 }
                 current = parent;
@@ -544,7 +554,6 @@ mod platform {
             ))
         }
 
-        #[cfg(target_os = "linux")]
         pub(crate) fn file(&self) -> &File {
             &self.0
         }
@@ -836,6 +845,11 @@ impl PrivateDirectory {
             );
         }
         std::borrow::Cow::Borrowed(path)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn held(&self) -> &Directory {
+        &self.directory
     }
 
     /// Borrow the held directory for a descriptor-based process handoff.

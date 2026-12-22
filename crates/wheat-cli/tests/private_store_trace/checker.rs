@@ -18,12 +18,16 @@ pub(crate) use namespace::Namespace;
 #[path = "git.rs"]
 pub(super) mod git;
 use git::Handoff;
+#[path = "syncs.rs"]
+mod syncs;
+pub(crate) use syncs::SyncCall;
 
 pub(crate) struct Report {
     pub(crate) findings: Vec<String>,
     pub(crate) checkout_handoffs: Vec<String>,
     pub(crate) projection_handoffs: Vec<String>,
     pub(crate) sqlite_handoffs: Vec<String>,
+    pub(crate) syncs: Vec<SyncCall>,
 }
 
 #[cfg(test)]
@@ -66,6 +70,7 @@ pub(crate) fn audit_with_namespace(
     let mut checkout_handoffs = Vec::new();
     let mut projection_handoffs = Vec::new();
     let mut sqlite_handoffs = Vec::new();
+    let mut syncs = Vec::new();
     let mut unfinished = HashMap::new();
     let mut directories: HashMap<String, PathBuf> = HashMap::new();
     let mut findings = Vec::new();
@@ -160,6 +165,9 @@ pub(crate) fn audit_with_namespace(
             };
             directories.insert(pid.to_owned(), next);
             continue;
+        }
+        if let Some(sync) = syncs::parse(task, call, arguments, result)? {
+            syncs.push(sync);
         }
         descriptors.observe(task, call, arguments, result)?;
         let writer = git.as_ref().and_then(|git| git.writer(task, cwd));
@@ -320,6 +328,7 @@ pub(crate) fn audit_with_namespace(
         checkout_handoffs,
         projection_handoffs,
         sqlite_handoffs,
+        syncs,
     })
 }
 

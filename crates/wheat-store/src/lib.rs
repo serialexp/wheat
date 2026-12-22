@@ -40,8 +40,10 @@ mod directory_fs;
 mod disposable_index;
 mod durability;
 mod frontier_index;
+mod publication_barrier;
 #[doc(hidden)]
 pub mod publication_fault;
+mod publication_record;
 pub use frontier_index::{FrontierIndex, FrontierIndexError};
 mod conflict_index;
 mod path_history_index;
@@ -183,6 +185,7 @@ pub use publication::{
     LocalPublicationStore, PUBLISH_RECEIPT_RETENTION_SECONDS, PublicationError, PublicationStore,
     RepositoryHead,
 };
+pub use publication_barrier::{DurablePublication, PublicationBarrier};
 pub use repositories_directory::{
     NetworkDirectory, PlacedRepository, RepositoriesDirectory, RepositoriesDirectoryError,
 };

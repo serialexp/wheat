@@ -27,6 +27,7 @@ wheat-store = { path = "../wheat-store" }
 wheat-trace = { path = "../wheat-trace" }
 
 [dev-dependencies]
+wheat-store = { path = "../wheat-store", features = ["publication-test-faults"] }
 blake3 = { workspace = true }
 libc = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

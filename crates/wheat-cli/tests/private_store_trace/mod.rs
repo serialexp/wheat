@@ -23,7 +23,7 @@ const DISPATCH: &str = "WHEAT_PRIVATE_STORE_TRACE_CHILD";
 const TRACE_SYSCALLS: &str = concat!(
     "trace=%file,clone,clone3,fork,vfork,fchdir,execve,execveat,",
     "close,close_range,dup,dup2,dup3,fcntl,",
-    "ftruncate,fallocate,write,pwrite64,writev,pwritev,pwritev2,mmap",
+    "ftruncate,fallocate,write,pwrite64,writev,pwritev,pwritev2,mmap,fsync,fdatasync,syncfs",
 );
 const LARGE: usize = 192 * 1024;
 
@@ -195,6 +195,8 @@ impl Audit {
             .canonicalize()
             .context("canonicalizing trace initial cwd")?;
         let trace_path = self.directory.join(format!("{operation}.strace"));
+        let barrier_trace = self.directory.join(format!("{operation}.barriers"));
+        fs::create_dir(&barrier_trace)?;
         let mut tracer = Command::new("strace");
         tracer
             .current_dir(&cwd)
@@ -214,6 +216,7 @@ impl Audit {
                 }
             }
         }
+        tracer.env("WHEAT_PUBLICATION_TEST_TRACE_DIR", &barrier_trace);
         // Set a reproducible, non-private umask in the child only. Do not let the
         // audit silently depend on the developer's shell umask.
         // SAFETY: umask is async-signal-safe and the closure neither allocates nor locks.
@@ -242,6 +245,9 @@ impl Audit {
         let output = tracer
             .output()
             .context("running strace (is it installed and is ptrace allowed?)")?;
+        let barriers = crate::publication_order::check_capture(&barrier_trace)
+            .with_context(|| format!("checking {operation} publication acknowledgements"))?;
+        eprintln!("{operation}: publication acknowledgements: {barriers:?}");
         let report = (|| -> Result<checker::Report> {
             let trace = fs::read_to_string(&trace_path).context("reading strace output")?;
             ensure!(!trace.trim().is_empty(), "strace produced an empty trace");

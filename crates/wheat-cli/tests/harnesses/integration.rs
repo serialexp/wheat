@@ -83,6 +83,9 @@ mod pinned_view;
 #[cfg(target_os = "linux")]
 #[path = "../private_store_trace/mod.rs"]
 mod private_store_trace;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../publication_order/mod.rs"]
+mod publication_order;
 #[path = "../publish_hooks.rs"]
 mod publish_hooks;
 #[path = "../quiesce.rs"]

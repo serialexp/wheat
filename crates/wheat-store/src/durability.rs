@@ -15,6 +15,20 @@ pub enum Durability {
 }
 
 impl Durability {
+    /// Acknowledge file bytes without namespace changes. Keep the original
+    /// fsync on Linux and use a single explicit device flush on Darwin.
+    pub fn sync_acknowledged_file(self, site: &'static str, file: &File) -> io::Result<()> {
+        if self == Self::Deferred {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.sync_file(file)?;
+        let barrier = crate::PublicationBarrier::new(site, file)?;
+        barrier.file_data_changed();
+        barrier.finish()?.acknowledge();
+        Ok(())
+    }
+
     pub(crate) fn sync_file(self, file: &File) -> io::Result<()> {
         match self {
             Self::Durable => {

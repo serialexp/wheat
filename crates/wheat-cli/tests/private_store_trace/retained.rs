@@ -34,6 +34,13 @@ struct Retained {
 }
 
 pub(super) fn print_reviewed(operation: &str, report: &Report) {
+    if !report.syncs.is_empty() {
+        let mut counts = std::collections::BTreeMap::new();
+        for sync in &report.syncs {
+            *counts.entry((sync.kind, sync.success)).or_insert(0_usize) += 1;
+        }
+        eprintln!("{operation}: sync syscall counts (kind, success): {counts:?}");
+    }
     eprintln!(
         "{operation}: {} Git checkout, {} Git projection, {} SQLite VFS, {} unclassified operands",
         report.checkout_handoffs.len(),
