@@ -168,16 +168,8 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
             Err(error) => return Err(error.into()),
         };
     let tip = export.tip.ok_or(BridgeError::EmptyProjection)?;
-    git.reference(
-        PROJECTION_REF,
-        tip,
-        gix::refs::transaction::PreviousValue::Any,
-        "prepare Wheat Git projection",
-    )
-    .map_err(|error| BridgeError::Initialize {
-        path: projection_path.into(),
-        message: error.to_string(),
-    })?;
+    write_source_ref(&held, PROJECTION_REF, tip)
+        .map_err(|error| initialization_error(projection_path, error))?;
 
     Ok(PreparedPush {
         projection_path: projection_path.into(),
@@ -259,16 +251,8 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
         }
     };
     let source_ref = format!("{TAG_SOURCE_PREFIX}{name}");
-    git.reference(
-        source_ref.as_str(),
-        tag_object,
-        gix::refs::transaction::PreviousValue::Any,
-        "prepare Wheat Git tag",
-    )
-    .map_err(|error| BridgeError::Initialize {
-        path: projection_path.into(),
-        message: error.to_string(),
-    })?;
+    write_source_ref(&held, &source_ref, tag_object)
+        .map_err(|error| initialization_error(projection_path, error))?;
 
     Ok(PreparedTagPush {
         projection_path: projection_path.into(),
@@ -426,6 +410,32 @@ fn initialization_error(path: &Path, error: impl std::fmt::Display) -> BridgeErr
     }
 }
 
+/// These refs are private scratch inputs to Git push, not user refs. The
+/// sibling lock serializes all Wheat updates; Git's conventional exclusive
+/// ref lock also prevents overwriting an existing lock owned by another writer.
+fn write_source_ref(held: &PrivateDirectory, name: &str, oid: gix::ObjectId) -> io::Result<()> {
+    use gix::bstr::ByteSlice as _;
+    gix::validate::reference::name_partial(name.as_bytes().as_bstr())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let (parents, leaf) = name.rsplit_once('/').expect("source ref has a parent");
+    let mut directories = parents.split('/');
+    let mut parent = held.open_child(OsStr::new(directories.next().expect("refs")))?;
+    for component in directories {
+        parent = parent.provision_child(OsStr::new(component), false)?;
+    }
+    let leaf = OsStr::new(leaf);
+    let mut lock = leaf.to_os_string();
+    lock.push(".lock");
+    let mut file = parent.create_file(&lock)?;
+    let result = writeln!(file, "{oid}");
+    drop(file);
+    let result = result.and_then(|()| parent.replace(&lock, leaf));
+    if result.is_err() {
+        let _ = parent.unlink(&lock);
+    }
+    result
+}
+
 fn initialize_bare(parent: &PrivateDirectory, name: &OsStr) -> io::Result<PrivateDirectory> {
     let temporary = format!(".git-projection-{}.tmp", uuid::Uuid::now_v7());
     let temporary = OsStr::new(&temporary);
@@ -488,6 +498,31 @@ mod tests {
         gix::init_bare(&projection).unwrap();
         assert!(super::verify_projection(&projection, &held).is_err());
         assert!(super::verify_projection(&moved, &held).is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn source_refs_are_published_through_the_held_projection() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("projection.git");
+        let lock = ProjectionLock::acquire(&path).unwrap();
+        let (_, held) = lock.open_or_initialize_bare(&path).unwrap();
+        let moved = scratch.path().join("held.git");
+        std::fs::rename(&path, &moved).unwrap();
+        gix::init_bare(&path).unwrap();
+        let name = "refs/wheat/tags/team/release";
+        let id = gix::ObjectId::from_hex(b"1234567890123456789012345678901234567890").unwrap();
+        super::write_source_ref(&held, name, id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(moved.join(name)).unwrap(),
+            format!("{id}\n")
+        );
+        assert!(!path.join(name).exists());
+        let lock_leaf = moved.join(format!("{name}.lock"));
+        std::fs::write(&lock_leaf, b"another writer").unwrap();
+        assert!(super::write_source_ref(&held, name, id).is_err());
+        assert_eq!(std::fs::read(&lock_leaf).unwrap(), b"another writer");
+        assert!(super::write_source_ref(&held, "refs/wheat/tags/../escape", id).is_err());
     }
 
     #[test]

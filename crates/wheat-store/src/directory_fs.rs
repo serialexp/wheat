@@ -1032,7 +1032,8 @@ impl PrivateDirectory {
         }
     }
 
-    pub(crate) fn replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    /// Atomically replace a leaf with another leaf in this directory.
+    pub fn replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory.replace(from, to)
@@ -1062,7 +1063,8 @@ impl PrivateDirectory {
         Ok(file)
     }
 
-    pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+    /// Unlink a leaf without following it.
+    pub fn unlink(&self, name: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory.unlink(name)
