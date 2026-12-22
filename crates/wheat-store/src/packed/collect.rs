@@ -56,7 +56,8 @@ pub(crate) struct BuiltCollection {
 /// removed.
 pub(crate) struct RetiredSegments {
     readers: Vec<SegmentReader>,
-    paths: Vec<PathBuf>,
+    directory: Arc<PrivateDirectory>,
+    sources: Vec<SealedSource>,
     pub(crate) segments: usize,
     pub(crate) bytes: u64,
 }
@@ -84,8 +85,8 @@ impl Drop for RetiredSegments {
         // Readers first: a file is removed once nothing has it open. A file that cannot
         // be removed now is not named by the catalog, so the next open removes it.
         self.readers.clear();
-        for path in &self.paths {
-            let _ = fs::remove_file(path);
+        for source in &self.sources {
+            let _ = self.directory.unlink(source.leaf());
         }
     }
 }
@@ -214,7 +215,8 @@ impl PackedCatalog {
 
         let mut retired = RetiredSegments {
             readers: Vec::with_capacity(old_sources.len()),
-            paths: Vec::with_capacity(old_sources.len()),
+            directory: Arc::clone(&self.held_segments),
+            sources: Vec::with_capacity(old_sources.len()),
             segments: old_sources.len(),
             bytes: stored_length_sum(&old_sources)?,
         };
@@ -226,7 +228,7 @@ impl PackedCatalog {
             {
                 retired.readers.push(reader);
             }
-            retired.paths.push(self.root.join(source.path));
+            retired.sources.push(source);
         }
         Ok(retired)
     }
@@ -337,4 +339,39 @@ pub(crate) fn build_collection(
         replacements,
         counts,
     })
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_segments_drop_cleans_the_original_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let segments = scratch.path().join(SEGMENTS_DIRECTORY);
+        fs::create_dir(&segments).unwrap();
+        let directory = Arc::new(PrivateDirectory::open(&segments, false).unwrap());
+        let source = SealedSource {
+            path: segment_source_path(0, 0, &[1; 32]),
+            generation: 0,
+            sequence: 0,
+            segment: [1; 32],
+            stored_length: 3,
+        };
+        let leaf = source.leaf().to_owned();
+        fs::write(segments.join(&leaf), b"old").unwrap();
+        let original = scratch.path().join("original");
+        fs::rename(&segments, &original).unwrap();
+        fs::create_dir(&segments).unwrap();
+        fs::write(segments.join(&leaf), b"replacement").unwrap();
+
+        drop(RetiredSegments {
+            readers: Vec::new(),
+            directory,
+            sources: vec![source],
+            segments: 1,
+            bytes: 3,
+        });
+        assert!(!original.join(&leaf).exists());
+        assert_eq!(fs::read(segments.join(&leaf)).unwrap(), b"replacement");
+    }
 }

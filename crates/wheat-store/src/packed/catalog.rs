@@ -118,6 +118,15 @@ struct SealedSource {
     segment: [u8; 32],
     stored_length: u64,
 }
+impl SealedSource {
+    fn leaf(&self) -> &OsStr {
+        OsStr::new(
+            self.path
+                .strip_prefix("segments/")
+                .expect("sealed source in segments"),
+        )
+    }
+}
 
 /// Where repack reads a record body from. `Segment` sorts first, so when a
 /// loose object also has a segment copy, deduplication keeps the segment one.
@@ -288,7 +297,7 @@ pub(crate) struct PackedCatalog {
     segments: PathBuf,
     catalogs: PathBuf,
     held_catalogs: PrivateDirectory,
-    held_segments: PrivateDirectory,
+    held_segments: Arc<PrivateDirectory>,
     index: Connection,
     /// A second connection to the locator, for appends: an [`AppendJob`] takes it
     /// and writes its rows while `index` serves reads.
@@ -1026,7 +1035,7 @@ impl PackedCatalog {
             segments,
             catalogs,
             held_catalogs,
-            held_segments,
+            held_segments: Arc::new(held_segments),
             _lock: lock,
             index,
             append_index: Some(append_index),
@@ -2532,12 +2541,15 @@ impl PackedCatalog {
         let old_sources = std::mem::replace(&mut self.sealed_sources, new_sources);
         self.rebuild_index()?;
         for source in old_sources {
-            let path = self.root.join(source.path);
-            if path.exists() {
-                fs::remove_file(path)?;
+            match self.held_segments.unlink(source.leaf()) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
             }
         }
-        self.durability.sync_directory(&self.segments)?;
+        if self.durability == Durability::Durable {
+            self.held_segments.sync()?;
+        }
         remove_unreachable_publications(
             &self.held_segments,
             &self.held_catalogs,
