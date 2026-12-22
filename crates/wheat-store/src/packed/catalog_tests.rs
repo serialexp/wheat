@@ -289,7 +289,10 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
         let step = step.into_string().unwrap().leak();
         CATALOG_RECOVERY_TEST.with(|test| test.set(Some(step)));
         let root = std::env::var_os(ROOT).unwrap();
-        let _store = PackedCatalog::open(root, crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::open(root, crate::Durability::Durable).unwrap();
+        if step == "catalog-head-replaced" {
+            repack(&mut store).unwrap();
+        }
         panic!("did not reach recovery cut {step}");
     }
 
@@ -328,10 +331,6 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
             "cut {step}: {}",
             String::from_utf8_lossy(&child.stderr)
         );
-        assert_eq!(
-            fs::read(root.path().join("catalog.head")).unwrap(),
-            old_head
-        );
     };
     for _ in 0..replacements {
         cut("segment-unlinked");
@@ -351,6 +350,27 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
         }
         assert_eq!(publication_names(root.path()), retained);
         assert!(!root.path().join("repack.intent").exists());
+        assert_eq!(
+            fs::read(root.path().join("catalog.head")).unwrap(),
+            old_head
+        );
+    }
+
+    cut("catalog-head-replaced");
+    let new_head = fs::read(root.path().join("catalog.head")).unwrap();
+    assert_ne!(new_head, old_head);
+    cut("intent-unlinked");
+    for _ in 0..2 {
+        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        for value in values {
+            assert_value(&mut store, value);
+        }
+        assert_eq!(publication_names(root.path()).1.len(), 1);
+        assert!(!root.path().join("repack.intent").exists());
+        assert_eq!(
+            fs::read(root.path().join("catalog.head")).unwrap(),
+            new_head
+        );
     }
 }
 

@@ -122,6 +122,23 @@ pub fn sync_directory_handle(directory: &File) -> io::Result<()> {
     directory.sync_all()
 }
 
+/// Request a device-cache flush after syncing namespace changes on this volume.
+#[cfg(target_os = "macos")]
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: the borrowed regular file holds the fd open across the syscall.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn fsync(file: impl std::os::fd::AsFd) -> io::Result<()> {
     use std::os::fd::AsRawFd;

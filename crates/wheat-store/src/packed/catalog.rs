@@ -1028,6 +1028,15 @@ impl PackedCatalog {
             }
             Err(error) => return Err(error),
         };
+        let authority = read_catalog_authority(&catalogs, durable_head)?;
+        // An interrupted publisher may have replaced the head but not yet
+        // flushed the rename. Make the observed authority durable before
+        // retiring anything the previous authority could still reference.
+        #[cfg(target_os = "macos")]
+        if unclean && durability == Durability::Durable {
+            session.root.sync()?;
+            crate::durability::full_sync(&session.root.read_file(OsStr::new(CATALOG_HEAD_FILE))?)?;
+        }
         recover_repack_intent(
             &session.root,
             &held_segments,
@@ -1035,7 +1044,6 @@ impl PackedCatalog {
             durable_head,
             durability,
         )?;
-        let authority = read_catalog_authority(&catalogs, durable_head)?;
         let mut active = recover_active(&session.root, durability, unclean)?;
         if active_was_sealed(&root, authority.as_ref(), &active)? {
             if ancestors_pending {
@@ -3049,6 +3057,8 @@ fn retire_active(
     replacement.renamed(name);
     if durability == Durability::Durable {
         root.sync()?;
+        #[cfg(target_os = "macos")]
+        replacement.sync(durability)?;
     }
     *active = replacement;
     Ok(())
@@ -3748,7 +3758,7 @@ fn recover_repack_intent(
                     // The snapshot is the record of which segment leaves to retire.
                     // On Darwin flush the device after syncing their directory.
                     #[cfg(target_os = "macos")]
-                    input.sync_all()?;
+                    crate::durability::full_sync(&input)?;
                 }
                 catalog_recovery_cut("segments-durable");
                 catalogs.unlink(snapshot_name)?;
@@ -3760,7 +3770,7 @@ fn recover_repack_intent(
         if durability == Durability::Durable {
             catalogs.sync()?;
             #[cfg(target_os = "macos")]
-            input.sync_all()?;
+            crate::durability::full_sync(&input)?;
         }
     }
     // The authoritative head is self-describing. Do not retire the intent
@@ -3847,12 +3857,22 @@ fn atomic_write(
     bytes: &[u8],
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    with_catalog_temporary(root, bytes, durability, |temporary| {
-        Ok(root.replace(temporary, name)?)
+    let file = with_catalog_temporary(root, bytes, durability, |temporary| {
+        root.replace(temporary, name)?;
+        if name == OsStr::new(CATALOG_HEAD_FILE) {
+            catalog_recovery_cut("catalog-head-replaced");
+        }
+        Ok(())
     })?;
     if durability == Durability::Durable {
         root.sync()?;
+        // The file was synced before rename. On Darwin, the directory fsync
+        // needs a subsequent device barrier before this record can authorize
+        // irreversible retirement of the previous authority.
+        #[cfg(target_os = "macos")]
+        crate::durability::full_sync(&file)?;
     }
+    drop(file);
     Ok(())
 }
 
@@ -3862,14 +3882,14 @@ fn with_catalog_temporary(
     bytes: &[u8],
     durability: Durability,
     consume: impl FnOnce(&OsStr) -> Result<(), CatalogError>,
-) -> Result<(), CatalogError> {
+) -> Result<File, CatalogError> {
     let (name, mut file) = reserve_catalog_temporary(root)?;
     let temporary = temporary_leaf(&name);
     let result = (|| {
         file.write_all(bytes)?;
         durability.sync_file(&file)?;
-        drop(file);
-        consume(temporary)
+        consume(temporary)?;
+        Ok(file)
     })();
     if result.is_err() {
         let _ = root.unlink(temporary);
