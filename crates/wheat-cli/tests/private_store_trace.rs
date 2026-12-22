@@ -93,6 +93,17 @@ impl Audit {
         roots: &[&Path],
         command: &Command,
     ) -> Result<Output> {
+        self.run_with_checkout(operation, cwd, roots, command, None)
+    }
+
+    fn run_with_checkout(
+        &mut self,
+        operation: &str,
+        cwd: &Path,
+        roots: &[&Path],
+        command: &Command,
+        checkout: Option<(&Path, &Path, &checker::GitTools)>,
+    ) -> Result<Output> {
         let cwd = cwd
             .canonicalize()
             .context("canonicalizing trace initial cwd")?;
@@ -100,7 +111,7 @@ impl Audit {
         let mut tracer = Command::new("strace");
         tracer
             .current_dir(&cwd)
-            .args(["-f", "-yy", "-qq", "-s", "4096", "-e", TRACE_SYSCALLS, "-o"])
+            .args(["-f", "-yy", "-q", "-s", "4096", "-e", TRACE_SYSCALLS, "-o"])
             .arg(&trace_path)
             .arg("--")
             .arg(command.get_program())
@@ -127,13 +138,28 @@ impl Audit {
         let output = tracer
             .output()
             .context("running strace (is it installed and is ptrace allowed?)")?;
-        let findings = (|| -> Result<Vec<String>> {
+        let report = (|| -> Result<checker::Report> {
             let trace = fs::read_to_string(&trace_path).context("reading strace output")?;
             ensure!(!trace.trim().is_empty(), "strace produced an empty trace");
-            checker::audit(&trace, roots, operation, &cwd).map_err(anyhow::Error::msg)
+            checker::audit_with_checkout(&trace, roots, operation, &cwd, checkout)
+                .map_err(anyhow::Error::msg)
         })();
-        let findings = match findings {
-            Ok(findings) => findings,
+        let findings = match report {
+            Ok(report) => {
+                if checkout.is_some() {
+                    eprintln!(
+                        "{operation}: {} operands attributed to Git in its held checkout",
+                        report.checkout_handoffs.len()
+                    );
+                }
+                // The review still gates on the raw report. Classification cannot
+                // hide a mutation, even if it matches the candidate handoff.
+                report
+                    .findings
+                    .into_iter()
+                    .chain(report.checkout_handoffs)
+                    .collect()
+            }
             Err(error) => vec![format!("{operation}: could not audit trace: {error:#}")],
         };
         if !findings.is_empty() || !output.status.success() {
@@ -415,12 +441,46 @@ fn submodule_checkout(audit: &mut Audit) -> Result<()> {
             &base,
         ],
     );
-    audit.run("submodule-checkout", &root, &[&stores, &store], &command)?;
+    let tools = submodule_git_tools()?;
+    audit.run_with_checkout(
+        "submodule-checkout",
+        &root,
+        &[&stores, &store],
+        &command,
+        Some((Path::new(WHEAT), &workspace.join(".wheat"), &tools)),
+    )?;
     ensure!(
         fs::read(workspace.join("vendor/lib/lib.txt"))? == b"one\n",
         "submodule checkout did not reach the pinned commit"
     );
     Ok(())
+}
+
+fn submodule_git_tools() -> Result<checker::GitTools> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let launcher = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .context("locating the fixture Git executable")?
+        .canonicalize()?;
+    let output = successful(
+        &Command::new(&launcher),
+        Command::new(&launcher).arg("--exec-path").output()?,
+    )?;
+    let exec_path = Path::new(std::str::from_utf8(&output.stdout)?.trim()).canonicalize()?;
+    Ok(checker::GitTools {
+        launcher,
+        installed: exec_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|prefix| prefix.join("bin/git").canonicalize().ok()),
+        dispatcher: exec_path.join("git").canonicalize().ok(),
+        http: exec_path.join("git-remote-http").canonicalize().ok(),
+    })
 }
 
 const PARENT: &str = "team/repo";

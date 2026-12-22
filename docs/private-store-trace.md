@@ -61,3 +61,20 @@ packed interrupted-temporary cleanup during both `status` and `repack`, and
 pathname opens and cleanup of the SQLite locator and sidecars. The source audit
 with 24 exact allowances removed independently identified all 24 calls, including
 loose-object creation/publication and both packed loose temporary cleanup sites.
+## Submodule checkout handoff
+
+The checkout fixture attributes pathname operands to Git only after Wheat has
+created the checkout beneath a private stage with `mkdirat`, and the Git child
+has entered that checkout with `fchdir` before `execve`. The classifier tracks
+successful execs and the fixture's known Git and HTTP helper executables. Both
+operands of a move or link must stay in the live checkout, as must the kernel's
+reported destination of a successful open. Publication retires the stage from
+classification. Wheat-owned operations and unattributed child operations still
+use the ordinary rule. This is evidence for the HTTP fixture, not a sandbox or
+an exemption for arbitrary external commands, and the raw report retains every
+operand.
+
+On the fifth-review replay, Git's clone, HTTP helper and detached checkout
+accounted for all 206 checkout-stage operands (109, 69 and 28 respectively).
+Wheat's stage creation, exchange and cleanup generated no flagged stage
+operands. The total remained 409 before projection and SQLite review.

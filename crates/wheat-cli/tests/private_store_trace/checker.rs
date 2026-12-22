@@ -8,12 +8,35 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) fn audit(
+#[path = "submodule.rs"]
+mod submodule;
+pub(crate) use submodule::Tools as GitTools;
+
+pub(crate) struct Report {
+    pub(crate) findings: Vec<String>,
+    pub(crate) checkout_handoffs: Vec<String>,
+}
+
+#[cfg(test)]
+fn audit(
     trace: &str,
     roots: &[&Path],
     operation: &str,
     initial_cwd: &Path,
 ) -> Result<Vec<String>, String> {
+    Ok(audit_with_checkout(trace, roots, operation, initial_cwd, None)?.findings)
+}
+
+pub(crate) fn audit_with_checkout(
+    trace: &str,
+    roots: &[&Path],
+    operation: &str,
+    initial_cwd: &Path,
+    checkout: Option<(&Path, &Path, &GitTools)>,
+) -> Result<Report, String> {
+    let mut checkout =
+        checkout.map(|(wheat, control, tools)| submodule::Checkout::new(wheat, control, tools));
+    let mut checkout_handoffs = Vec::new();
     let mut unfinished = HashMap::new();
     let mut directories: HashMap<String, PathBuf> = HashMap::new();
     let mut findings = Vec::new();
@@ -25,7 +48,14 @@ pub(crate) fn audit(
             return Err(format!("missing strace task id: {line}"));
         }
         let text = text.trim_start();
-        if text.starts_with("--- ") || text.starts_with("+++ ") {
+        if text.starts_with("+++ ") {
+            directories.remove(pid);
+            if let Some(checkout) = &mut checkout {
+                checkout.exit(pid);
+            }
+            continue;
+        }
+        if text.starts_with("--- ") {
             continue;
         }
         if let Some(start) = text.strip_suffix("<unfinished ...>") {
@@ -61,6 +91,9 @@ pub(crate) fn audit(
             .strip_prefix("= ")
             .ok_or_else(|| text.to_owned())?;
         let cwd = directories.get(pid).map_or(initial_cwd, PathBuf::as_path);
+        if let Some(checkout) = &mut checkout {
+            checkout.observe(pid, call, arguments, result)?;
+        }
         if matches!(call, "clone" | "clone3" | "fork" | "vfork") {
             let child = result.split_whitespace().next().unwrap_or_default();
             if child.parse::<u32>().is_ok_and(|id| id > 0) {
@@ -95,7 +128,12 @@ pub(crate) fn audit(
         } else {
             None
         };
-        for &(path_arg, dir_arg) in layout.paths {
+        let stage = checkout
+            .as_ref()
+            .and_then(|checkout| checkout.writer_stage(pid));
+        let mut within_stage = stage.is_some();
+        let mut mutations = [None, None];
+        for (operand, &(path_arg, dir_arg)) in layout.paths.iter().enumerate() {
             let raw_path = args.get(path_arg).ok_or_else(|| text.to_owned())?;
             if call == "utimensat" && *raw_path == "NULL" {
                 // Linux's futimens uses a null path to mutate an already-open file.
@@ -119,6 +157,14 @@ pub(crate) fn audit(
             } else {
                 None
             };
+            within_stage &= stage.is_some_and(|stage| {
+                let beneath = |path: &Path| path != stage && path.starts_with(stage);
+                !spelling
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                    && beneath(&resolved)
+                    && actual.as_deref().is_none_or(beneath)
+            });
             if !private(&resolved) && !actual.as_deref().is_some_and(private) {
                 continue;
             }
@@ -146,21 +192,25 @@ pub(crate) fn audit(
                 call != "fchmodat"
             };
             if !(leaf && anchored && no_follow) {
-                findings.push(format!(
-                    "{operation}: {call} {}: {text}",
-                    actual
-                        .as_deref()
-                        .filter(|path| private(path))
-                        .unwrap_or(&resolved)
-                        .display()
-                ));
+                mutations[operand] = Some(actual.filter(|path| private(path)).unwrap_or(resolved));
+            }
+        }
+        for path in mutations.into_iter().flatten() {
+            let finding = format!("{operation}: {call} {}: [pid {pid}] {text}", path.display());
+            if within_stage {
+                checkout_handoffs.push(finding);
+            } else {
+                findings.push(finding);
             }
         }
     }
     if !unfinished.is_empty() {
         return Err("trace ended with unfinished syscalls".into());
     }
-    Ok(findings)
+    Ok(Report {
+        findings,
+        checkout_handoffs,
+    })
 }
 
 struct Mutation {
@@ -355,4 +405,55 @@ fn private_store_trace_requires_a_real_base_and_checks_openat2() {
     assert!(findings[0].contains("/store/bad"));
     assert!(findings[1].contains("4<relative>"));
     assert!(findings[2].contains(r#""not\vutf-8\377""#));
+}
+#[test]
+fn private_store_trace_attributes_only_git_writers_inside_the_live_held_stage() {
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let git = executable.display();
+    let wheat = Path::new("/bin/wheat-test");
+    let control = Path::new("/work/.wheat");
+    let leaf = ".submodule-01a29b33-7a7b-7511-85b6-7458260cfdd8.tmp";
+    let parent = format!("{}/{leaf}", control.display());
+    let stage = format!("{parent}/checkout");
+    let trace = format!(
+        r#"1 execve("/bin/wheat-test", ["wheat-test"], NULL) = 0
+1 mkdirat(3</work/.wheat>, "{leaf}", 0700) = 0
+1 mkdirat(4<{parent}>, "checkout", 0755) = 0
+1 clone(child_stack=NULL, flags=SIGCHLD) = 2
+2 fchdir(5<{stage}>) = 0
+2 execve("{git}", ["git", "clone", "--", "url", "."], NULL) = 0
+2 unlink(".git/inside") = 0
+1 unlink("{stage}/wheat-owned") = 0
+2 rename(".git/inside", "/outside/leak") = 0
+2 openat(AT_FDCWD, "leaf", O_RDWR) = 9</outside/alias>
+2 openat(AT_FDCWD, "leaf", O_RDWR) = 9</work/.wheat/config.lock>
+1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 chdir("{stage}") = 0
+3 execve("{git}", ["git", "clone", "--", "url", "."], NULL) = 0
+3 unlink(".git/no-fd") = 0
+1 renameat2(4<{parent}>, "checkout", 8</work>, "published", RENAME_NOREPLACE) = 0
+2 unlink(".git/after-publication") = 0"#
+    );
+    let tools = GitTools {
+        launcher: executable,
+        installed: None,
+        dispatcher: None,
+        http: None,
+    };
+    let report = audit_with_checkout(
+        &trace,
+        &[],
+        "submodule-checkout",
+        Path::new("/work"),
+        Some((wheat, control, &tools)),
+    )
+    .unwrap();
+    assert_eq!(
+        report.checkout_handoffs.len(),
+        1,
+        "{:?}",
+        report.checkout_handoffs
+    );
+    assert!(report.checkout_handoffs[0].contains("[pid 2]"));
+    assert_eq!(report.findings.len(), 6, "{:?}", report.findings);
 }
