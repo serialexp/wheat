@@ -118,7 +118,7 @@ mod platform {
     }
 
     #[derive(Debug)]
-    pub(crate) struct Directory(pub(super) File);
+    pub(crate) struct Directory(pub(crate) File);
 
     impl Directory {
         /// All publication parents are walked from the OS root or working directory.

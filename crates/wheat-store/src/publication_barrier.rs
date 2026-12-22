@@ -106,6 +106,16 @@ impl<'a> PublicationBarrier<'a> {
         directory.sync()
     }
 
+    /// Sync a held directory and its reachable ancestors on this volume.
+    /// Used at first publication, when an existing enclosing link may be the
+    /// visible result of a failed setup operation rather than durable state.
+    pub fn sync_held_ancestors(&self, directory: &File) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.sync_store_ancestors(&Directory(directory.try_clone()?));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.sync_directory(directory)
+    }
+
     pub fn sync_private_ancestors(&self, directory: &PrivateDirectory) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return self.sync_store_ancestors(directory.held());

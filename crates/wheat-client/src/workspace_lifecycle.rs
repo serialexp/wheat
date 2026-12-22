@@ -140,7 +140,11 @@ impl NewStore {
 
     /// Create the identity record in the directory owned by this setup.
     pub fn create_metadata(&self) -> Result<StoreMetadata> {
-        StoreMetadata::create_in(self.root_directory()?)
+        let owned = self
+            .made_root
+            .as_ref()
+            .context("new store was not created")?;
+        StoreMetadata::create_in(&owned.directory, Some(&owned.parent))
             .with_context(|| format!("create store metadata in {}", self.root.display()))
     }
 
@@ -521,6 +525,32 @@ pub fn initialize_workspace_directory(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn creating_store_metadata_flushes_the_enclosing_link() {
+        use wheat_store::publication_fault::capture;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_root = tmp.path().join("store");
+        let mut store = NewStore::place(tmp.path(), StoreLocation::Explicit(&store_root)).unwrap();
+        store.create().unwrap();
+        let dir_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+        // Cut at the second directory sync: after name visibility but before
+        // terminal device flush may acknowledge the enclosing store link.
+        let (result, sites) = capture(Some(4), || store.create_metadata());
+        assert_eq!(sites[3..], [dir_sync, dir_sync]);
+        assert!(result.is_err());
+        assert!(StoreMetadata::read(&store_root).is_ok());
+        assert!(
+            store.create_metadata().is_err(),
+            "a failed install cannot replace visible identity"
+        );
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

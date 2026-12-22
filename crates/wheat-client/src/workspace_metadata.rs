@@ -175,11 +175,11 @@ impl StoreMetadata {
     pub fn create(root: &Path) -> Result<Self> {
         let directory = sys::open_directory(root)
             .with_context(|| format!("open Wheat store {}", root.display()))?;
-        Self::create_in(&directory)
+        Self::create_in(&directory, None)
             .with_context(|| format!("create {} in {}", STORE_METADATA_FILE, root.display()))
     }
 
-    pub(crate) fn create_in(directory: &File) -> Result<Self> {
+    pub(crate) fn create_in(directory: &File, enclosing_parent: Option<&File>) -> Result<Self> {
         let metadata = Self {
             store_id: Uuid::now_v7(),
         };
@@ -194,7 +194,11 @@ impl StoreMetadata {
             &bytes,
             0o666,
         )?
-        .publish(Rename::NoReplace, "client.store-metadata.create")?;
+        .publish_with_parent(
+            Rename::NoReplace,
+            "client.store-metadata.create",
+            enclosing_parent,
+        )?;
         Ok(metadata)
     }
 
@@ -520,7 +524,7 @@ impl PreparedMetadata {
         let finish = || {
             barrier.sync_directory(&self.directory)?;
             if let Some(parent) = enclosing_parent {
-                barrier.sync_directory(parent)?;
+                barrier.sync_held_ancestors(parent)?;
             }
             barrier.finish()?.acknowledge();
             Ok(())
@@ -804,14 +808,17 @@ mod tests {
         };
         let (result, sites) = run(None);
         result.unwrap();
-        assert_eq!(
-            &sites[2..],
-            [
-                "client.prepared-metadata.rename",
-                directory_sync,
-                directory_sync,
-                "durability.device-flush",
-            ]
+        assert_eq!(sites[2], "client.prepared-metadata.rename");
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+        let directory_barriers = &sites[3..sites.len() - 1];
+        assert!(
+            directory_barriers.len() >= 3,
+            "must also sync the workspace root's enclosing directory: {sites:?}"
+        );
+        assert!(
+            directory_barriers
+                .iter()
+                .all(|site| *site == directory_sync)
         );
         for cut in 3..sites.len() {
             let (result, reached) = run(Some(cut));
