@@ -287,7 +287,7 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
     const ROOT: &str = "WHEAT_TEST_REPACK_RECOVERY_ROOT";
     if let Some(step) = std::env::var_os(CHILD) {
         let step = step.into_string().unwrap().leak();
-        REPACK_RECOVERY_TEST.with(|test| test.set(Some(step)));
+        CATALOG_RECOVERY_TEST.with(|test| test.set(Some(step)));
         let root = std::env::var_os(ROOT).unwrap();
         let _store = PackedCatalog::open(root, crate::Durability::Durable).unwrap();
         panic!("did not reach recovery cut {step}");
@@ -1136,6 +1136,88 @@ fn a_log_sealed_before_a_crash_in_retirement_is_retired_on_open_not_sealed_again
     assert_eq!(sealed_record_counts(&mut reopened), [2, 1]);
     for value in sealed.into_iter().chain([later]) {
         assert_value(&mut reopened, value);
+    }
+}
+
+#[test]
+fn active_log_recovers_across_repeated_process_exits() {
+    use std::{io::Write, process::Command};
+
+    const TEST: &str = "packed::catalog_tests::active_log_recovers_across_repeated_process_exits";
+    const STEP: &str = "WHEAT_TEST_ACTIVE_RECOVERY_STEP";
+    const ROOT: &str = "WHEAT_TEST_ACTIVE_RECOVERY_ROOT";
+    if let Ok(step) = std::env::var(STEP) {
+        let step = step.leak();
+        CATALOG_RECOVERY_TEST.with(|test| test.set(Some(step)));
+        let root = std::env::var_os(ROOT).unwrap();
+        let _store = PackedCatalog::open(root, crate::Durability::Durable).unwrap();
+        panic!("did not reach recovery cut {step}");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cut = |step| {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(STEP, step)
+            .env(ROOT, root.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(71),
+            "cut {step}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    };
+    let durable = crate::Durability::Durable;
+    let log = root.path().join(ACTIVE_FILE);
+    fs::write(&log, [0; 4]).unwrap();
+    cut("active-unwritten-unlinked");
+    cut("active-created");
+
+    let sealed = [
+        record(b"active recovery one"),
+        record(b"active recovery two"),
+    ];
+    let tail = record(b"active recovery after retirement");
+    {
+        let mut catalog =
+            PackedCatalog::open_with_test_threshold(root.path(), durable, u64::MAX).unwrap();
+        catalog.put_records(&sealed).unwrap();
+    }
+    let len = fs::metadata(&log).unwrap().len();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(&[0; 7])
+        .unwrap();
+    cut("active-truncated");
+    assert_eq!(fs::metadata(&log).unwrap().len(), len);
+    {
+        let mut catalog = PackedCatalog::open_with_test_threshold(root.path(), durable, 1).unwrap();
+        for record in sealed {
+            assert_value(&mut catalog, record);
+        }
+        catalog.test_set_seal_failpoint(SealFailpoint::DuringRetirement);
+        assert!(catalog.put_records(&[tail]).is_err());
+    }
+    for step in [
+        "active-retirement-temp-unlinked",
+        "active-retirement-temp-created",
+        "active-retirement-temp-synced",
+        "active-retirement-replaced",
+    ] {
+        cut(step);
+    }
+    assert!(!root.path().join(NEXT_ACTIVE_FILE).exists());
+    let mut catalog = PackedCatalog::open_with_test_threshold(root.path(), durable, 1).unwrap();
+    assert_eq!(sealed_record_counts(&mut catalog), [2]);
+    assert_eq!(catalog.physical_authority().unwrap().active.object_count, 0);
+    catalog.put_records(&[tail]).unwrap();
+    assert_eq!(sealed_record_counts(&mut catalog), [2, 1]);
+    for record in sealed.into_iter().chain([tail]) {
+        assert_value(&mut catalog, record);
     }
 }
 

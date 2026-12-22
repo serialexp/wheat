@@ -1036,7 +1036,7 @@ impl PackedCatalog {
             durability,
         )?;
         let authority = read_catalog_authority(&catalogs, durable_head)?;
-        let mut active = recover_active(&session.root, durability)?;
+        let mut active = recover_active(&session.root, durability, unclean)?;
         if active_was_sealed(&root, authority.as_ref(), &active)? {
             if ancestors_pending {
                 sync_created_ancestors(&root, durability)?;
@@ -2930,11 +2930,20 @@ fn delta_layout(
 fn recover_active(
     root: &Arc<PrivateDirectory>,
     durability: Durability,
+    unclean: bool,
 ) -> Result<ActiveSegment, CatalogError> {
     let name = OsStr::new(ACTIVE_FILE);
     match ActiveSegment::recover_in(Arc::clone(root), name.to_owned()) {
         Ok((active, torn)) => {
             if torn {
+                catalog_recovery_cut("active-truncated");
+            }
+            if durability == Durability::Durable && unclean {
+                // A prior open may have created or replaced this log and
+                // crashed before syncing the name, even if it parses now.
+                root.sync()?;
+            }
+            if torn || unclean {
                 active.sync(durability)?;
             }
             return Ok(active);
@@ -2942,14 +2951,18 @@ fn recover_active(
         Err(ActiveError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         // Only the first creation writes this path in place: retirement renames
         // a synced log over it. No append can have followed an unfinished header.
-        Err(ActiveError::Unwritten) => root.unlink(name)?,
+        Err(ActiveError::Unwritten) => {
+            root.unlink(name)?;
+            catalog_recovery_cut("active-unwritten-unlinked");
+        }
         Err(error) => return Err(error.into()),
     }
     let active = ActiveSegment::create_in(Arc::clone(root), name.to_owned(), 0)?;
-    active.sync(durability)?;
+    catalog_recovery_cut("active-created");
     if durability == Durability::Durable {
         root.sync()?;
     }
+    active.sync(durability)?;
     Ok(active)
 }
 
@@ -3016,13 +3029,15 @@ fn retire_active(
         .ok_or(CatalogError::Corrupt("active generation overflow"))?;
     let temporary = OsStr::new(NEXT_ACTIVE_FILE);
     match root.unlink(temporary) {
-        Ok(()) => {}
+        Ok(()) => catalog_recovery_cut("active-retirement-temp-unlinked"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     let mut replacement =
         ActiveSegment::create_in(Arc::clone(root), temporary.to_owned(), next_generation)?;
+    catalog_recovery_cut("active-retirement-temp-created");
     replacement.sync(durability)?;
+    catalog_recovery_cut("active-retirement-temp-synced");
     if fail_before_rename {
         return Err(CatalogError::Corrupt(
             "test failure during active retirement",
@@ -3030,6 +3045,7 @@ fn retire_active(
     }
     let name = OsStr::new(ACTIVE_FILE);
     root.replace(temporary, name)?;
+    catalog_recovery_cut("active-retirement-replaced");
     replacement.renamed(name);
     if durability == Durability::Durable {
         root.sync()?;
@@ -3734,9 +3750,9 @@ fn recover_repack_intent(
                     #[cfg(target_os = "macos")]
                     input.sync_all()?;
                 }
-                repack_recovery_cut("segments-durable");
+                catalog_recovery_cut("segments-durable");
                 catalogs.unlink(snapshot_name)?;
-                repack_recovery_cut("snapshot-unlinked");
+                catalog_recovery_cut("snapshot-unlinked");
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -3749,10 +3765,10 @@ fn recover_repack_intent(
     }
     // The authoritative head is self-describing. Do not retire the intent
     // until all rollback evidence is no longer needed.
-    repack_recovery_cut("before-intent-unlink");
+    catalog_recovery_cut("before-intent-unlink");
     match root.unlink(name) {
         Ok(()) => {
-            repack_recovery_cut("intent-unlinked");
+            catalog_recovery_cut("intent-unlinked");
             if durability == Durability::Durable {
                 root.sync()?;
             }
@@ -3804,15 +3820,15 @@ fn rollback_repack_segments(
         }
         drop(reader);
         segments.unlink(name)?;
-        repack_recovery_cut("segment-unlinked");
+        catalog_recovery_cut("segment-unlinked");
     }
     Ok(())
 }
 
 #[inline]
-fn repack_recovery_cut(_step: &str) {
+fn catalog_recovery_cut(_step: &str) {
     #[cfg(test)]
-    REPACK_RECOVERY_TEST.with(|test| {
+    CATALOG_RECOVERY_TEST.with(|test| {
         if test.get() == Some(_step) {
             // Exit the child without unwinding or running Session::drop.
             std::process::exit(71);
@@ -3822,7 +3838,7 @@ fn repack_recovery_cut(_step: &str) {
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static REPACK_RECOVERY_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CATALOG_RECOVERY_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 fn atomic_write(
