@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -206,6 +206,27 @@ impl StoreMetadata {
         let path = root.join(STORE_METADATA_FILE);
         let record = decode_store_metadata(&read_bounded(&path)?)
             .with_context(|| format!("unsupported Wheat store metadata at {}", path.display()))?;
+        Ok(Self {
+            store_id: record.store_id,
+        })
+    }
+
+    /// A new workspace will persist this identity, unlike discovery/inspection.
+    pub(crate) fn adopt_for_workspace(root: &Path) -> Result<Self> {
+        let directory = sys::open_directory(root)?;
+        let file = open_regular_metadata(&directory, STORE_METADATA_FILE)?;
+        let path = root.join(STORE_METADATA_FILE);
+        let record = decode_store_metadata(&read_metadata_bytes(&file, &path)?)
+            .with_context(|| format!("unsupported Wheat store metadata at {}", path.display()))?;
+        let barrier = PublicationBarrier::new("client.store-metadata.adopt", &file)?;
+        barrier.sync_held_ancestors(&directory)?;
+        barrier.finish()?.acknowledge();
+        sys::verified_path::verify_directory(&directory, root)?;
+        let installed = open_regular_metadata(&directory, STORE_METADATA_FILE)?;
+        ensure!(
+            sys::same_file_handles(&installed, &file)?,
+            "store metadata changed during adoption"
+        );
         Ok(Self {
             store_id: record.store_id,
         })
@@ -612,6 +633,28 @@ fn read_metadata_bytes(file: &File, path: &Path) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn checked_store_adoption_repeats_the_terminal_barrier_without_rewriting_identity() {
+        use wheat_store::publication_fault::capture;
+        let root = tempfile::tempdir().unwrap();
+        let original = StoreMetadata::create(root.path()).unwrap();
+        let (inspection, read_sites) = capture(None, || StoreMetadata::read(root.path()));
+        assert_eq!(inspection.unwrap(), original);
+        assert!(read_sites.is_empty());
+        let adopt = || StoreMetadata::adopt_for_workspace(root.path());
+        let (normal, sites) = capture(None, adopt);
+        assert_eq!(normal.unwrap(), original);
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+        for cut in [0, sites.len() - 1] {
+            let (failed, trace) = capture(Some(cut), adopt);
+            assert!(failed.is_err());
+            assert_eq!(trace, sites[..=cut]);
+            assert_eq!(StoreMetadata::read(root.path()).unwrap(), original);
+        }
+        assert_eq!(adopt().unwrap(), original);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

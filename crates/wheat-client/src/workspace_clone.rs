@@ -83,10 +83,14 @@ pub fn clone_local(
             store
         }
     };
-    let store = StoreMetadata::read(&store_root)?;
     let repository = open(&store_root)?;
     let _operation =
         crate::rewrite_transaction::StoreOperationGuard::acquire(&store_root, &repository)?;
+    let store = StoreMetadata::adopt_for_workspace(&store_root)?;
+    ensure!(
+        store.store_id == repository.store_id,
+        "store identity changed while opening it"
+    );
     if !shown.is_empty() {
         hidden_labels::update_shown(&store_root, shown, &[])?;
     }
