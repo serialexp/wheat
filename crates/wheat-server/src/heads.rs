@@ -103,8 +103,9 @@ impl HeadStore for LocalPublicationStore {
         &self,
         key: &[u8; 16],
     ) -> Result<(RepositoryHead, ReceiptLookup), PublicationError> {
-        let (head, receipts) = blocking(self, |store| store.read_with_receipts()).await?;
-        Ok((head, local_lookup(&receipts, key)))
+        let key = *key;
+        let (head, receipts) = blocking(self, move |store| store.read_for_receipt(&key)).await?;
+        Ok((head, local_lookup(&receipts, &key)))
     }
 
     async fn advance(

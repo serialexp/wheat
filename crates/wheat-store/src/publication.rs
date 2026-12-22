@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -10,7 +11,7 @@ use wheat_core::{
 };
 
 use crate::{
-    Durability,
+    Durability, PublicationBarrier,
     directory_fs::{Directory, PrivateDirectory},
 };
 
@@ -151,6 +152,13 @@ impl LocalPublicationStore {
         &self,
         directory: &PrivateDirectory,
     ) -> Result<RepositoryHeadRecord, PublicationError> {
+        Ok(self.open_record_unlocked(directory)?.0)
+    }
+
+    fn open_record_unlocked(
+        &self,
+        directory: &PrivateDirectory,
+    ) -> Result<(RepositoryHeadRecord, File), PublicationError> {
         let name = self
             .head_path
             .file_name()
@@ -165,7 +173,23 @@ impl LocalPublicationStore {
         };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        decode_repository_head(&bytes).map_err(|_| PublicationError::CorruptHead)
+        let record = decode_repository_head(&bytes).map_err(|_| PublicationError::CorruptHead)?;
+        Ok((record, file))
+    }
+
+    fn settle_observed_record(
+        &self,
+        directory: &PrivateDirectory,
+        file: &File,
+    ) -> Result<(), PublicationError> {
+        if self.durability == Durability::Durable {
+            // A durable writer syncs bytes before rename; the remaining proof is
+            // the namespace and terminal device flush for the record just read.
+            let barrier = PublicationBarrier::new("store.repository-head.observed", file)?;
+            barrier.sync_private_directory(directory)?;
+            barrier.finish()?.acknowledge();
+        }
+        Ok(())
     }
 
     /// The head and the receipts of the publishes it keeps, oldest first.
@@ -174,6 +198,22 @@ impl LocalPublicationStore {
     ) -> Result<(RepositoryHead, Vec<PublishReceiptRecord>), PublicationError> {
         let record = self.with_lock(|directory| self.read_record_unlocked(directory))?;
         Ok((RepositoryHead::of(&record), record.receipts))
+    }
+
+    /// Reads the current head and receipts for a potential replay. Only a hit
+    /// can acknowledge an existing publication, so settle its record under the
+    /// same lock, through the inode that supplied the receipt. A miss is read-only.
+    pub fn read_for_receipt(
+        &self,
+        key: &[u8; 16],
+    ) -> Result<(RepositoryHead, Vec<PublishReceiptRecord>), PublicationError> {
+        self.with_lock(|directory| {
+            let (record, file) = self.open_record_unlocked(directory)?;
+            if record.receipts.iter().any(|receipt| &receipt.key == key) {
+                self.settle_observed_record(directory, &file)?;
+            }
+            Ok((RepositoryHead::of(&record), record.receipts))
+        })
     }
 
     /// [`PublicationStore::compare_and_advance`] that also records `receipts`, the
@@ -267,14 +307,31 @@ impl LocalPublicationStore {
         let publish = (|| -> io::Result<()> {
             file.write_all(&bytes)?;
             self.durability.sync_file(&file)?;
-            directory.replace(temporary, name)
+            Ok(())
         })();
-        if let Err(error) = publish {
-            let _ = directory.unlink(temporary);
-            return Err(error.into());
-        }
-        if self.durability == Durability::Durable {
-            directory.sync()?;
+        let rename = || -> io::Result<_> {
+            publish?;
+            let barrier = if self.durability == Durability::Durable {
+                let barrier = PublicationBarrier::new("store.repository-head.replace", &file)?;
+                barrier.check_private_directory(directory)?;
+                Some(barrier)
+            } else {
+                None
+            };
+            directory.replace(temporary, name)?;
+            Ok(barrier)
+        };
+        let barrier = match rename() {
+            Ok(barrier) => barrier,
+            Err(error) => {
+                let _ = directory.unlink(temporary);
+                return Err(error.into());
+            }
+        };
+        if let Some(barrier) = barrier {
+            barrier.mutated();
+            barrier.sync_private_directory(directory)?;
+            barrier.finish()?.acknowledge();
         }
         Ok(())
     }
@@ -306,15 +363,21 @@ impl PublicationStore for LocalPublicationStore {
     }
 
     fn initialize(&self, initial: RepositoryHead) -> Result<(), PublicationError> {
-        self.with_lock(|directory| match self.read_unlocked(directory) {
+        self.with_lock(|directory| match self.open_record_unlocked(directory) {
             Err(PublicationError::Missing) => {
                 self.write_unlocked(directory, &initial.record(Vec::new()))
             }
-            Ok(actual) if actual == initial => Ok(()),
-            Ok(actual) => Err(PublicationError::Stale {
-                expected: initial,
-                actual,
-            }),
+            Ok((record, file)) => {
+                let actual = RepositoryHead::of(&record);
+                if actual == initial {
+                    self.settle_observed_record(directory, &file)
+                } else {
+                    Err(PublicationError::Stale {
+                        expected: initial,
+                        actual,
+                    })
+                }
+            }
             Err(error) => Err(error),
         })
     }
@@ -391,6 +454,78 @@ mod tests {
             LocalPublicationStore::with_durability(dir.path().join("head"), Durability::Deferred);
         store.initialize(head(0)).unwrap();
         (dir, store)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn visible_head_initialize_and_receipt_retry_require_a_device_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head");
+        let deferred = LocalPublicationStore::with_durability(&path, Durability::Deferred);
+        let durable = LocalPublicationStore::new(path);
+        deferred.initialize(head(0)).unwrap();
+        let require_barrier = |sites: Vec<&'static str>| {
+            let mut matches = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| **site == "durability.device-flush");
+            let index = matches
+                .next()
+                .expect("a visible record is not proof of durability")
+                .0;
+            assert!(matches.next().is_none());
+            index
+        };
+        let (result, sites) =
+            crate::publication_fault::capture(None, || durable.initialize(head(0)));
+        result.unwrap();
+        let (result, _) = crate::publication_fault::capture(Some(require_barrier(sites)), || {
+            durable.initialize(head(0))
+        });
+        assert!(matches!(result, Err(PublicationError::Io(_))));
+        deferred
+            .compare_and_advance_with_receipts(head(0), head(1), &[receipt(1, NOW)], NOW)
+            .unwrap();
+        let absent = |site: &&str| *site == "durability.device-flush";
+        for (result, sites) in [
+            crate::publication_fault::capture(None, || durable.read_with_receipts()),
+            crate::publication_fault::capture(None, || durable.read_for_receipt(&[9; 16])),
+        ] {
+            assert_eq!(result.unwrap().0, head(1));
+            assert!(!sites.iter().any(absent), "{sites:?}");
+        }
+        let (result, sites) =
+            crate::publication_fault::capture(None, || durable.read_for_receipt(&[1; 16]));
+        assert_eq!(result.unwrap(), (head(1), vec![receipt(1, NOW)]));
+        let (result, _) = crate::publication_fault::capture(Some(require_barrier(sites)), || {
+            durable.read_for_receipt(&[1; 16])
+        });
+        assert!(matches!(result, Err(PublicationError::Io(_))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn head_replacement_reports_late_failure_without_losing_receipt() {
+        let run = |cut| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalPublicationStore::new(dir.path().join("head"));
+            store.initialize(head(0)).unwrap();
+            let (result, sites) = crate::publication_fault::capture(cut, || {
+                store.compare_and_advance_with_receipts(head(0), head(1), &[receipt(1, NOW)], NOW)
+            });
+            assert_eq!(
+                store.read_with_receipts().unwrap(),
+                (head(1), vec![receipt(1, NOW)])
+            );
+            assert_eq!(store.read_for_receipt(&[1; 16]).unwrap().0, head(1));
+            (result, sites)
+        };
+        let (result, sites) = run(None);
+        result.unwrap();
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+        let (result, reached) = run(Some(sites.len() - 1));
+        assert!(matches!(result, Err(PublicationError::Io(_))));
+        assert_eq!(reached, sites);
     }
 
     #[test]
