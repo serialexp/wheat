@@ -23,3 +23,6 @@ mod push;
 mod staged_import;
 #[path = "../submodule.rs"]
 mod submodule;
+
+#[path = "../odb_inventory_faults.rs"]
+mod odb_inventory_faults;

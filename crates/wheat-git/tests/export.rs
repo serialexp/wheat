@@ -1423,7 +1423,15 @@ fn export_dedup_reports_a_pack_index_failure_instead_of_writing_a_duplicate() {
     let error = write_tag(&repo, commit, "v1", &annotation).unwrap_err();
     assert!(matches!(error, ExportError::Git(message) if message.contains("pack-fixture.idx")));
 
-    std::fs::remove_file(index).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    let error = write_tag(&repo, commit, "v1", &annotation).unwrap_err();
+    assert!(
+        matches!(error, ExportError::Git(message) if message.contains("pack inventory incomplete"))
+    );
+
+    // Until the corresponding pack is gone, a missing index does not prove
+    // the tag is absent. Once both are removed, the same handle can write it.
+    std::fs::remove_file(index.with_extension("pack")).unwrap();
     let tag = write_tag(&repo, commit, "v1", &annotation).unwrap();
     assert_eq!(repo.find_tag(tag).unwrap().id, tag);
     assert_eq!(write_tag(&repo, commit, "v1", &annotation).unwrap(), tag);
