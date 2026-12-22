@@ -1,13 +1,15 @@
 //! Orchestration for preparing and publishing a Wheat Git projection.
 
 use std::{
+    ffi::OsStr,
     fs::File,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
 use thiserror::Error;
 use wheat_core::{ChangeMapId, LabelAnnotation, ProjectedCommitSetId, ViewId};
-use wheat_store::{ContentStore, ImmutableObjectStore, open_private_lock_file};
+use wheat_store::{ContentStore, ImmutableObjectStore, PrivateDirectory};
 
 use crate::{
     export::{
@@ -40,6 +42,7 @@ pub struct PreparedTagPush {
     pub replaces: Option<RemoteOid>,
     remote_url: String,
     _lock: ProjectionLock,
+    held: PrivateDirectory,
 }
 
 #[derive(Debug)]
@@ -54,6 +57,7 @@ pub struct PreparedPush {
     remote_url: String,
     pub force_with_lease: bool,
     _lock: ProjectionLock,
+    held: PrivateDirectory,
 }
 
 #[derive(Debug, Error)]
@@ -112,7 +116,8 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
 ) -> Result<PreparedPush, BridgeError> {
     let lock = ProjectionLock::acquire(projection_path)?;
     let remote_state = observe_remote_ref(remote_url, destination)?;
-    let git = open_or_initialize_bare(projection_path)?;
+    let (git, held) = lock.open_or_initialize_bare(projection_path)?;
+    verify_projection(projection_path, &held)?;
     cache_observed_ref(projection_path, remote_url, destination, &remote_state)?;
 
     let mut options = ExportOptions {
@@ -147,6 +152,7 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
                 let RemoteState::Present(oid) = &remote_state else {
                     unreachable!("an unmatched anchor requires a present remote ref")
                 };
+                verify_projection(projection_path, &held)?;
                 if !force_with_lease && !is_ancestor(projection_path, oid, tip)? {
                     return Err(BridgeError::UnknownRemoteTip {
                         destination: destination.into(),
@@ -155,6 +161,7 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
                 }
                 // The whole chain was projected again, but the remote may already have
                 // much of it: imported commits, and native ones below a rewrite.
+                verify_projection(projection_path, &held)?;
                 let new_commits = count_commits_not_in(projection_path, tip, oid)?;
                 (complete, new_commits)
             }
@@ -182,6 +189,7 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
         remote_url: remote_url.into(),
         force_with_lease,
         _lock: lock,
+        held,
     })
 }
 
@@ -211,7 +219,8 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
     let tag_ref = format!("refs/tags/{name}");
     let lock = ProjectionLock::acquire(projection_path)?;
     let remote_state = observe_remote_tag(remote_url, &tag_ref)?;
-    let git = open_or_initialize_bare(projection_path)?;
+    let (git, held) = lock.open_or_initialize_bare(projection_path)?;
+    verify_projection(projection_path, &held)?;
     fetch_remote_heads(projection_path, remote_url)?;
 
     let options = ExportOptions {
@@ -232,6 +241,7 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
             Err(error) => return Err(error.into()),
         };
     let commit = export.tip.ok_or(BridgeError::EmptyProjection)?;
+    verify_projection(projection_path, &held)?;
     if !remote_heads_contain(projection_path, commit)? {
         return Err(not_on_branch(commit));
     }
@@ -270,6 +280,7 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
         replaces,
         remote_url: remote_url.into(),
         _lock: lock,
+        held,
     })
 }
 
@@ -278,6 +289,7 @@ pub fn publish_tag(prepared: PreparedTagPush) -> Result<Option<PushReport>, Brid
     if prepared.up_to_date {
         return Ok(None);
     }
+    verify_projection(&prepared.projection_path, &prepared.held)?;
     let report = push_tag(
         &prepared.projection_path,
         &prepared.remote_url,
@@ -303,6 +315,7 @@ pub fn publish_prepared(prepared: PreparedPush) -> Result<PushReport, BridgeErro
         (RemoteState::Absent, true) => PushMode::ForceWithLeaseAbsent,
         _ => PushMode::Normal,
     };
+    verify_projection(&prepared.projection_path, &prepared.held)?;
     let report = push_ref(
         &prepared.projection_path,
         &prepared.remote_url,
@@ -324,6 +337,7 @@ pub fn publish_prepared(prepared: PreparedPush) -> Result<PushReport, BridgeErro
 #[derive(Debug)]
 pub(crate) struct ProjectionLock {
     file: File,
+    parent: PrivateDirectory,
 }
 
 impl ProjectionLock {
@@ -335,12 +349,16 @@ impl ProjectionLock {
         let mut lock_name = file_name.to_os_string();
         lock_name.push(".lock");
         let lock_path = projection.with_file_name(&lock_name);
-        let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
-        let file =
-            open_private_lock_file(parent, &lock_name).map_err(|error| BridgeError::Lock {
-                path: lock_path.clone(),
-                message: error.to_string(),
-            })?;
+        let parent_path = lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let lock_error = |error: io::Error| BridgeError::Lock {
+            path: lock_path.clone(),
+            message: error.to_string(),
+        };
+        let parent = PrivateDirectory::open(parent_path, true).map_err(lock_error)?;
+        let file = parent.lock_file(&lock_name).map_err(lock_error)?;
         if let Err(error) = file.try_lock() {
             let message = match error {
                 std::fs::TryLockError::WouldBlock => {
@@ -353,7 +371,24 @@ impl ProjectionLock {
                 message,
             });
         }
-        Ok(Self { file })
+        Ok(Self { file, parent })
+    }
+
+    pub(crate) fn open_or_initialize_bare(
+        &self,
+        path: &Path,
+    ) -> Result<(gix::Repository, PrivateDirectory), BridgeError> {
+        let name = path.file_name().expect("locked projection has a name");
+        let held = match self.parent.open_child(name) {
+            Ok(held) => Ok(held),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                initialize_bare(&self.parent, name)
+            }
+            Err(error) => Err(error),
+        }
+        .map_err(|error| initialization_error(path, error))?;
+        let git = open_bare(path, &held)?;
+        Ok((git, held))
     }
 }
 
@@ -363,28 +398,97 @@ impl Drop for ProjectionLock {
     }
 }
 
-pub(crate) fn open_or_initialize_bare(path: &Path) -> Result<gix::Repository, BridgeError> {
-    if path.exists() {
-        return gix::open(path).map_err(|error| BridgeError::Initialize {
-            path: path.into(),
-            message: error.to_string(),
-        });
+pub(crate) fn open_bare(
+    path: &Path,
+    held: &PrivateDirectory,
+) -> Result<gix::Repository, BridgeError> {
+    verify_projection(path, held)?;
+    let git = gix::open(path).map_err(|error| initialization_error(path, error))?;
+    if !git.is_bare() {
+        return Err(initialization_error(
+            path,
+            "projection is not a bare repository",
+        ));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| BridgeError::Initialize {
-            path: path.into(),
-            message: error.to_string(),
-        })?;
-    }
-    gix::init_bare(path).map_err(|error| BridgeError::Initialize {
+    verify_projection(path, held)?;
+    Ok(git)
+}
+
+pub(crate) fn verify_projection(path: &Path, held: &PrivateDirectory) -> Result<(), BridgeError> {
+    held.verify_path(path)
+        .map_err(|error| initialization_error(path, error))
+}
+
+fn initialization_error(path: &Path, error: impl std::fmt::Display) -> BridgeError {
+    BridgeError::Initialize {
         path: path.into(),
         message: error.to_string(),
-    })
+    }
+}
+
+fn initialize_bare(parent: &PrivateDirectory, name: &OsStr) -> io::Result<PrivateDirectory> {
+    let temporary = format!(".git-projection-{}.tmp", uuid::Uuid::now_v7());
+    let temporary = OsStr::new(&temporary);
+    let stage = parent.create_directory(temporary)?;
+    let result = (|| {
+        let objects = stage.provision_child(OsStr::new("objects"), false)?;
+        objects.provision_child(OsStr::new("pack"), false)?;
+        objects.provision_child(OsStr::new("info"), false)?;
+        let refs = stage.provision_child(OsStr::new("refs"), false)?;
+        refs.provision_child(OsStr::new("heads"), false)?;
+        refs.provision_child(OsStr::new("tags"), false)?;
+        stage
+            .create_file(OsStr::new("HEAD"))?
+            .write_all(b"ref: refs/heads/main\n")?;
+        stage
+            .create_file(OsStr::new("config"))?
+            .write_all(b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n")?;
+        parent.install_directory(temporary, name)
+    })();
+    match result {
+        Ok(()) => Ok(stage),
+        Err(error) => match parent.remove_directory(temporary, &stage) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(io::Error::new(
+                error.kind(),
+                format!("{error}; could not clean projection stage: {cleanup}"),
+            )),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{BridgeError, ProjectionLock};
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn projection_initialization_rejects_a_symlink_to_an_existing_repository() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside.git");
+        gix::init_bare(&outside).unwrap();
+        let projection = scratch.path().join("projection.git");
+        std::os::unix::fs::symlink(&outside, &projection).unwrap();
+        let lock = ProjectionLock::acquire(&projection).unwrap();
+        assert!(lock.open_or_initialize_bare(&projection).is_err());
+        assert!(projection.is_symlink());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn initialized_projection_is_bare_and_handoff_rejects_a_replacement() {
+        let scratch = tempfile::tempdir().unwrap();
+        let projection = scratch.path().join("projection.git");
+        let lock = ProjectionLock::acquire(&projection).unwrap();
+        let (git, held) = lock.open_or_initialize_bare(&projection).unwrap();
+        assert!(git.is_bare());
+        assert!(projection.join("objects/pack").is_dir());
+        let moved = scratch.path().join("original.git");
+        std::fs::rename(&projection, &moved).unwrap();
+        gix::init_bare(&projection).unwrap();
+        assert!(super::verify_projection(&projection, &held).is_err());
+        assert!(super::verify_projection(&moved, &held).is_ok());
+    }
 
     #[test]
     fn lock_names_preserve_the_complete_projection_name() {

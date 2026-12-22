@@ -33,7 +33,7 @@ use wheat_store::{
 
 use crate::{
     StagedImportError,
-    bridge::{BridgeError, ProjectionLock, open_or_initialize_bare},
+    bridge::{BridgeError, ProjectionLock, open_bare, verify_projection},
     export::commit_key,
     push::{PushError, RemoteState, cache_observed_ref, observe_remote_ref},
     staged_import::{commit_proposal, import_application_limits, import_change_id},
@@ -147,11 +147,12 @@ pub async fn prepare_pull<O: ImmutableObjectStore>(
     };
     let remote_tip = tip.object_id()?;
     // Initialize the projection first: the fetch writes into it.
-    open_or_initialize_bare(projection_path)?;
+    let (_, held) = lock.open_or_initialize_bare(projection_path)?;
+    verify_projection(projection_path, &held)?;
     tracing::debug_span!("git_fetch")
         .in_scope(|| cache_observed_ref(projection_path, remote_url, branch, &remote_state))?;
     // Open it again after the fetch so its new packs are visible.
-    let git = open_or_initialize_bare(projection_path)?;
+    let git = open_bare(projection_path, &held)?;
 
     let reader = RepositoryReader::new(objects, content);
     let view = reader.view(effective).await?;

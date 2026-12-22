@@ -440,8 +440,6 @@ wheat-desktop/src/app.rs	App::activate	self.workspace.restore(&mut self.pending)
 # Dispatch a desktop restore action, not a filesystem API.
 wheat-desktop/src/workspace_screen.rs	WorkspaceScreen::draw_capture	self.restore(pending)
 # Probe the selected bare projection root before opening it; provision its parent before initializing a missing projection. Neither operation is a workspace-relative traversal or an identity check.
-wheat-git/src/bridge.rs	open_or_initialize_bare	path.exists()
-wheat-git/src/bridge.rs	open_or_initialize_bare	std::fs::create_dir_all(parent)
 # Provision the parent of the caller-selected import journal (durable state or a private import stage), then open its sibling process lock. The journal namespace must be trusted and stable.
 wheat-git/src/journal.rs	ImportJournal::open_with_durability	std::fs::create_dir_all(parent)
 wheat-git/src/journal.rs	ImportJournal::open_with_durability	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(&lock_path)

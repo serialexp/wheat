@@ -727,7 +727,7 @@ pub(crate) use platform::{Directory, WalkEntry};
 /// each open is relative to a held directory and never follows the leaf.
 /// Other targets retain the server backend's pathname implementation.
 #[derive(Debug)]
-pub(crate) struct PrivateDirectory {
+pub struct PrivateDirectory {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     directory: Directory,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -735,7 +735,7 @@ pub(crate) struct PrivateDirectory {
 }
 
 impl PrivateDirectory {
-    pub(crate) fn open(path: &Path, create: bool) -> io::Result<Self> {
+    pub fn open(path: &Path, create: bool) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let directory = if create {
@@ -809,9 +809,68 @@ impl PrivateDirectory {
         std::borrow::Cow::Borrowed(path)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn verify_path(&self, path: &Path) -> io::Result<()> {
-        self.directory.verify_path(path)
+    /// Check that a pathname handoff still names this directory.
+    pub fn verify_path(&self, path: &Path) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.verify_path(path)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Ok(())
+        }
+    }
+
+    /// Open an existing child directory without following its leaf.
+    pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Ok(Self {
+                directory: self.directory.child(name)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let path = self.path.join(name);
+            if !std::fs::symlink_metadata(&path)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(Self { path })
+        }
+    }
+
+    /// Publish a newly built child directory without replacing another entry.
+    pub fn install_directory(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.install(from, to)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            std::fs::rename(self.path.join(from), self.path.join(to))
+        }
+    }
+
+    /// Remove an abandoned child after checking the held stage identity.
+    pub fn remove_directory(&self, name: &OsStr, stage: &Self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.remove_child(name, &stage.directory)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = name;
+            std::fs::remove_dir_all(&stage.path)
+        }
+    }
+
+    /// Open a lock leaf without truncating it.
+    pub fn lock_file(&self, name: &OsStr) -> io::Result<File> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.write_file(name, true)
     }
 
     pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<File> {
@@ -858,7 +917,7 @@ impl PrivateDirectory {
         }
     }
 
-    pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
+    pub fn create_file(&self, name: &OsStr) -> io::Result<File> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory.create_file(name)
@@ -885,7 +944,7 @@ impl PrivateDirectory {
         }
     }
 
-    pub(crate) fn provision_child(&self, name: &OsStr, durable: bool) -> io::Result<Self> {
+    pub fn provision_child(&self, name: &OsStr, durable: bool) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let directory = match self.directory.child(name) {
@@ -957,7 +1016,7 @@ impl PrivateDirectory {
         }
     }
 
-    pub(crate) fn create_directory(&self, name: &OsStr) -> io::Result<Self> {
+    pub fn create_directory(&self, name: &OsStr) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory.mkdir(name)?;
@@ -1025,7 +1084,7 @@ pub fn open_private_lock_file(parent: &Path, name: &OsStr) -> io::Result<File> {
     if Path::new(name).file_name() != Some(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    PrivateDirectory::open(parent, true)?.write_file(name, true)
+    PrivateDirectory::open(parent, true)?.lock_file(name)
 }
 
 /// Removes a private failed-init stage by its name under an open parent. A
