@@ -9,7 +9,7 @@ two gaps recorded below. Bart answered questions 1–5 on 2026-10-27; a
 review by Codex and Antigravity the same day raised questions 6–8, which Bart
 answered on 2026-10-28, and the changes in [Review](#review-2026-10-27).
 Owner: bart
-Last updated: 2026-11-18
+Last updated: 2026-12-22
 
 ## Implementation status
 
@@ -68,7 +68,8 @@ and move them from Outstanding to Done.
   Reader grace (question 8 option A; Bart 2026-11-12, "pinned catalog views"): a reader
   takes a `StorePin` and reads through `PinnedObjects`; a sweep hands the replaced
   segments' readers and the retired loose directory to the epoch the pins hold, and their
-  files go when the last pin taken before the sweep drops. A reader that misses an object
+  files go when the last pin taken before the sweep drops (including pins
+  linked forward across more than one sweep). A reader that misses an object
   while a sweep is publishing waits for the epoch's retired store rather than finding
   nothing. Opening a store removes `retired/` and the segment files no catalog names, so
   a crash leaves nothing behind; a store copy skips `retired/` (`packed/files.rs`).
@@ -194,8 +195,18 @@ and move them from Outstanding to Done.
     one per repository; the export's message lists `repository <id> <name>` lines.
   - Export waits up to 60 s for in-flight publishes before giving up.
 
+- [x] **Pool GC — pins span repeated sweeps (2026-12-22).** Forward epoch
+  links retain each intervening retirement until its last older pin drops. The
+  regression follows a loose object kept through 99 sweeps and retired by the
+  100th, verifies a newly acquired pin cannot read it, and counts retained work
+  and resources at 1, 10, and 100 sweeps.
+
 ### Outstanding
 
+- [ ] **Bound server fetch pin lifetime.** Add an absolute per-fetch deadline
+  and cancellation that releases pins held by blocking producers, alongside a
+  per-network limit on retained bytes or overlapping sweeps. An idle timeout
+  alone would let a slow but active client retain overlapping sweeps indefinitely.
 - [ ] **Phase 2b — the bucket transport.** Export to and import from an
   S3-compatible bucket: immutable store files once by name, content once by ID,
   shared by every export to the bucket.
@@ -769,6 +780,33 @@ as a superseded `want` envelope. Options:
   error, and the client fetches again from the current head.
 
 ## Performance
+
+A live hit still uses only the current store. Only a miss through a pin
+walks the retirement chain, at most one epoch per overlapping sweep, scanning
+that epoch's retained segment readers and probing its held loose directory if
+present. Traversal and final reclamation use constant stack space. There is
+no per-object allocation in the epoch chain and no mmap for segment readers.
+
+One retained set holds one epoch and optional loose directory pair (two open
+directory descriptors and one `sweep-*` name), the retired segment sources,
+and at most one reader descriptor per replaced segment. Reader memory includes
+the index entries, two per-entry offset/length vectors, and each reader's
+bounded decompressed-block cache. The shared segment-directory descriptor is
+reference-counted, not duplicated by each epoch. Disk reclamation is delayed
+for all replaced segment files and moved loose files, not only records the
+fetch ultimately requests. Space and worst-case missing-object lookup can grow
+with **every sweep overlapped by the oldest live pin**; there is no fixed ceiling.
+
+The loose-only 1/10/100 sweep case retains 1/10/107 files (73/731/7,964
+bytes of file contents) and 2/20/200 held directory descriptors, with no
+retired segment mappings. An epoch value is 120 bytes on the tested
+Linux x86_64 build (including the 32-byte inline loose holder), plus the Arc
+header, directory-name allocation, and OS handles. A packed pool can retain up to the sum of the
+replaced segment bytes across those same sweeps. The server owns the pin for
+its fetch push and `ObjectWant` loop (`wheat-server/src/fetch.rs`); a completion,
+transport failure or cancellation releases it, but there is no absolute fetch
+time or overlapping-sweep limit today. The admin quiesce timeout covers writer
+acquisition, not fetch lifetime.
 
 - Export: O(pool bytes) copied, O(content reached) streamed; publishes refused only
   while the pool is copied.

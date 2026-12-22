@@ -270,6 +270,110 @@ async fn a_pin_reads_what_a_later_sweep_removed_until_it_is_dropped() {
 }
 
 #[tokio::test]
+async fn an_original_pin_reads_a_loose_object_retired_after_many_sweeps() {
+    let (dir, objects, first, second) = loose_pool().await;
+    let id = ObjectId::from(first);
+    let retired = dir.path().join("storage/retired");
+    let pinned = PinnedObjects::new(&objects, Some(objects.pin()));
+    let expected = pinned.get(id).await.unwrap().canonical_bytes;
+    let mut retained_files = 0;
+    let mut retained_bytes = 0;
+    let mut retired_segments = 0;
+    let mut retired_segment_bytes = 0;
+
+    for sweep in 1..=100 {
+        // Force each overlapping sweep to retire an independent loose file.
+        let tree = wheat_core::DirectoryNode::new([(
+            format!("unreachable-{sweep}"),
+            wheat_core::DirectoryEntry::File(wheat_core::FileValue {
+                content: wheat_core::ContentId::of(b"unused"),
+                kind: wheat_core::FileKind::Regular,
+            }),
+        )])
+        .unwrap();
+        let bytes = tree.canonical_bytes();
+        let garbage = ObjectId::of_canonical_bytes(&bytes);
+        objects.put_if_absent(garbage, &bytes).await.unwrap();
+        let roots: &[_] = if sweep == 100 {
+            &[second]
+        } else {
+            &[first, second]
+        };
+        let report = collect(&objects, roots).await.unwrap().sweep;
+        assert!(report.loose_objects_retired > 0);
+        retained_files += report.loose_objects_retired as usize;
+        retained_bytes += report.loose_object_bytes_retired;
+        retired_segments += report.segments_before as usize;
+        retired_segment_bytes += report.segment_bytes_before;
+        assert!(missing(objects.get(garbage).await));
+        if [1, 10, 100].contains(&sweep) {
+            assert_eq!(files_in(&retired).len(), sweep);
+            assert_eq!(count_files(&retired), retained_files);
+            assert_eq!(disk_file_bytes(&retired), retained_bytes);
+            let segments = dir.path().join("storage/packed/segments");
+            assert_eq!(
+                files_in(&segments).len(),
+                retired_segments + report.segments_after as usize
+            );
+            assert_eq!(
+                disk_file_bytes(&segments),
+                retired_segment_bytes + report.segment_bytes_after
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let descriptors = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter(|fd| {
+                        fd.as_ref()
+                            .ok()
+                            .and_then(|fd| std::fs::read_link(fd.path()).ok())
+                            .is_some_and(|path| path.starts_with(&retired))
+                    })
+                    .count();
+                assert_eq!(
+                    descriptors,
+                    2 * sweep,
+                    "one parent and one child per loose retirement"
+                );
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                assert!(!maps.contains(retired.to_str().unwrap()));
+            }
+            eprintln!(
+                "{sweep} overlapping sweeps: {retained_files} loose files / {retained_bytes} bytes; {retired_segments} segments / {retired_segment_bytes} bytes"
+            );
+        }
+        if sweep < 100 {
+            assert_eq!(objects.get(id).await.unwrap().canonical_bytes, expected);
+        }
+    }
+    assert!(missing(objects.get(id).await));
+    assert!(missing(
+        PinnedObjects::new(&objects, Some(objects.pin()))
+            .get(id)
+            .await
+    ));
+    assert_eq!(pinned.get(id).await.unwrap().canonical_bytes, expected);
+    assert_eq!(pinned.exists_many(&[id]).await.unwrap(), [true]);
+    drop(pinned);
+    assert_eq!(count_files(&retired), 0);
+}
+
+fn disk_file_bytes(directory: &Path) -> u64 {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                disk_file_bytes(&entry.path())
+            } else {
+                metadata.len()
+            }
+        })
+        .sum()
+}
+
+#[tokio::test]
 async fn a_sweep_retires_loose_objects_and_keeps_the_pools_content() {
     let (dir, objects, first, second) = loose_pool().await;
     let retired = dir.path().join("storage/retired");

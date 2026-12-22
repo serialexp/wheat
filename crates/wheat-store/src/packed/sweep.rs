@@ -5,8 +5,8 @@
 //! The store's readers share an [`Epoch`]; a pin is a hold on the current one. A
 //! sweep publishes the segments it rewrote, moves the loose objects it removes into
 //! a directory of its own under [`RETIRED_DIRECTORY`], hands both to the epoch that
-//! was current, and starts a new one. Pins taken before then read what was removed
-//! through the old epoch, and the files go when the last of them is dropped. A crash
+//! was current, and links it to the next. Pins can read retirements from every
+//! subsequent sweep without changing the live object lookup path. A crash
 //! leaves segment files no catalog names and the retired directory, which the next
 //! open removes.
 
@@ -32,11 +32,33 @@ pub(super) struct Epoch {
     retired: Mutex<Option<Retired>>,
 }
 
-/// What a sweep removed, readable until the epoch before it is dropped.
+impl Epoch {
+    fn take_successor(&mut self) -> Option<Arc<Self>> {
+        self.retired
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()?
+            .successor
+            .take()
+    }
+}
+
+impl Drop for Epoch {
+    fn drop(&mut self) {
+        // Drop a long chain without recursing through the last owning Arcs.
+        let mut next = self.take_successor();
+        while let Some(mut epoch) = next.and_then(Arc::into_inner) {
+            next = epoch.take_successor();
+        }
+    }
+}
+
+/// What a sweep removed, readable through any older live epoch.
 struct Retired {
     segments: RetiredSegments,
     /// The loose objects removed, moved into a directory removed with this.
     loose: Option<RetiredLoose>,
+    successor: Option<Arc<Epoch>>,
 }
 
 /// An epoch owns the held parent and child, so pins and drop never reopen a
@@ -96,13 +118,31 @@ impl Drop for RetiredLoose {
 
 impl RemovedObjects for Epoch {
     fn removed_object(&self, id: ObjectId) -> Result<Option<StoredObject>, ObjectStoreError> {
-        let mut retired = self.retired.lock().map_err(|_| {
-            ObjectStoreError::Backend("a sweep failed while it held the retired store".into())
-        })?;
-        let Some(retired) = retired.as_mut() else {
-            return Ok(None);
-        };
-        if let Some(payload) = retired
+        let mut next = None;
+        loop {
+            let epoch = next.as_deref().unwrap_or(self);
+            let mut guard = epoch.retired.lock().map_err(|_| {
+                ObjectStoreError::Backend("a sweep failed while it held the retired store".into())
+            })?;
+            let Some(retired) = guard.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(object) = retired.get(id)? {
+                return Ok(Some(object));
+            }
+            let successor = retired.successor.clone();
+            drop(guard); // Never hold two epoch locks together.
+            let Some(successor) = successor else {
+                return Ok(None);
+            };
+            next = Some(successor);
+        }
+    }
+}
+
+impl Retired {
+    fn get(&mut self, id: ObjectId) -> Result<Option<StoredObject>, ObjectStoreError> {
+        if let Some(payload) = self
             .segments
             .get(METADATA_NAMESPACE, *id.as_bytes())
             .map_err(object_catalog_error)?
@@ -116,7 +156,7 @@ impl RemovedObjects for Epoch {
                 canonical_bytes: payload.into_bytes().into(),
             }));
         }
-        if let Some(loose) = &retired.loose {
+        if let Some(loose) = &self.loose {
             return loose.read(id);
         }
         Ok(None)
@@ -132,11 +172,11 @@ impl PackedEngine {
             .clone()
     }
 
-    fn start_epoch(&self) {
+    fn start_epoch(&self, next: Arc<Epoch>) {
         *self
             .epoch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(Epoch::default());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 }
 
@@ -213,49 +253,68 @@ impl CollectableStructure for PackedObjectStore {
             segment_bytes_after: counts.bytes_written,
             ..SweepReport::default()
         };
+        let successor = Arc::new(Epoch::default());
         let retired = retired.insert(Retired {
             segments,
             loose: None,
+            successor: Some(Arc::clone(&successor)),
         });
-        self.engine.start_epoch();
-        catalog.finish_collection().map_err(object_catalog_error)?;
+        let result = (|| {
+            catalog.finish_collection().map_err(object_catalog_error)?;
 
-        let mut unmarked = Vec::new();
-        for id in catalog
-            .loose_ids(LooseKind::Object)
-            .map_err(object_catalog_error)?
-        {
-            if !marks.contains(&id).map_err(marks_error)? {
-                unmarked.push(id);
+            let mut unmarked = Vec::new();
+            for id in catalog
+                .loose_ids(LooseKind::Object)
+                .map_err(object_catalog_error)?
+            {
+                if !marks.contains(&id).map_err(marks_error)? {
+                    unmarked.push(id);
+                }
             }
-        }
-        if unmarked.is_empty() {
-            return Ok(report);
-        }
-        let recorded = catalog
-            .intend_loose_removals(LooseKind::Object, &unmarked)
-            .map_err(object_catalog_error)?;
-        let holder = retired
-            .loose
-            .insert(RetiredLoose::create(&self.engine.loose.root)?);
-        (
-            report.loose_objects_retired,
-            report.loose_object_bytes_retired,
-        ) = self.engine.loose.retire(
-            LooseKind::Object,
-            &recorded,
-            Some(&holder.directory),
-            self.engine.durability,
-        )?;
-        settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
-            .map_err(object_catalog_error)?;
-        Ok(report)
+            if unmarked.is_empty() {
+                return Ok(report);
+            }
+            let recorded = catalog
+                .intend_loose_removals(LooseKind::Object, &unmarked)
+                .map_err(object_catalog_error)?;
+            let holder = retired
+                .loose
+                .insert(RetiredLoose::create(&self.engine.loose.root)?);
+            (
+                report.loose_objects_retired,
+                report.loose_object_bytes_retired,
+            ) = self.engine.loose.retire(
+                LooseKind::Object,
+                &recorded,
+                Some(&holder.directory),
+                self.engine.durability,
+            )?;
+            settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
+                .map_err(object_catalog_error)?;
+            Ok(report)
+        })();
+        // Include pins taken during loose retirement in the ending epoch, even
+        // if cleanup returned an error after replacing the catalog.
+        self.engine.start_epoch(successor);
+        result
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_metadata_has_fixed_size_independent_of_removed_loose_objects() {
+        eprintln!(
+            "epoch payload: {} bytes; loose holder: {} bytes",
+            size_of::<Epoch>(),
+            size_of::<RetiredLoose>()
+        );
+        // Types are deliberately fixed-size; the retired loose payload is on
+        // disk, not a per-object cache hung off each epoch.
+        assert!(size_of::<Epoch>() <= 256);
+    }
 
     #[test]
     fn epoch_drop_and_recovery_use_held_retired_parents() {
