@@ -374,63 +374,6 @@ impl LooseObjectStore {
         Ok(ids)
     }
 
-    /// Removes the loose files of `ids` (missing files are fine), syncing each
-    /// changed shard directory once. Callers must already hold another durable
-    /// copy of every object.
-    pub(crate) fn retire(&self, ids: &[ObjectId]) -> Result<(), ObjectStoreError> {
-        let mut changed = std::collections::BTreeSet::new();
-        for id in ids {
-            let path = self.path(*id);
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    if let Some(parent) = path.parent() {
-                        changed.insert(parent.to_path_buf());
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        for directory in changed {
-            self.durability.sync_directory(&directory)?;
-        }
-        Ok(())
-    }
-
-    /// Moves the files of `ids` into `target`, where they keep their names: out of
-    /// this store, still readable through `target`. An ID with no file is skipped.
-    /// Both stores are on one filesystem.
-    pub(crate) fn retire_into(
-        &self,
-        ids: &[ObjectId],
-        target: &LooseObjectStore,
-    ) -> Result<(), ObjectStoreError> {
-        let mut changed = std::collections::BTreeSet::new();
-        let mut created = std::collections::BTreeSet::new();
-        for id in ids {
-            let path = self.path(*id);
-            let destination = target.path(*id);
-            if let Some(shard) = destination.parent()
-                && created.insert(shard.to_path_buf())
-            {
-                fs::create_dir_all(shard)?;
-            }
-            match fs::rename(&path, &destination) {
-                Ok(()) => {
-                    if let Some(parent) = path.parent() {
-                        changed.insert(parent.to_path_buf());
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        for directory in changed {
-            self.durability.sync_directory(&directory)?;
-        }
-        Ok(())
-    }
-
     fn verify_bytes(
         id: ObjectId,
         canonical_bytes: Vec<u8>,
@@ -451,13 +394,24 @@ impl LooseObjectStore {
     }
 
     fn read_existing(&self, id: ObjectId) -> Result<Vec<u8>, ObjectStoreError> {
-        let mut file = match fs::File::open(self.path(id)) {
+        let file = match fs::File::open(self.path(id)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ObjectStoreError::Missing(id));
             }
             Err(error) => return Err(ObjectStoreError::Io(error)),
         };
+        Self::decode_file(id, file)
+    }
+
+    pub(crate) fn verify_file(
+        id: ObjectId,
+        file: fs::File,
+    ) -> Result<StoredObject, ObjectStoreError> {
+        Self::verify_bytes(id, Self::decode_file(id, file)?)
+    }
+
+    fn decode_file(id: ObjectId, mut file: fs::File) -> Result<Vec<u8>, ObjectStoreError> {
         let physical_length = file.metadata()?.len();
         codec::read_envelope_file(&mut file, physical_length, codec::HARD_LOGICAL_RECORD_BYTES)
             .map_err(|error| match error {

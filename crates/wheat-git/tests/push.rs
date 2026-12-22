@@ -1,7 +1,8 @@
 use std::{fs, path::Path, process::Command};
 
 use wheat_git::push::{
-    PushError, PushMode, RefStatus, RemoteState, cache_observed_ref, observe_remote_ref, push_ref,
+    Projection, PushError, PushMode, RefStatus, RemoteState, cache_observed_ref,
+    observe_remote_ref, push_ref,
 };
 
 fn git(directory: Option<&Path>, args: &[&str]) -> String {
@@ -43,6 +44,7 @@ struct Fixture {
     projection: std::path::PathBuf,
     remote: std::path::PathBuf,
     root_oid: String,
+    held: std::cell::OnceCell<wheat_store::PrivateDirectory>,
 }
 
 impl Fixture {
@@ -60,6 +62,7 @@ impl Fixture {
             projection,
             remote,
             root_oid,
+            held: Default::default(),
         }
     }
 
@@ -73,6 +76,15 @@ impl Fixture {
             Some(&self.projection),
             &["fetch", "--no-tags", self.work.to_str().unwrap(), &refspec],
         );
+    }
+
+    fn projection(&self) -> Projection<'_> {
+        Projection::new(
+            &self.projection,
+            self.held.get_or_init(|| {
+                wheat_store::PrivateDirectory::open(&self.projection, false).unwrap()
+            }),
+        )
     }
 
     fn remote_url(&self) -> &str {
@@ -94,7 +106,7 @@ fn absent_destination_push_succeeds() {
     assert_eq!(observed, RemoteState::Absent);
     assert_eq!(
         cache_observed_ref(
-            &fixture.projection,
+            fixture.projection(),
             fixture.remote_url(),
             "refs/heads/main",
             &observed
@@ -104,7 +116,7 @@ fn absent_destination_push_succeeds() {
     );
 
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -126,7 +138,7 @@ fn absent_exact_lease_rejects_a_concurrent_branch_creation() {
     let competitor = fixture.root_oid.clone();
     fixture.seed_remote(&competitor);
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -146,7 +158,7 @@ fn absent_exact_lease_succeeds_while_the_destination_remains_absent() {
     let fixture = Fixture::new();
     fixture.snapshot_projection();
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -166,7 +178,7 @@ fn fast_forward_push_succeeds() {
     fixture.snapshot_projection();
 
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -190,7 +202,7 @@ fn a_push_that_never_reaches_the_ref_update_reports_gits_failure() {
     let missing = fixture.remote.with_file_name("missing.git");
 
     let error = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         missing.to_str().unwrap(),
         "refs/heads/main",
         "refs/heads/main",
@@ -234,7 +246,7 @@ fn divergent_fixture() -> (Fixture, RemoteState, String) {
 fn divergent_normal_push_is_rejected() {
     let (fixture, _, _) = divergent_fixture();
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -250,7 +262,7 @@ fn divergent_normal_push_is_rejected() {
 fn divergent_push_with_exact_lease_succeeds() {
     let (fixture, observed, local_tip) = divergent_fixture();
     let cached = cache_observed_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         &observed,
@@ -265,7 +277,7 @@ fn divergent_push_with_exact_lease_succeeds() {
     };
 
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -292,7 +304,7 @@ fn stale_exact_lease_is_rejected() {
     fixture.seed_remote(&advanced);
 
     let report = push_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         "refs/heads/main",
@@ -316,7 +328,7 @@ fn destination_requires_a_valid_full_heads_ref() {
     ] {
         assert!(matches!(
             push_ref(
-                &fixture.projection,
+                fixture.projection(),
                 fixture.remote_url(),
                 "refs/heads/main",
                 invalid,
@@ -335,7 +347,7 @@ fn observing_and_caching_do_not_persist_remote_url() {
     fixture.snapshot_projection();
     let observed = observe_remote_ref(fixture.remote_url(), "refs/heads/main").unwrap();
     cache_observed_ref(
-        &fixture.projection,
+        fixture.projection(),
         fixture.remote_url(),
         "refs/heads/main",
         &observed,

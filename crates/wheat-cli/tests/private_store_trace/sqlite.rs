@@ -7,6 +7,9 @@ pub(super) enum Vfs {
     MapShared,
     Delete,
     UnmapShared,
+    Write,
+    Truncate,
+    MutateShared,
 }
 
 pub(super) fn provenance<'a>(call: &str, frames: impl Iterator<Item = &'a str>) -> Option<Vfs> {
@@ -22,6 +25,12 @@ pub(super) fn provenance<'a>(call: &str, frames: impl Iterator<Item = &'a str>) 
             ("openat", Some("unixOpenSharedMemory")) => Some(Vfs::MapShared),
             ("unlink", Some("unixDelete")) => Some(Vfs::Delete),
             ("unlink", Some("unixShmUnmap")) => Some(Vfs::UnmapShared),
+            ("pwrite64", Some("unixWrite")) => Some(Vfs::Write),
+            ("ftruncate", Some("unixTruncate")) => Some(Vfs::Truncate),
+            (
+                "pwrite64" | "ftruncate" | "fallocate" | "mmap",
+                Some("unixShmMap" | "unixLockSharedMemory"),
+            ) => Some(Vfs::MutateShared),
             _ => None,
         });
     }
@@ -53,15 +62,35 @@ pub(super) fn reviewed(operation: &str, fixture: &Path, path: &Path, vfs: Vfs) -
     };
     let db = match parents {
         ["stores", id] if uuid::Uuid::parse_str(id).is_ok() => "frontiers.sqlite",
+        ["stores", stage] if operation == "git-import" && import_stage(stage) => "import.sqlite",
+        ["stores", stage, "storage", "packed"]
+            if operation == "git-import" && import_stage(stage) =>
+        {
+            "catalog-locator.sqlite3"
+        }
         ["stores", id, "storage", "packed"] if uuid::Uuid::parse_str(id).is_ok() => {
             "catalog-locator.sqlite3"
         }
-        ["workspace", ".wheat"] if operation == "status" => "stat.sqlite",
-        ["source", "content", "packed"] if operation == "bundle-export" => {
+        ["workspace" | "reader", ".wheat"] => "stat.sqlite",
+        [
+            "workspace" | "reader",
+            ".wheat",
+            "store",
+            "storage",
+            "packed",
+        ] => "catalog-locator.sqlite3",
+        ["workspace" | "reader", ".wheat", "store"] if leaf.starts_with("frontiers.sqlite") => {
+            "frontiers.sqlite"
+        }
+        ["reader", ".wheat", "store"] if operation == "derived-path-history" => "paths.sqlite",
+        ["reader", ".wheat", "store"] if operation == "derived-conflicts" => "conflicts.sqlite",
+        ["source", "content", "packed"]
+            if matches!(operation, "bundle-export" | "native-publish") =>
+        {
             "catalog-locator.sqlite3"
         }
         ["source", "networks", id, "storage", "packed"]
-            if operation == "bundle-export" && network(id) =>
+            if matches!(operation, "bundle-export" | "native-publish") && network(id) =>
         {
             "catalog-locator.sqlite3"
         }
@@ -83,9 +112,13 @@ pub(super) fn reviewed(operation: &str, fixture: &Path, path: &Path, vfs: Vfs) -
     };
     matches!(
         (vfs, leaf.strip_prefix(db)),
-        (Vfs::Open, Some("" | "-journal" | "-wal"))
-            | (Vfs::MapShared | Vfs::UnmapShared, Some("-shm"))
-            | (Vfs::Delete, Some("-journal" | "-wal"))
+        (
+            Vfs::Open | Vfs::Write | Vfs::Truncate,
+            Some("" | "-journal" | "-wal")
+        ) | (
+            Vfs::MapShared | Vfs::UnmapShared | Vfs::MutateShared,
+            Some("-shm")
+        ) | (Vfs::Delete, Some("-journal" | "-wal"))
     )
 }
 
@@ -102,4 +135,9 @@ fn staging(leaf: &str, target: &str) -> bool {
         .and_then(|leaf| leaf.strip_prefix(".wheat-stage-"))
         .and_then(|leaf| leaf.strip_suffix(".tmp"))
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+fn import_stage(leaf: &str) -> bool {
+    leaf.strip_prefix('.')
+        .and_then(|leaf| leaf.split_once(".wheat-stage-"))
+        .is_some_and(|(store, _)| uuid::Uuid::parse_str(store).is_ok() && staging(leaf, store))
 }

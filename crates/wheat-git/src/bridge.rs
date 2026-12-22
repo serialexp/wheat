@@ -14,7 +14,7 @@ use wheat_store::{ContentStore, ImmutableObjectStore, PrivateDirectory};
 use crate::{
     export::{ExportAnchor, ExportError, ExportOptions, ExportResult, export_held, write_tag_held},
     push::{
-        PushError, PushMode, PushReport, RemoteOid, RemoteState, cache_observed_ref,
+        Projection, PushError, PushMode, PushReport, RemoteOid, RemoteState, cache_observed_ref,
         count_commits_not_in, fetch_remote_heads, is_ancestor, observe_remote_ref,
         observe_remote_tag, push_ref, push_tag, remote_heads_contain,
     },
@@ -116,7 +116,12 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
     let remote_state = observe_remote_ref(remote_url, destination)?;
     let (git, held) = lock.open_or_initialize_bare(projection_path)?;
     verify_projection(projection_path, &held)?;
-    cache_observed_ref(projection_path, remote_url, destination, &remote_state)?;
+    cache_observed_ref(
+        Projection::new(projection_path, &held),
+        remote_url,
+        destination,
+        &remote_state,
+    )?;
 
     let mut options = ExportOptions {
         projected_commits: Some(projected_commits),
@@ -152,7 +157,8 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
                 unreachable!("an unmatched anchor requires a present remote ref")
             };
             verify_projection(projection_path, &held)?;
-            if !force_with_lease && !is_ancestor(projection_path, oid, tip)? {
+            if !force_with_lease && !is_ancestor(Projection::new(projection_path, &held), oid, tip)?
+            {
                 return Err(BridgeError::UnknownRemoteTip {
                     destination: destination.into(),
                     oid: oid.as_str().into(),
@@ -161,7 +167,8 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
             // The whole chain was projected again, but the remote may already have
             // much of it: imported commits, and native ones below a rewrite.
             verify_projection(projection_path, &held)?;
-            let new_commits = count_commits_not_in(projection_path, tip, oid)?;
+            let new_commits =
+                count_commits_not_in(Projection::new(projection_path, &held), tip, oid)?;
             (complete, new_commits)
         }
         Err(error) => return Err(error.into()),
@@ -212,7 +219,7 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
     let remote_state = observe_remote_tag(remote_url, &tag_ref)?;
     let (git, held) = lock.open_or_initialize_bare(projection_path)?;
     verify_projection(projection_path, &held)?;
-    fetch_remote_heads(projection_path, remote_url)?;
+    fetch_remote_heads(Projection::new(projection_path, &held), remote_url)?;
 
     let options = ExportOptions {
         anchor: ExportAnchor::NewestImported,
@@ -234,7 +241,7 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
     };
     let commit = export.tip.ok_or(BridgeError::EmptyProjection)?;
     verify_projection(projection_path, &held)?;
-    if !remote_heads_contain(projection_path, commit)? {
+    if !remote_heads_contain(Projection::new(projection_path, &held), commit)? {
         return Err(not_on_branch(commit));
     }
     let tag_object = write_tag_held(&git, commit, name, annotation, &held)?;
@@ -275,7 +282,7 @@ pub fn publish_tag(prepared: PreparedTagPush) -> Result<Option<PushReport>, Brid
     }
     verify_projection(&prepared.projection_path, &prepared.held)?;
     let report = push_tag(
-        &prepared.projection_path,
+        Projection::new(&prepared.projection_path, &prepared.held),
         &prepared.remote_url,
         &prepared.source_ref,
         &prepared.tag_ref,
@@ -301,7 +308,7 @@ pub fn publish_prepared(prepared: PreparedPush) -> Result<PushReport, BridgeErro
     };
     verify_projection(&prepared.projection_path, &prepared.held)?;
     let report = push_ref(
-        &prepared.projection_path,
+        Projection::new(&prepared.projection_path, &prepared.held),
         &prepared.remote_url,
         prepared.source_ref,
         &prepared.destination_ref,

@@ -506,7 +506,7 @@ mod platform {
             self.rmdir(name, child)
         }
 
-        fn rmdir(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+        pub(super) fn rmdir(&self, name: &OsStr, child: &Self) -> io::Result<()> {
             if !self.matches(name, child)? {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -756,7 +756,9 @@ impl PrivateDirectory {
         }
     }
 
-    pub(crate) fn provision_without_sync(path: &Path) -> io::Result<Self> {
+    /// Provision missing components without syncing; the caller must provide the
+    /// durability barrier before publishing the newly created namespace.
+    pub fn provision_without_sync(path: &Path) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Ok(Self {
@@ -791,14 +793,14 @@ impl PrivateDirectory {
     /// Permit absence or a singly linked regular leaf. Use metadata only:
     /// closing a separate descriptor to a SQLite inode can drop its POSIX locks.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
+    pub fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
         self.directory.has_private_file(name)
     }
 
     /// Use the same fixed macOS aliases as the descriptor walk. A library's
     /// no-follow pathname open would otherwise reject `/var`, `/tmp` or `/etc`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn dependency_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    pub fn dependency_path(path: &Path) -> std::borrow::Cow<'_, Path> {
         #[cfg(target_os = "macos")]
         if platform::macos_system_alias(path) {
             return std::borrow::Cow::Owned(
@@ -807,6 +809,12 @@ impl PrivateDirectory {
             );
         }
         std::borrow::Cow::Borrowed(path)
+    }
+
+    /// Borrow the held directory for a descriptor-based process handoff.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.directory.0)
     }
 
     /// Check that a pathname handoff still names this directory.
@@ -862,6 +870,30 @@ impl PrivateDirectory {
         {
             let _ = name;
             std::fs::remove_dir_all(&stage.path)
+        }
+    }
+
+    /// Check that a child name still names the held directory.
+    pub(crate) fn verify_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !self.directory.matches(name, &child.directory)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (name, child);
+        Ok(())
+    }
+
+    /// Remove only the directory entry for a held, empty child.
+    pub(crate) fn remove_empty_directory(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.rmdir(name, &child.directory)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = name;
+            std::fs::remove_dir(&child.path)
         }
     }
 
@@ -976,6 +1008,21 @@ impl PrivateDirectory {
         }
     }
 
+    /// Read a regular leaf's length without following links or opening it.
+    pub(crate) fn regular_file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.regular_file_len(name)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        match std::fs::symlink_metadata(self.path.join(name)) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn names(
         &self,
         #[allow(unused_mut)] mut visit: impl FnMut(&OsStr, bool, bool) -> io::Result<()>,
@@ -1058,6 +1105,25 @@ impl PrivateDirectory {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = expected;
         Ok(file)
+    }
+
+    /// Unlink an authenticated leaf only while the name still identifies it.
+    pub(crate) fn unlink_open_file(&self, name: &OsStr, expected: &File) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{AtFlags, fstat, statat};
+            if Path::new(name).file_name() != Some(name) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let opened = fstat(expected)?;
+            let live = statat(&self.directory.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (opened.st_dev, opened.st_ino) != (live.st_dev, live.st_ino) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = expected;
+        self.unlink(name)
     }
 
     /// Unlink a leaf without following it.

@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -93,8 +93,12 @@ pub struct SerializedHead {
     pub envelope: RepositoryEnvelopeId,
 }
 
-pub struct PreparedWorkspaceMetadata {
+pub struct PreparedWorkspaceMetadata(PreparedMetadata);
+
+/// A synced temporary metadata file and its destination in one held directory.
+pub(crate) struct PreparedMetadata {
     directory: File,
+    destination: &'static str,
     temporary: Option<TemporaryMetadata>,
 }
 
@@ -105,9 +109,9 @@ struct TemporaryMetadata {
 
 #[derive(Debug, Error)]
 pub enum WorkspaceMetadataPublishError {
-    #[error("workspace metadata was not published")]
+    #[error("metadata was not published")]
     BeforePublish(#[source] io::Error),
-    #[error("workspace metadata was published but its directory sync failed")]
+    #[error("metadata was published but its directory sync failed")]
     PublishedButUnsynced(#[source] io::Error),
 }
 
@@ -169,13 +173,33 @@ impl From<MaterializedRootsRecord> for MaterializedState {
 
 impl StoreMetadata {
     pub fn create(root: &Path) -> Result<Self> {
+        let directory = sys::open_directory(root)
+            .with_context(|| format!("open Wheat store {}", root.display()))?;
+        Self::create_in(&directory)
+            .with_context(|| format!("create {} in {}", STORE_METADATA_FILE, root.display()))
+    }
+
+    pub(crate) fn create_in(directory: &File) -> Result<Self> {
         let metadata = Self {
             store_id: Uuid::now_v7(),
         };
         let bytes = encode_store_metadata(StoreMetadataRecord {
             store_id: metadata.store_id,
         })?;
-        write_new(&root.join(STORE_METADATA_FILE), &bytes)?;
+        let mut file = sys::open_file_at(
+            directory,
+            STORE_METADATA_FILE,
+            OpenFile {
+                read: false,
+                write: true,
+                append: false,
+                creation: Creation::New,
+                mode: 0o666,
+            },
+        )?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        sys::sync_directory(directory)?;
         Ok(metadata)
     }
 
@@ -360,7 +384,8 @@ impl WorkspaceMetadata {
                 control.display()
             );
         }
-        PreparedWorkspaceMetadata::new(directory, &bytes)?.publish_with(Rename::NoReplace)?;
+        PreparedMetadata::new(directory, WORKSPACE_METADATA_FILE, &bytes)?
+            .publish(Rename::NoReplace)?;
         // Persist the link to the control directory through its already-open parent.
         sys::sync_directory(&root)?;
         Ok(())
@@ -377,13 +402,30 @@ impl WorkspaceMetadata {
         &self,
         directory: &File,
     ) -> Result<PreparedWorkspaceMetadata> {
-        PreparedWorkspaceMetadata::new(directory.try_clone()?, &self.encode()?)
+        Ok(PreparedWorkspaceMetadata::new(
+            directory.try_clone()?,
+            &self.encode()?,
+        )?)
     }
 }
 
 impl PreparedWorkspaceMetadata {
-    fn new(directory: File, bytes: &[u8]) -> Result<Self> {
-        let name = format!(".{WORKSPACE_METADATA_FILE}-{}", Uuid::new_v4());
+    fn new(directory: File, bytes: &[u8]) -> io::Result<Self> {
+        PreparedMetadata::new(directory, WORKSPACE_METADATA_FILE, bytes).map(Self)
+    }
+
+    pub fn publish(self) -> Result<(), WorkspaceMetadataPublishError> {
+        self.0.publish(Rename::Replace)
+    }
+}
+
+impl PreparedMetadata {
+    pub(crate) fn new(
+        directory: File,
+        destination: &'static str,
+        bytes: &[u8],
+    ) -> io::Result<Self> {
+        let name = format!(".{destination}-{}", Uuid::new_v4());
         let file = sys::open_file_at(
             &directory,
             &name,
@@ -399,6 +441,7 @@ impl PreparedWorkspaceMetadata {
         // leak the temporary entry.
         let mut prepared = Self {
             directory,
+            destination,
             temporary: Some(TemporaryMetadata { name, file }),
         };
         let file = &mut prepared
@@ -411,11 +454,7 @@ impl PreparedWorkspaceMetadata {
         Ok(prepared)
     }
 
-    pub fn publish(self) -> Result<(), WorkspaceMetadataPublishError> {
-        self.publish_with(Rename::Replace)
-    }
-
-    fn publish_with(mut self, how: Rename) -> Result<(), WorkspaceMetadataPublishError> {
+    pub(crate) fn publish(mut self, how: Rename) -> Result<(), WorkspaceMetadataPublishError> {
         self.rename(how)
             .map_err(WorkspaceMetadataPublishError::BeforePublish)?;
         self.temporary = None;
@@ -429,21 +468,19 @@ impl PreparedWorkspaceMetadata {
             .as_ref()
             .expect("unpublished metadata has a temporary file");
         if !temporary.is_current(&self.directory)? {
-            return Err(io::Error::other(
-                "workspace metadata temporary file changed",
-            ));
+            return Err(io::Error::other("metadata temporary file changed"));
         }
         sys::rename_at(
             &self.directory,
             &temporary.name,
             &self.directory,
-            WORKSPACE_METADATA_FILE,
+            self.destination,
             how,
         )
     }
 }
 
-impl Drop for PreparedWorkspaceMetadata {
+impl Drop for PreparedMetadata {
     fn drop(&mut self) {
         if let Some(temporary) = &self.temporary
             && temporary.is_current(&self.directory).unwrap_or(false)
@@ -503,28 +540,32 @@ fn read_metadata_bytes(file: File, path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    sync_parent(path)?;
-    Ok(())
-}
-
-fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    crate::sys::sync_directory(&fs::File::open(parent)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn store_metadata_creation_refuses_a_symlinked_root_or_identity() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked = root.path().join("store");
+        symlink(outside.path(), &linked).unwrap();
+
+        assert!(StoreMetadata::create(&linked).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+
+        let outside_identity = outside.path().join(STORE_METADATA_FILE);
+        fs::write(&outside_identity, b"outside identity").unwrap();
+        let identity_link = root.path().join(STORE_METADATA_FILE);
+        symlink(&outside_identity, &identity_link).unwrap();
+        assert!(StoreMetadata::create(root.path()).is_err());
+        assert_eq!(fs::read_link(identity_link).unwrap(), outside_identity);
+        assert_eq!(fs::read(outside_identity).unwrap(), b"outside identity");
+    }
 
     #[test]
     fn store_metadata_round_trips_and_refuses_other_bytes() {
@@ -532,6 +573,8 @@ mod tests {
         let created = StoreMetadata::create(root.path()).unwrap();
         assert_eq!(StoreMetadata::read(root.path()).unwrap(), created);
         let path = root.path().join(STORE_METADATA_FILE);
+        assert!(StoreMetadata::create(root.path()).is_err());
+        assert_eq!(StoreMetadata::read(root.path()).unwrap(), created);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.push(0);
         std::fs::write(&path, &bytes).unwrap();

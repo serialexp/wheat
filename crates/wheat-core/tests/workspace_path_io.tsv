@@ -209,9 +209,8 @@ wheat-client/src/authoring_metadata.rs	decode_config	file.metadata()
 # Personal or trusted store configuration selected by the caller; config lock, reads and atomic write durability are not workspace-relative.
 wheat-client/src/authoring_metadata.rs	write_config	fs::create_dir_all(parent)
 wheat-client/src/authoring_metadata.rs	write_config	fs::File::open(parent)
-# Provision and canonicalize the externally configured store home before opening a store.
-wheat-client/src/discovery.rs	store_home	std::fs::create_dir_all(&home)
-wheat-client/src/discovery.rs	store_home	home.canonicalize()
+# Canonicalize the held store home for the later lookup handoff.
+wheat-client/src/discovery.rs	provision_store_home	home .canonicalize()
 # Canonicalize the externally selected store root as a discovery boundary.
 wheat-client/src/discovery.rs	canonical_store_path	path.canonicalize()
 # Initial workspace discovery: canonicalize the starting directory and probe candidate control entries; actual control reads use held handles.
@@ -238,13 +237,12 @@ wheat-client/src/materialization.rs	cleanup_orphan_transactions	progress.metadat
 # Integration-test fault injection compiled into the CLI: pause/reached sentinel is explicitly supplied in the process environment, not a workspace location.
 wheat-client/src/materialization.rs	checkpoint	fs::write(&reached, b"reached\n")
 wheat-client/src/materialization.rs	checkpoint	Path::new(&pause_file).exists()
-# Read and durably replace remote config under the trusted store root, never under workspace control.
+# Read remote config from the selected cooperative store root, which may be embedded.
 wheat-client/src/remote_config.rs	RemoteConfig::read	fs::symlink_metadata(&path)
 # Tests existing Metadata/FileType (not a Path query).
 wheat-client/src/remote_config.rs	RemoteConfig::read	metadata.file_type().is_file()
-# Read and durably replace remote config under the trusted store root, never under workspace control.
+# Read remote config from the selected cooperative store root, which may be embedded.
 wheat-client/src/remote_config.rs	RemoteConfig::read	File::open(&path)
-wheat-client/src/remote_config.rs	RemoteConfig::write	File::open(store_root)
 # Read trusted store head before/after repack to verify repository authority was preserved.
 wheat-client/src/repack.rs	PackedRepackBackend::execute_repack	std::fs::read(&head_path)
 wheat-client/src/repack.rs	PackedRepackBackend::execute_repack	std::fs::read(&head_path)
@@ -418,10 +416,6 @@ wheat-client/src/workspace_metadata.rs	open_regular_metadata	file.metadata()?.is
 wheat-client/src/workspace_metadata.rs	open_regular_metadata	file.metadata()
 # Read only the store identity record at the selected trusted store root; workspace metadata has separate descriptor-based APIs.
 wheat-client/src/workspace_metadata.rs	read_bounded	File::open(path)
-# Create only the store identity record in the trusted store root; the workspace control writer is descriptor-relative.
-wheat-client/src/workspace_metadata.rs	write_new	OpenOptions::new() .write(true) .create_new(true) .open(path)
-# Sync the trusted parent of the store identity record after exclusive creation.
-wheat-client/src/workspace_metadata.rs	sync_parent	fs::File::open(parent)
 # Check the directly registered workspace root before verifying its workspace identity.
 wheat-client/src/workspace_registry.rs	WorkspaceRegistry::publish_pin	existing.workspace_path.exists()
 # Metadata from already-open file handles; no fresh Path resolution.
@@ -440,12 +434,9 @@ wheat-desktop/src/app.rs	App::activate	self.workspace.restore(&mut self.pending)
 # Dispatch a desktop restore action, not a filesystem API.
 wheat-desktop/src/workspace_screen.rs	WorkspaceScreen::draw_capture	self.restore(pending)
 # Probe the selected bare projection root before opening it; provision its parent before initializing a missing projection. Neither operation is a workspace-relative traversal or an identity check.
-# Provision the parent of the caller-selected import journal (durable state or a private import stage), then open its sibling process lock. The journal namespace must be trusted and stable.
-wheat-git/src/journal.rs	ImportJournal::open_with_durability	std::fs::create_dir_all(parent)
-wheat-git/src/journal.rs	ImportJournal::open_with_durability	OpenOptions::new() .read(true) .write(true) .create(true) .truncate(false) .open(&lock_path)
-# SQLite requires the journal pathname and may open WAL/SHM sidecars there; the process lock coordinates cooperating importers, not directory replacement.
-wheat-git/src/journal.rs	ImportJournal::open_with_durability	Connection::open(path)
-# Read-only bare projection layout checks before handing the projection pathname to Git. These probes follow symlinks and do not pin the directory or its entries.
+# SQLite VFS pathname handoff with NOFOLLOW and held-parent checks of the journal and exact sidecars. Later VFS calls require a cooperative namespace.
+wheat-git/src/journal.rs	connect	Connection::open_with_flags(parent.join(name), flags)
+# Read-only bare projection layout checks. These pathname probes do not pin the directory; the POSIX subprocess handoff uses the independently held projection.
 wheat-git/src/push.rs	validate_projection	path.is_dir()
 wheat-git/src/push.rs	validate_projection	path.join("HEAD").is_file()
 wheat-git/src/push.rs	validate_projection	path.join("objects").is_dir()
@@ -503,12 +494,9 @@ wheat-store/src/loose.rs	LooseObjectStore::list_ids	fs::read_dir(shard.path())
 # Tests the type of a directory entry or existing metadata; not a Path method.
 wheat-store/src/loose.rs	LooseObjectStore::list_ids	entry.file_type()?.is_file()
 # Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
-wheat-store/src/loose.rs	LooseObjectStore::retire	fs::remove_file(&path)
-wheat-store/src/loose.rs	LooseObjectStore::retire_into	fs::create_dir_all(shard)
-wheat-store/src/loose.rs	LooseObjectStore::retire_into	fs::rename(&path, &destination)
 wheat-store/src/loose.rs	LooseObjectStore::read_existing	fs::File::open(self.path(id))
 # Metadata on an already-open handle or reader; does not resolve a path.
-wheat-store/src/loose.rs	LooseObjectStore::read_existing	file.metadata()
+wheat-store/src/loose.rs	LooseObjectStore::decode_file	file.metadata()
 # Loose object payloads, shards, transient files and publication inside a caller-configured, store-owned object root.
 wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	self.root.exists()
 wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	parent.exists()
@@ -582,7 +570,7 @@ wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::metadata(segments.join
 wheat-store/src/packed/catalog.rs	latest_catalog_head	metadata.is_file()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 # Metadata on an already-open handle or reader; does not resolve a path.
-wheat-store/src/packed/catalog.rs	recover_repack_intent	reader.metadata()
+wheat-store/src/packed/catalog.rs	rollback_repack_segments	reader.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 # Pack collection payloads and scratch in an already-opened packed-store context.
 # Metadata on an already-open handle or reader; does not resolve a path.
@@ -592,15 +580,6 @@ wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	std::fs::rea
 wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	File::open(content_generation_shard_pack_path( &self.generations, generation, shard, ))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	pack.metadata()
-# Non-Linux/macOS server fallback for flat typed loose shards; Linux/macOS use dirfd operations.
-wheat-store/src/packed/loose_files.rs	portable::open_dir	fs::symlink_metadata(&path)?.is_dir()
-wheat-store/src/packed/loose_files.rs	portable::open_dir	fs::symlink_metadata(&path)
-wheat-store/src/packed/loose_files.rs	portable::Directory::names	fs::read_dir(&self.0)
-wheat-store/src/packed/loose_files.rs	portable::Directory::names	kind.is_dir()
-wheat-store/src/packed/loose_files.rs	portable::Directory::names	kind.is_file()
-wheat-store/src/packed/loose_files.rs	portable::Directory::regular_file_len	fs::symlink_metadata(self.0.join(name))
-wheat-store/src/packed/loose_files.rs	portable::Directory::regular_file_len	metadata.is_file()
-wheat-store/src/packed/loose_files.rs	portable::Directory::unlink	fs::remove_file(self.0.join(name))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/segment.rs	SegmentReader::open	file.metadata()
 wheat-store/src/packed/segment.rs	claimed_object_count	file.metadata()
@@ -617,45 +596,10 @@ wheat-store/src/packed/store.rs	content_generation_stamps	fs::metadata(path)
 wheat-store/src/packed/store.rs	recorded_content_generation_check	fs::read(content_generation_check_path(root))
 wheat-store/src/packed/store.rs	validate_content_generation	fs::metadata(&path)
 wheat-store/src/packed/store.rs	validate_content_generation	File::open(path)
-wheat-store/src/packed/store.rs	authenticated_index	fs::read(path)
-wheat-store/src/packed/store.rs	generation_dir_is_owned	path.is_dir()
-wheat-store/src/packed/store.rs	generation_dir_is_owned	fs::read_dir(path)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	generation_dir_is_owned	entry.file_type()?.is_file()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	authenticated_generation_dir	path.is_dir()
-wheat-store/src/packed/store.rs	authenticated_generation_dir	fs::read_dir(directory)
 wheat-store/src/packed/store.rs	generation_bytes	fs::metadata(content_generation_index_path( &directory, generation.generation, &generation.manifest, ))
 wheat-store/src/packed/store.rs	generation_bytes	fs::read_dir(directory.join(generation.generation.to_string()))
 # Read-only metadata on a DirEntry in a store-owned payload listing.
 wheat-store/src/packed/store.rs	generation_bytes	entry?.metadata()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	remove_partial_generations	fs::read_dir(&directory)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	remove_partial_generations	entry.file_type()?.is_dir()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	remove_partial_generations	fs::remove_dir_all(&path)
-wheat-store/src/packed/store.rs	remove_partial_generations	fs::remove_file(index)
-wheat-store/src/packed/store.rs	holds_only_shards	fs::read_dir(path)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	holds_only_shards	entry.file_type()?.is_file()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	remove_partial_generation	path.exists()
-wheat-store/src/packed/store.rs	remove_partial_generation	fs::remove_dir_all(&path)
-wheat-store/src/packed/store.rs	remove_staged_content_generation	fs::remove_dir_all(directory.join(generation.generation.to_string()))
-wheat-store/src/packed/store.rs	remove_staged_content_generation	manifest.exists()
-wheat-store/src/packed/store.rs	remove_staged_content_generation	fs::remove_file(manifest)
-wheat-store/src/packed/store.rs	retire_repacked_content	fs::remove_file(&path)
-wheat-store/src/packed/store.rs	retire_repacked_content	fs::read_dir(&directory)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/store.rs	retire_repacked_content	entry.file_type()?.is_file()
-# Content-generation payload, validation and cleanup under the configured packed-store root; this is store-internal generation management.
-wheat-store/src/packed/store.rs	retire_repacked_content	generation_dir.exists()
-wheat-store/src/packed/store.rs	retire_repacked_content	fs::remove_dir_all(generation_dir)
-wheat-store/src/packed/store.rs	retire_repacked_content	fs::remove_file(entry.path())
-# Retired packed payload cleanup within the packed store lifecycle, not public repository namespace cleanup.
-wheat-store/src/packed/sweep.rs	remove_retired	fs::remove_dir_all(root.join(RETIRED_DIRECTORY))
-wheat-store/src/packed/sweep.rs	PackedObjectStore::sweep	fs::create_dir_all(&directory)
 # Prepares a private UUID head payload directory inside a held stage for the path-based publication API.
 wheat-store/src/repositories_directory.rs	RepositoriesDirectory::create_empty	fs::create_dir_all(stage.head_directory(location.repository))
 # Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.

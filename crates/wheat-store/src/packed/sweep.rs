@@ -10,7 +10,10 @@
 //! leaves segment files no catalog names and the retired directory, which the next
 //! open removes.
 
-use super::super::catalog::{Keep, RetiredSegments, build_collection};
+use super::super::{
+    catalog::{Keep, RetiredSegments, build_collection},
+    loose_files::encode_name,
+};
 use super::*;
 use crate::{
     CollectableStructure, ObjectMarks, StorePin, SweepReport, structure_gc::RemovedObjects,
@@ -33,7 +36,62 @@ pub(super) struct Epoch {
 struct Retired {
     segments: RetiredSegments,
     /// The loose objects removed, moved into a directory removed with this.
-    loose: Option<(LooseObjectStore, tempfile::TempDir)>,
+    loose: Option<RetiredLoose>,
+}
+
+/// An epoch owns the held parent and child, so pins and drop never reopen a
+/// path through a replaced `retired` or `sweep-*` entry.
+struct RetiredLoose {
+    parent: PrivateDirectory,
+    name: String,
+    directory: PrivateDirectory,
+}
+
+impl RetiredLoose {
+    fn create(root: &PrivateDirectory) -> io::Result<Self> {
+        let parent = root.provision_child(OsStr::new(RETIRED_DIRECTORY), false)?;
+        loop {
+            let name = format!("sweep-{}", uuid::Uuid::new_v4().simple());
+            match parent.create_directory(OsStr::new(&name)) {
+                Ok(directory) => {
+                    return Ok(Self {
+                        parent,
+                        name,
+                        directory,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn read(&self, id: ObjectId) -> Result<Option<StoredObject>, ObjectStoreError> {
+        let mut prefix = [0; 2];
+        let mut suffix = [0; 62];
+        let object = (|| {
+            let shard = self
+                .directory
+                .open_child(encode_name(&id.as_bytes()[..1], &mut prefix))?;
+            let file = shard.read_file(encode_name(&id.as_bytes()[1..], &mut suffix))?;
+            LooseObjectStore::verify_file(id, file)
+        })();
+        match object {
+            Ok(object) => Ok(Some(object)),
+            Err(ObjectStoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for RetiredLoose {
+    fn drop(&mut self) {
+        // No pin survives a crash; any leftover payload is retried on open.
+        // The holder is intentionally deferred, unlike source shard settlement.
+        let _ = self
+            .parent
+            .remove_directory(OsStr::new(&self.name), &self.directory);
+    }
 }
 
 impl RemovedObjects for Epoch {
@@ -58,12 +116,8 @@ impl RemovedObjects for Epoch {
                 canonical_bytes: payload.into_bytes().into(),
             }));
         }
-        if let Some((loose, _)) = &retired.loose {
-            match loose.read_verified(id) {
-                Ok(object) => return Ok(Some(object)),
-                Err(ObjectStoreError::Missing(_)) => {}
-                Err(error) => return Err(error),
-            }
+        if let Some(loose) = &retired.loose {
+            return loose.read(id);
         }
         Ok(None)
     }
@@ -87,11 +141,12 @@ impl PackedEngine {
 }
 
 /// Removes what a crash left of the retired directory: no pin outlives the process.
-pub(super) fn remove_retired(root: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(root.join(RETIRED_DIRECTORY)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+pub(super) fn remove_retired(root: &PrivateDirectory) -> io::Result<()> {
+    let name = OsStr::new(RETIRED_DIRECTORY);
+    if let Some(retired) = if_present(root.open_child(name))? {
+        root.remove_directory(name, &retired)?;
     }
+    Ok(())
 }
 
 fn marks_error(error: rusqlite::Error) -> ObjectStoreError {
@@ -179,36 +234,54 @@ impl CollectableStructure for PackedObjectStore {
         let recorded = catalog
             .intend_loose_removals(LooseKind::Object, &unmarked)
             .map_err(object_catalog_error)?;
-        for (_, length) in self.engine.loose.lengths(LooseKind::Object, &recorded)? {
-            if let Some(length) = length {
-                report.loose_objects_retired += 1;
-                report.loose_object_bytes_retired += length;
-            }
-        }
-        let directory = self.engine.root.join(RETIRED_DIRECTORY);
-        fs::create_dir_all(&directory)?;
-        let holder = tempfile::Builder::new()
-            .prefix("sweep-")
-            .tempdir_in(&directory)?;
-        let target = LooseObjectStore::with_durability(holder.path(), Durability::Deferred);
-        let (target, _) = retired.loose.insert((target, holder));
-        let ids = recorded
-            .iter()
-            .map(|digest| ObjectId::from_digest(*digest))
-            .collect::<Vec<_>>();
-        let moved = self.engine.objects.retire_into(&ids, target);
-        let settled = self
-            .engine
+        let holder = retired
             .loose
-            .lengths(LooseKind::Object, &recorded)
-            .map_err(ObjectStoreError::from)
-            .and_then(|files| {
-                catalog
-                    .settle_loose(LooseKind::Object, &files)
-                    .map_err(object_catalog_error)
-            });
-        moved?;
-        settled?;
+            .insert(RetiredLoose::create(&self.engine.loose.root)?);
+        (
+            report.loose_objects_retired,
+            report.loose_object_bytes_retired,
+        ) = self.engine.loose.retire(
+            LooseKind::Object,
+            &recorded,
+            Some(&holder.directory),
+            self.engine.durability,
+        )?;
+        settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
+            .map_err(object_catalog_error)?;
         Ok(report)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_drop_and_recovery_use_held_retired_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let held = PrivateDirectory::open(root.path(), false).unwrap();
+        let holder = RetiredLoose::create(&held).unwrap();
+        let name = holder.name.clone();
+        let old = root.path().join(RETIRED_DIRECTORY);
+        let displaced = root.path().join("displaced");
+        let leaf = OsStr::new("payload");
+        holder.directory.create_file(leaf).unwrap();
+        fs::rename(&old, &displaced).unwrap();
+        fs::create_dir_all(old.join(&name)).unwrap();
+        fs::write(old.join(&name).join(leaf), b"replacement").unwrap();
+        drop(holder);
+        assert!(!displaced.join(&name).exists());
+        assert_eq!(
+            fs::read(old.join(&name).join(leaf)).unwrap(),
+            b"replacement"
+        );
+
+        // Process-local retirement evidence may disappear after a crash. An
+        // actual retired tree (even after a partial drop) is replayable.
+        for _ in 0..2 {
+            remove_retired(&held).unwrap();
+            assert!(!old.exists());
+            assert!(displaced.is_dir());
+        }
     }
 }

@@ -67,6 +67,17 @@ fn add_to_total(index: &Connection, kind: LooseKind, delta: i64) -> Result<(), C
 }
 
 impl PackedCatalog {
+    /// Complete directory fsyncs before forgetting namespace recovery evidence.
+    /// Darwin's directory fsync does not flush the device write cache; use the
+    /// store's already-held regular lock file for that barrier.
+    pub(in crate::packed) fn flush_loose_namespace(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.durability == Durability::Durable {
+            crate::durability::full_sync(&self._lock)?;
+        }
+        Ok(())
+    }
+
     /// Runs `f` with commits synced to disk, for a pending row that must be durable
     /// before the file it names changes.
     fn fully_synced<T>(

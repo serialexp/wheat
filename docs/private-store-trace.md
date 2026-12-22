@@ -99,3 +99,123 @@ Opens must use `O_NOFOLLOW` and the kernel-reported destination must match the
 reviewed fixture path. Run with a debug build and stack-unwinding support in
 strace; missing VFS frames leave the call unclassified. These exceptions depend
 on a cooperative private namespace for the lifetime of the connection.
+
+## Sixth-review pre-repair baseline
+
+The widened matrix recorded 34 operations. These are the names in the
+retained trace files:
+
+| Fixture group | Traced operations |
+| --- | --- |
+| Original eleven | `status`, `add`, `commit`, `repack`, `local-config-set`, `fork`, `bundle-export`, `bundle-import`, `submodule-checkout`, `projection`, `restore` |
+| Native remotes | `native-clone`, `native-publish`, `native-fetch`, `native-update`, `remote-labels-add`, `remote-labels-remove` |
+| Git | `submodule-pinned-fetch`, `git-import`, `git-pull-projection-fetch`, `git-projection-update-ref` |
+| Setup, indexes and content | `init-embedded`, `materialize-setup`, `derived-path-history`, `derived-conflicts`, `chunked-add` |
+| Embedded maintenance | `repack-content-embedded`, `recover-content-embedded`, `gc-embedded`, `recover-retired-embedded` |
+| Separate maintenance | `repack-content-separate`, `recover-content-separate`, `gc-separate`, `recover-retired-separate` |
+
+The fixtures check resulting state, not just command exit. `chunked-add`
+exceeds the 16 MiB chunking threshold. GC has a real unreachable loose object
+to retire, and the recovery fixture reopens with an actual retired tree still
+present.
+
+| Classification before product fixes | Operands |
+| --- | ---: |
+| SQLite VFS | 2,766 |
+| Git checkout | 495 |
+| Unclassified | 133 |
+| **Total** | **3,394** |
+
+The 133 include 41 Git projection and 43 pinned-fetch subprocess operands
+that were not yet classified. The remaining findings include Wheat-owned
+remote bindings, store initialization and import locks, loose content
+retirement, and the retired-tree lifecycle. The new count is not comparable
+with the fifth review's 361: it counts unanchored descriptor writes, size
+changes and shared mappings in addition to pathname mutations and covers many
+more paths. The checker resolves parent and followed leaf aliases in syscall
+order using its pre-command fixture snapshot; it does not use the state left
+by the completed command to infer where a removed leaf used to point.
+
+The combined capture hit the runner timeout after the 26 nonmaintenance
+operations. Those traces were preserved and the eight final maintenance
+operations captured separately, rather than rerunning the whole matrix.
+Local evidence: `target/private-store-trace-baseline/sixth-review/`, with raw
+captures `wheat-private-store-trace-9PE1cf/` (nonmaintenance) and
+`wheat-private-store-trace-gOmr0y/` (maintenance), and the combined
+`sixth-review-pre-repair-findings.log`. Retained sidecars record the initial
+namespace and audit roots for parser replay. The baseline does not exempt
+previously unseen operations solely because their paths look familiar.
+
+For a parser-only check, replay a saved `.strace` file and its adjacent
+`.fixture.json`, or a directory of pairs:
+
+```sh
+WHEAT_PRIVATE_STORE_TRACE_REPLAY=/absolute/path/to/capture \
+  cargo nextest run -j 2 -p wheat-cli --run-ignored only --no-capture \
+  -E 'test(replays_retained_private_store_traces)'
+```
+
+Replay does not rerun or verify the fixture itself. A live run is needed after
+product or fixture changes. For targeted live investigation, set
+`WHEAT_PRIVATE_STORE_TRACE_FIXTURES` to a comma-separated list of fixture names;
+leave it unset for a complete audit.
+### Wheat-owned repairs
+
+Store setup and remote metadata publication now use the original held store
+root. Git import takes the journal lock through its held parent and hands only
+the checked database and sidecars to SQLite. Packed cleanup uses held shard
+and retirement directories; recovery makes a removal durable before discarding
+the record that establishes ownership. Repack rollback can resume after a
+replacement segment or its rollback snapshot has already been removed. Failed
+opens keep the unclean marker; on macOS an unclean reopen flushes the selected
+catalog head before retiring earlier authority.
+
+### Git projection handoff
+
+On Linux and macOS the projection subprocess enters the verified, still-held
+bare repository with `fchdir` before exec, instead of resolving its pathname a
+second time. The projection lock and directory handle remain live across the
+handoff. This does not sandbox Git's subsequent operations or allow arbitrary
+pathname writes by Wheat. The pull fixture separately exercises a fetch of a
+missing observed object and `update-ref` for one already present. Attribution
+requires the expected Git executable and arguments, the successful directory
+handoff, and mutation targets confined to the expected projection. The fetch
+case also observes Git's unpack and maintenance children; remote-source and
+Wheat-owned mutations do not get projection credit. The optional pinned
+submodule fetch follows the same checkout-stage lifetime as clone and detached
+checkout. Its fetch, HTTP helper, unpack, and maintenance writes must remain
+inside that stage. A release or retirement of the stage ends its attribution.
+### Sixth-review replay after repairs
+
+The full Linux gate completed all 34 operations. Offline replay of those raw
+captures reproduced **3,347 operands, all on the reviewed list**:
+
+| Handoff | Operands | Why it remains |
+| --- | ---: | --- |
+| Git checkout, including pinned fetch | 540 | Git owns the mutation inside the live, held checkout stage. |
+| Git projection | 41 | The held projection is Git's working directory; 32 operands came from fetch and its children, and nine from update-ref. |
+| `catalog-locator.sqlite3` | 1,645 | The packed store's derived SQLite locator and transaction files. |
+| `frontiers.sqlite` | 737 | The derived frontier index and transaction files. |
+| `stat.sqlite` | 114 | The workspace stat cache and transaction files. |
+| `paths.sqlite` | 56 | The derived path-history index and transaction files. |
+| `conflicts.sqlite` | 44 | The derived conflict index and transaction files. |
+| `import.sqlite` | 170 | The import journal and transaction files inside the fixture's exact private stage; Wheat opens its sibling lock through the held directory. |
+
+SQLite attribution still requires the syscall's VFS stack and the exact
+fixture database or sidecar. Both opens and writes, truncates, shared mappings
+and deletes stay visible in the report. No Wheat-owned operands were left
+unclassified. The full raw captures are in `wheat-private-store-trace-nIs4sb/`
+and the replay is `sixth-review-reviewed-findings.log`, both under
+`target/private-store-trace-baseline/sixth-review/`.
+The Linux live audit took 87.224 s, and retained replay took 0.34 s. Native
+verification on default and case-sensitive APFS separately covered catalog
+recovery, Git journal and projection, client setup, the packed retirement
+regressions, and the source inventory. The repeated interruption tests exit
+without cleanup and verify the next open; they do not simulate physical power
+loss or prove durability of a device's write cache.
+The optimized Linux build passed the `packed_append`, `packed_open`,
+`git_pull_incremental`, and `structure_gc` performance contracts. The GC
+profile attributed 410.353 s to head validation and 12.318 s to collection.
+The collection marked 191,007 objects and wrote 1.006471 bytes per kept byte.
+The profile retained a full span timeline; its case wall time and RSS are
+not an uninstrumented performance comparison.

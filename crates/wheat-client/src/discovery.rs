@@ -51,10 +51,21 @@ pub fn store_home() -> Result<PathBuf> {
         )
         .join(".local/share/wheat/stores")
     };
-    std::fs::create_dir_all(&home)
-        .with_context(|| format!("create Wheat store home {}", home.display()))?;
-    home.canonicalize()
-        .with_context(|| format!("canonicalize Wheat store home {}", home.display()))
+    provision_store_home(&home)
+}
+
+fn provision_store_home(home: &Path) -> Result<PathBuf> {
+    // Provision first by descriptor, then use a verified pathname only for
+    // discovery and callers that still accept a path.
+    let directory = wheat_store::PrivateDirectory::open(home, true)
+        .with_context(|| format!("provision Wheat store home {}", home.display()))?;
+    let path = home
+        .canonicalize()
+        .with_context(|| format!("canonicalize Wheat store home {}", home.display()))?;
+    directory
+        .verify_path(&path)
+        .with_context(|| format!("verify Wheat store home {}", path.display()))?;
+    Ok(path)
 }
 
 pub fn allocate_store_root() -> Result<PathBuf> {
@@ -134,4 +145,37 @@ fn device(path: &Path) -> Result<u64> {
 #[cfg(not(unix))]
 fn device(_path: &Path) -> Result<u64> {
     Ok(0)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn store_home_provisions_nested_directories_and_reuses_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("wheat/data/stores");
+        let expected = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("wheat/data/stores");
+        assert_eq!(provision_store_home(&home).unwrap(), expected);
+        fs::write(home.join("existing"), b"keep").unwrap();
+        assert_eq!(provision_store_home(&home).unwrap(), expected);
+        assert_eq!(fs::read(home.join("existing")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn store_home_refuses_a_symlink_in_the_destination_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let redirected = temp.path().join("wheat");
+        symlink(outside.path(), &redirected).unwrap();
+
+        assert!(provision_store_home(&redirected).is_err());
+        assert!(provision_store_home(&redirected.join("stores")).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
 }

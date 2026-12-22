@@ -11,6 +11,7 @@ use crate::{
     discovery::{canonical_store_path, discover_workspace},
     materialization::WorkspaceLock,
     outcome::{CliFailure, Success},
+    remote_config::RemoteConfig,
     sys::{self, EntryKind},
     workspace_metadata::{
         StoreMetadata, WORKSPACE_METADATA_FILE, WORKSPACE_STORE_DIR, WorkspaceMetadata,
@@ -117,10 +118,7 @@ impl NewStore {
     /// Verify the caller-owned destination before handing it to path-only
     /// store backends. Their subsequent calls require a cooperative namespace.
     pub fn verified_root(&self) -> Result<&Path> {
-        let owned = self
-            .made_root
-            .as_ref()
-            .context("new store was not created")?;
+        let directory = self.root_directory()?;
         if let Some(control) = &self.made_control {
             let path = self
                 .root
@@ -128,8 +126,28 @@ impl NewStore {
                 .context("embedded store has no control directory")?;
             sys::verified_path::verify_directory(&control.directory, path)?;
         }
-        sys::verified_path::verify_directory(&owned.directory, &self.root)?;
+        sys::verified_path::verify_directory(directory, &self.root)?;
         Ok(&self.root)
+    }
+
+    fn root_directory(&self) -> Result<&fs::File> {
+        self.made_root
+            .as_ref()
+            .map(|owned| &owned.directory)
+            .context("new store was not created")
+    }
+
+    /// Create the identity record in the directory owned by this setup.
+    pub fn create_metadata(&self) -> Result<StoreMetadata> {
+        StoreMetadata::create_in(self.root_directory()?)
+            .with_context(|| format!("create store metadata in {}", self.root.display()))
+    }
+
+    /// Write the remote binding to the same owned directory as the identity.
+    pub fn write_remote_config(&self, config: &RemoteConfig) -> Result<()> {
+        config
+            .write_in(self.root_directory()?)
+            .with_context(|| format!("write remote config in {}", self.root.display()))
     }
 
     /// Creates the store's empty directory, refusing one that already exists, which
@@ -206,8 +224,8 @@ pub fn init(workspace_root: &Path, location: StoreLocation<'_>) -> Result<Initia
 fn init_at(workspace_root: &Path, new_store: &NewStore) -> Result<Initialized> {
     let store_root = new_store.verified_root()?.to_path_buf();
     crate::local::initialize(&store_root)?;
-    let store = StoreMetadata::create(new_store.verified_root()?)?;
-    let canonical_store = canonical_store_path(&store_root)?;
+    let store = new_store.create_metadata()?;
+    let canonical_store = canonical_store_path(new_store.verified_root()?)?;
     let repository = crate::local::open(&store_root)?;
     let resolved = crate::local::runtime()?.block_on(crate::frontier_service::resolve(
         &repository,
@@ -516,6 +534,31 @@ mod tests {
             fs::read(moved.join(WORKSPACE_METADATA_FILE)).unwrap(),
             b"original"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn setup_writes_metadata_only_in_its_original_store_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("store");
+        let moved = temporary.path().join("moved-store");
+        let mut store = NewStore::place(temporary.path(), StoreLocation::Explicit(&root)).unwrap();
+        store.create().unwrap();
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+
+        let metadata = store.create_metadata().unwrap();
+        let head = wheat_store::RepositoryHead {
+            generation: 1,
+            envelope: wheat_core::RepositoryEnvelopeId::from_digest([1; 32]),
+        };
+        let remote = RemoteConfig::new("wheat://example.com/Owner/Repo", &head);
+        store.write_remote_config(&remote).unwrap();
+
+        assert_eq!(StoreMetadata::read(&moved).unwrap(), metadata);
+        assert_eq!(RemoteConfig::read(&moved).unwrap(), Some(remote));
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        assert!(store.verified_root().is_err());
     }
 
     #[test]

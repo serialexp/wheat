@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,11 @@ use wheat_core::{
 use wheat_store::RepositoryHead;
 
 use wheat_remote::{WheatUrl, parse_wheat_url};
+
+use crate::{
+    sys::{self, Rename},
+    workspace_metadata::PreparedMetadata,
+};
 
 /// The remote binding, in a store's root.
 pub const REMOTE_CONFIG_FILE: &str = "remote.meta";
@@ -147,6 +152,18 @@ impl RemoteConfig {
 
     /// Atomically and durably replace `remote.meta`.
     pub fn write(&self, store_root: &Path) -> Result<()> {
+        let directory = sys::open_directory(store_root)
+            .with_context(|| format!("open Wheat store {}", store_root.display()))?;
+        self.write_in(&directory)
+            .with_context(|| format!("write {}", remote_config_path(store_root).display()))
+    }
+
+    pub(crate) fn write_in(&self, directory: &File) -> Result<()> {
+        self.prepare(directory)?.publish(Rename::Replace)?;
+        Ok(())
+    }
+
+    fn prepare(&self, directory: &File) -> Result<PreparedMetadata> {
         let parsed = parse_wheat_url(&self.url).context("invalid remote display URL")?;
         if !self.has_same_identity(&parsed) {
             bail!("canonical remote identity does not match display URL");
@@ -170,25 +187,8 @@ impl RemoteConfig {
             bail!("encoded remote config exceeds {MAX_REMOTE_CONFIG_BYTES} bytes");
         }
 
-        let path = remote_config_path(store_root);
-        let mut temporary = tempfile::NamedTempFile::new_in(store_root)
-            .with_context(|| format!("create temporary file in {}", store_root.display()))?;
-        temporary
-            .write_all(&data)
-            .with_context(|| format!("write temporary remote config for {}", path.display()))?;
-        temporary
-            .as_file_mut()
-            .sync_all()
-            .with_context(|| format!("sync temporary remote config for {}", path.display()))?;
-        temporary
-            .persist(&path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("replace {}", path.display()))?;
-        let directory = File::open(store_root)
-            .with_context(|| format!("open {} for sync", store_root.display()))?;
-        crate::sys::sync_directory(&directory)
-            .with_context(|| format!("sync {}", store_root.display()))?;
-        Ok(())
+        PreparedMetadata::new(directory.try_clone()?, REMOTE_CONFIG_FILE, &data)
+            .context("prepare remote config replacement")
     }
 }
 
@@ -245,6 +245,76 @@ mod tests {
             loaded
                 .matches_url("wheat+tls://example.COM/Owner/Repo")
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn write_replaces_the_old_file_without_modifying_its_inode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = remote_config_path(directory.path());
+        let mut config = RemoteConfig::new("wheat://example.com/Owner/Repo", &head(7));
+        config.write(directory.path()).unwrap();
+        let mut old_file = File::open(&path).unwrap();
+
+        config.set_last_fetched(&head(8));
+        config.write(directory.path()).unwrap();
+        assert_eq!(RemoteConfig::read(directory.path()).unwrap(), Some(config));
+
+        let mut bytes = Vec::new();
+        old_file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(decode_remote_config(&bytes).unwrap().head.generation, 7);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn write_refuses_a_symlinked_store_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked = root.path().join("store");
+        symlink(outside.path(), &linked).unwrap();
+        let config = RemoteConfig::new("wheat://example.com/Owner/Repo", &head(1));
+
+        assert!(config.write(&linked).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn prepared_replacement_cleans_up_in_its_held_directory_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let moved = root.path().join("moved-store");
+        fs::create_dir(&store).unwrap();
+        // A directory at the destination makes the atomic replacement fail.
+        fs::create_dir(remote_config_path(&store)).unwrap();
+        let config = RemoteConfig::new("wheat://example.com/Owner/Repo", &head(2));
+        let prepared = config
+            .prepare(&sys::open_directory(&store).unwrap())
+            .unwrap();
+        let temporary_name = fs::read_dir(&store)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .find(|name| name != REMOTE_CONFIG_FILE)
+            .unwrap();
+
+        fs::rename(&store, &moved).unwrap();
+        fs::create_dir(&store).unwrap();
+        fs::write(store.join(&temporary_name), b"unrelated temporary").unwrap();
+        fs::write(remote_config_path(&store), b"unrelated binding").unwrap();
+
+        assert!(prepared.publish(Rename::Replace).is_err());
+        assert!(!moved.join(&temporary_name).exists());
+        assert!(remote_config_path(&moved).is_dir());
+        assert_eq!(
+            fs::read(store.join(temporary_name)).unwrap(),
+            b"unrelated temporary"
+        );
+        assert_eq!(
+            fs::read(remote_config_path(&store)).unwrap(),
+            b"unrelated binding"
         );
     }
 

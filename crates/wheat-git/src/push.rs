@@ -12,6 +12,7 @@ use std::{
 };
 
 use thiserror::Error;
+use wheat_store::PrivateDirectory;
 
 /// Maximum stdout or stderr retained from any Git subprocess.
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -246,16 +247,54 @@ pub fn observe_remote_tag(remote_url: &str, tag: &str) -> Result<RemoteState, Pu
     Ok(observed.map_or(RemoteState::Absent, RemoteState::Present))
 }
 
+/// Identity of the bare projection that every local Git subprocess must use.
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    path: &'a Path,
+    held: &'a PrivateDirectory,
+}
+
+impl<'a> Projection<'a> {
+    pub fn new(path: &'a Path, held: &'a PrivateDirectory) -> Self {
+        Self { path, held }
+    }
+
+    fn command(self, operation: &'static str) -> Result<Command, PushError> {
+        let mut command = Command::new("git");
+        let io_error = |source| PushError::Spawn { operation, source };
+        self.held.verify_path(self.path).map_err(io_error)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::{os::fd::AsRawFd as _, os::unix::process::CommandExt as _};
+            let directory = self.held.as_fd().try_clone_to_owned().map_err(io_error)?;
+            // The duplicate is CLOEXEC and stays live until exec. The child
+            // must not look up the projection pathname again after verification.
+            // SAFETY: fchdir is async-signal-safe and the closure acquires no locks.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fchdir(directory.as_raw_fd()) == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        command.arg("-C").arg(self.path);
+        command.arg("--git-dir=.").arg(operation);
+        Ok(command)
+    }
+}
+
 /// Mirror the remote's branch tips into [`REMOTE_HEADS_PREFIX`] with one pruning
 /// fetch, so a branch deleted on the remote no longer counts. Only objects the
 /// projection lacks are transferred.
-pub fn fetch_remote_heads(projection: &Path, remote_url: &str) -> Result<(), PushError> {
-    validate_projection(projection)?;
+pub fn fetch_remote_heads(projection: Projection<'_>, remote_url: &str) -> Result<(), PushError> {
+    validate_projection(projection.path)?;
     let output = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("fetch")
+        projection
+            .command("fetch")?
             .arg("--no-tags")
             .arg("--no-write-fetch-head")
             .arg("--prune")
@@ -269,13 +308,14 @@ pub fn fetch_remote_heads(projection: &Path, remote_url: &str) -> Result<(), Pus
 
 /// Whether `commit` is reachable from any branch tip last mirrored by
 /// [`fetch_remote_heads`], in one `for-each-ref --contains`.
-pub fn remote_heads_contain(projection: &Path, commit: gix::ObjectId) -> Result<bool, PushError> {
-    validate_projection(projection)?;
+pub fn remote_heads_contain(
+    projection: Projection<'_>,
+    commit: gix::ObjectId,
+) -> Result<bool, PushError> {
+    validate_projection(projection.path)?;
     let output = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("for-each-ref")
+        projection
+            .command("for-each-ref")?
             .arg("--count=1")
             .arg("--format=%(refname)")
             .arg(format!("--contains={commit}"))
@@ -291,12 +331,12 @@ pub fn remote_heads_contain(projection: &Path, commit: gix::ObjectId) -> Result<
 /// The object is anchored at a Wheat-private ref. If the object is missing, the fetch
 /// asks for the exact advertised OID rather than re-reading a potentially changed branch.
 pub fn cache_observed_ref(
-    projection: &Path,
+    projection: Projection<'_>,
     remote_url: &str,
     destination: &str,
     state: &RemoteState,
 ) -> Result<Option<String>, PushError> {
-    validate_projection(projection)?;
+    validate_projection(projection.path)?;
     validate_destination(destination)?;
     let RemoteState::Present(oid) = state else {
         return Ok(None);
@@ -307,10 +347,8 @@ pub fn cache_observed_ref(
 
     let output = if exists {
         run_git(
-            Command::new("git")
-                .arg("-C")
-                .arg(projection)
-                .arg("update-ref")
+            projection
+                .command("update-ref")?
                 .arg(&private_ref)
                 .arg(oid.as_str()),
             "update-ref",
@@ -318,10 +356,8 @@ pub fn cache_observed_ref(
     } else {
         let exact = format!("+{}:{private_ref}", oid.as_str());
         let mut output = run_git(
-            Command::new("git")
-                .arg("-C")
-                .arg(projection)
-                .arg("fetch")
+            projection
+                .command("fetch")?
                 .arg("--no-tags")
                 .arg("--no-write-fetch-head")
                 .arg("--")
@@ -337,10 +373,8 @@ pub fn cache_observed_ref(
             );
             let advertised = format!("+{destination}:{candidate_ref}");
             output = run_git(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(projection)
-                    .arg("fetch")
+                projection
+                    .command("fetch")?
                     .arg("--no-tags")
                     .arg("--no-write-fetch-head")
                     .arg("--")
@@ -358,10 +392,8 @@ pub fn cache_observed_ref(
                 ));
             }
             let promote = run_git(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(projection)
-                    .arg("update-ref")
+                projection
+                    .command("update-ref")?
                     .arg(&private_ref)
                     .arg(oid.as_str()),
                 "update-ref",
@@ -374,10 +406,8 @@ pub fn cache_observed_ref(
     };
     require_success(if exists { "update-ref" } else { "fetch" }, &output)?;
     let cached = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("rev-parse")
+        projection
+            .command("rev-parse")?
             .arg("--verify")
             .arg(&private_ref),
         "rev-parse",
@@ -391,12 +421,10 @@ pub fn cache_observed_ref(
     Ok(Some(private_ref))
 }
 
-fn resolve_ref(projection: &Path, reference: &str) -> Result<String, PushError> {
+fn resolve_ref(projection: Projection<'_>, reference: &str) -> Result<String, PushError> {
     let output = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("rev-parse")
+        projection
+            .command("rev-parse")?
             .arg("--verify")
             .arg(reference),
         "rev-parse",
@@ -405,24 +433,17 @@ fn resolve_ref(projection: &Path, reference: &str) -> Result<String, PushError> 
     Ok(output.stdout.to_string_lossy().trim().into())
 }
 
-fn delete_ref(projection: &Path, reference: &str) -> Result<(), PushError> {
+fn delete_ref(projection: Projection<'_>, reference: &str) -> Result<(), PushError> {
     let output = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("update-ref")
-            .arg("-d")
-            .arg(reference),
+        projection.command("update-ref")?.arg("-d").arg(reference),
         "update-ref",
     )?;
     require_success("update-ref", &output)
 }
 
-fn object_is_complete(projection: &Path, oid: &RemoteOid) -> Result<bool, PushError> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(projection)
-        .arg("rev-list")
+fn object_is_complete(projection: Projection<'_>, oid: &RemoteOid) -> Result<bool, PushError> {
+    let status = projection
+        .command("rev-list")?
         .arg("--objects")
         .arg("--missing=error")
         .arg("--quiet")
@@ -443,16 +464,14 @@ fn object_is_complete(projection: &Path, oid: &RemoteOid) -> Result<bool, PushEr
 /// projection repository: what a push of `tip` over `remote` gives the remote. The
 /// remote's commit must be in the projection ([`cache_observed_ref`] puts it there).
 pub fn count_commits_not_in(
-    projection: &Path,
+    projection: Projection<'_>,
     tip: gix::ObjectId,
     remote: &RemoteOid,
 ) -> Result<usize, PushError> {
-    validate_projection(projection)?;
+    validate_projection(projection.path)?;
     let output = run_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(projection)
-            .arg("rev-list")
+        projection
+            .command("rev-list")?
             .arg("--count")
             .arg(tip.to_string())
             .arg(format!("^{}", remote.as_str()))
@@ -470,15 +489,13 @@ pub fn count_commits_not_in(
 
 /// Return whether `ancestor` is reachable from `descendant` in the projection repository.
 pub fn is_ancestor(
-    projection: &Path,
+    projection: Projection<'_>,
     ancestor: &RemoteOid,
     descendant: gix::ObjectId,
 ) -> Result<bool, PushError> {
-    validate_projection(projection)?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(projection)
-        .arg("merge-base")
+    validate_projection(projection.path)?;
+    let status = projection
+        .command("merge-base")?
         .arg("--is-ancestor")
         .arg(ancestor.as_str())
         .arg(descendant.to_string())
@@ -507,7 +524,7 @@ pub fn is_ancestor(
 /// A failed/rejected push is represented by a [`PushReport`], not a transport error,
 /// because porcelain output contains useful per-ref rejection information.
 pub fn push_ref(
-    projection: &Path,
+    projection: Projection<'_>,
     remote_url: &str,
     source: &str,
     destination: &str,
@@ -521,7 +538,7 @@ pub fn push_ref(
 /// `replaces` the push only creates: the remote must not have the tag. With it, the
 /// remote tag is replaced only while it is still that exact object.
 pub fn push_tag(
-    projection: &Path,
+    projection: Projection<'_>,
     remote_url: &str,
     source: &str,
     tag: &str,
@@ -536,21 +553,17 @@ pub fn push_tag(
 }
 
 fn push_validated(
-    projection: &Path,
+    projection: Projection<'_>,
     remote_url: &str,
     source: &str,
     destination: &str,
     mode: PushMode,
 ) -> Result<PushReport, PushError> {
-    validate_projection(projection)?;
+    validate_projection(projection.path)?;
     validate_source(source)?;
 
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(projection)
-        .arg("push")
-        .arg("--porcelain");
+    let mut command = projection.command("push")?;
+    command.arg("--porcelain");
     match mode {
         PushMode::Normal => {}
         PushMode::ForceWithLeaseAbsent => {
@@ -786,5 +799,33 @@ fn require_success(operation: &'static str, output: &CommandOutput) -> Result<()
             status: output.status.code(),
             stderr: output.stderr.to_string_lossy(),
         })
+    }
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn projection_subprocess_does_not_reopen_a_replaced_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("projection.git");
+        gix::init_bare(&path).unwrap();
+        let held = PrivateDirectory::open(&path, false).unwrap();
+        let projection = Projection::new(&path, &held);
+        let mut command = projection.command("symbolic-ref").unwrap();
+        let moved = scratch.path().join("moved.git");
+        std::fs::rename(&path, &moved).unwrap();
+        gix::init_bare(&path).unwrap();
+        assert!(projection.command("symbolic-ref").is_err());
+        let output = command.args(["HEAD", "refs/heads/held"]).output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            std::fs::read(moved.join("HEAD")).unwrap(),
+            b"ref: refs/heads/held\n"
+        );
+        assert_ne!(
+            std::fs::read(path.join("HEAD")).unwrap(),
+            b"ref: refs/heads/held\n"
+        );
     }
 }

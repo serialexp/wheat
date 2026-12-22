@@ -35,7 +35,7 @@ use crate::{
     StagedImportError,
     bridge::{BridgeError, ProjectionLock, open_bare, verify_projection},
     export::commit_key,
-    push::{PushError, RemoteState, cache_observed_ref, observe_remote_ref},
+    push::{Projection, PushError, RemoteState, cache_observed_ref, observe_remote_ref},
     staged_import::{commit_proposal, import_application_limits, import_change_id},
 };
 
@@ -149,8 +149,14 @@ pub async fn prepare_pull<O: ImmutableObjectStore>(
     // Initialize the projection first: the fetch writes into it.
     let (_, held) = lock.open_or_initialize_bare(projection_path)?;
     verify_projection(projection_path, &held)?;
-    tracing::debug_span!("git_fetch")
-        .in_scope(|| cache_observed_ref(projection_path, remote_url, branch, &remote_state))?;
+    tracing::debug_span!("git_fetch").in_scope(|| {
+        cache_observed_ref(
+            Projection::new(projection_path, &held),
+            remote_url,
+            branch,
+            &remote_state,
+        )
+    })?;
     // Open it again after the fetch so its new packs are visible.
     let git = open_bare(projection_path, &held)?;
 

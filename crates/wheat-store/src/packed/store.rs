@@ -26,7 +26,7 @@ use super::{
         MetadataRepackInput, PackedCatalog, SharedCatalog,
     },
     generation_reader::GenerationReader,
-    loose_files::LooseDirectories,
+    loose_files::{LooseDirectories, if_present},
     segment::{CONTENT_NAMESPACE, CheckedRecord, METADATA_NAMESPACE, VerifiedPayload},
     trace::{PackedStoreTrace, PackedStoreTraceCounters},
 };
@@ -42,7 +42,7 @@ use crate::{
     content_repack::{plan_content_repack, prepare_content_repack},
     directory_fs::PrivateDirectory,
     metadata_repack::{HistoryPlan, HistoryPlanLimits, MetadataDeltaPlan, plan_history_deltas},
-    read_content_generation, sync_directory,
+    read_content_generation,
 };
 
 const DEFAULT_LOOSE_THRESHOLD: usize = 128 * 1024;
@@ -460,18 +460,22 @@ impl PackedObjectStore {
             PackedCatalog::open(root.join("packed"), durability)
         }
         .map_err(object_catalog_error)?;
-        let loose = LooseDirectories::of(root);
+        let loose = LooseDirectories::of(root)?;
         loose
-            .reconcile(&mut catalog)
+            .reconcile(&mut catalog, durability)
             .map_err(object_catalog_error)?;
         let content_generation = catalog.content_generation();
         // The catalog's process lock remains held by `catalog`. Cleanup follows
         // recovery and validation, but never mutates catalog authority.
         check_content_generation(&mut catalog, &loose, root, content_generation)
-            .and_then(|()| remove_partial_generations(root, content_generation.generation))
+            .and_then(|()| {
+                remove_partial_generations(&loose.root, selected_number(content_generation), || {
+                    catalog.flush_loose_namespace()
+                })
+            })
             .map_err(|error| ObjectStoreError::Integrity(error.to_string()))?;
         let generation_bytes = generation_bytes(root, content_generation)?;
-        sweep::remove_retired(root)?;
+        sweep::remove_retired(&loose.root)?;
         Ok(Self {
             engine: Arc::new(PackedEngine {
                 catalog: SharedCatalog::new(catalog),
@@ -720,7 +724,16 @@ impl PackedObjectStore {
             ContentRepackPlan::Replace(analysis) => {
                 let prepared = prepare_content_repack(&self.content_store(), analysis)
                     .map_err(|error| RepackError::Corrupt(error.to_string()))?;
-                stage_content_generation(&self.engine.root, &prepared)?
+                let catalog = self
+                    .catalog()
+                    .map_err(|error| RepackError::Corrupt(error.to_string()))?;
+                if catalog.physical_authority().map_err(repack_catalog_error)? != physical_authority
+                    || Some(prepared.manifest.generation)
+                        == selected_number(catalog.content_generation())
+                {
+                    return Err(RepackError::StaleAuthority);
+                }
+                stage_content_generation(&self.engine.loose.root, &prepared)?
             }
         };
         let mut catalog = self
@@ -759,12 +772,15 @@ impl PackedObjectStore {
         ) {
             Ok(report) => report,
             Err(error) => {
-                drop(catalog);
-                // Stale authority is known to precede combined-head publication;
-                // remove only this authenticated staged generation. Other errors
-                // may be post-commit interruption and are recovered on reopen.
-                if matches!(error, CatalogError::RepackStaleAuthority) {
-                    remove_staged_content_generation(&self.engine.root, replacement_content)?;
+                // Stale authority precedes publication. A no-op content plan
+                // produced no stage, and its token may still be selected.
+                // Other errors can be post-commit and are recovered on reopen.
+                if matches!(error, CatalogError::RepackStaleAuthority)
+                    && replacement_content != physical_authority.content
+                    && Some(replacement_content.generation)
+                        != selected_number(catalog.content_generation())
+                {
+                    remove_staged_content_generation(&self.engine.loose.root, replacement_content)?;
                 }
                 return Err(repack_catalog_error(error));
             }
@@ -775,7 +791,6 @@ impl PackedObjectStore {
         retire_repacked_content(
             &mut catalog,
             &self.engine.loose,
-            &self.engine.root,
             replacement_content,
             validated_content.as_ref(),
         )?;
@@ -796,32 +811,14 @@ impl PackedObjectStore {
         drop(validated_content);
         // Same lock and timing: every absorbed object is in the durable head's
         // segments, so its loose file is only a redundant copy now.
-        let absorbed = report
-            .absorbed_loose
-            .iter()
-            .map(|digest| ObjectId::from_digest(*digest))
-            .collect::<Vec<_>>();
-        let absorbed_ids = absorbed.iter().map(|id| *id.as_bytes()).collect::<Vec<_>>();
         let recorded = catalog
-            .intend_loose_removals(LooseKind::Object, &absorbed_ids)
+            .intend_loose_removals(LooseKind::Object, &report.absorbed_loose)
             .map_err(repack_catalog_error)?;
-        let retired = self
-            .engine
-            .objects
-            .retire(&absorbed)
-            .map_err(|error| RepackError::Corrupt(error.to_string()));
-        let settled = self
-            .engine
+        self.engine
             .loose
-            .lengths(LooseKind::Object, &recorded)
-            .map_err(RepackError::from)
-            .and_then(|files| {
-                catalog
-                    .settle_loose(LooseKind::Object, &files)
-                    .map_err(repack_catalog_error)
-            });
-        retired?;
-        settled?;
+            .retire(LooseKind::Object, &recorded, None, self.engine.durability)?;
+        settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
+            .map_err(repack_catalog_error)?;
         // The old generation's packs are retired only when a new one replaced it.
         let content_bytes_retired = if replacement_content == physical_authority.content {
             0
@@ -858,7 +855,7 @@ impl PackedObjectStore {
             max_delta_depth_after: content_after.max_depth,
             metadata_delta_records: report.delta_records,
             max_metadata_delta_depth: report.max_delta_depth,
-            loose_metadata_absorbed: absorbed.len() as u64,
+            loose_metadata_absorbed: report.absorbed_loose.len() as u64,
             estimated_temporary_bytes,
             bytes_written: report
                 .bytes_written
@@ -1035,7 +1032,7 @@ fn check_content_generation(
         return Ok(());
     }
     let manifest = validate_content_generation(root, generation)?;
-    retire_repacked_content(catalog, loose, root, generation, manifest.as_ref())?;
+    retire_repacked_content(catalog, loose, generation, manifest.as_ref())?;
     if let Some(files) = stamps {
         record_content_generation_check(root, &ContentGenerationCheck { generation, files })?;
     }
@@ -1271,17 +1268,19 @@ pub(super) fn read_content_manifest(
 
 /// Write `prepared` as a new content generation and return its authority.
 fn stage_content_generation(
-    root: &Path,
+    held_root: &PrivateDirectory,
     prepared: &PreparedContentGeneration,
 ) -> Result<PhysicalContentGeneration, RepackError> {
     let corrupt = |error: crate::ContentRepackError| RepackError::Corrupt(error.to_string());
     let manifest = &prepared.manifest;
     manifest.verify().map_err(corrupt)?;
-    let directory = root.join("content-generations");
-    let parent = PrivateDirectory::open(&directory, true)?;
-    remove_partial_generation(&directory, manifest.generation)?;
+    let directory = Path::new("content-generations");
+    let (parent, created) = held_root.ensure_child(OsStr::new("content-generations"))?;
+    if created {
+        held_root.sync()?;
+    }
+    remove_partial_generation(&parent, manifest.generation)?;
     let generation_name = manifest.generation.to_string();
-    let generation_dir = directory.join(&generation_name);
     let held_generation = parent.create_directory(OsStr::new(&generation_name))?;
     // Production is grouped by shard, so each pack is written once, in
     // order, and made durable before the next is opened: one fsync per
@@ -1311,7 +1310,7 @@ fn stage_content_generation(
                     "staged content is not grouped by shard".into(),
                 ));
             }
-            let path = content_generation_shard_pack_path(&directory, manifest.generation, shard);
+            let path = content_generation_shard_pack_path(directory, manifest.generation, shard);
             open = Some((
                 shard,
                 held_generation.create_file(path.file_name().expect("shard file name"))?,
@@ -1342,13 +1341,13 @@ fn stage_content_generation(
         ));
     }
     for shard in 0..manifest.shard_count() {
-        let path = content_generation_shard_manifest_path(&directory, manifest.generation, shard);
+        let path = content_generation_shard_manifest_path(directory, manifest.generation, shard);
         let mut file =
             held_generation.create_file(path.file_name().expect("shard manifest name"))?;
         file.write_all(&manifest.encode_shard(shard).map_err(corrupt)?)?;
         file.sync_all()?;
     }
-    sync_directory(&generation_dir)?;
+    held_generation.sync()?;
     // The index names every shard by digest; writing it last means an
     // authenticated index implies its shards were already durable.
     let index = manifest.index().map_err(corrupt)?;
@@ -1359,11 +1358,11 @@ fn stage_content_generation(
     }
     let encoded = index.encoded().map_err(corrupt)?;
     let digest = *blake3::hash(&encoded).as_bytes();
-    let path = content_generation_index_path(&directory, manifest.generation, &digest);
+    let path = content_generation_index_path(directory, manifest.generation, &digest);
     let mut file = parent.create_file(path.file_name().expect("generation index name"))?;
     file.write_all(&encoded)?;
     file.sync_all()?;
-    sync_directory(&directory)?;
+    parent.sync()?;
     Ok(PhysicalContentGeneration {
         generation: manifest.generation,
         manifest: digest,
@@ -1378,80 +1377,68 @@ fn parse_index_file_name(name: &str) -> Option<(u64, &str)> {
         .then_some((generation, digest))
 }
 
-/// Read `path` as an index for `generation`, authenticated by the digest its
-/// file name carries.
+/// Authenticate a regular index reached relative to the held generations directory.
 fn authenticated_index(
-    path: &Path,
+    parent: &PrivateDirectory,
+    name: &OsStr,
     generation: u64,
     digest: &str,
-) -> Result<Option<ContentGenerationIndex>, RepackError> {
-    let encoded = fs::read(path)?;
+) -> Result<Option<(ContentGenerationIndex, File)>, RepackError> {
+    let Some(mut file) = if_present(parent.read_file(name))? else {
+        return Ok(None);
+    };
+    let mut encoded = Vec::new();
+    file.read_to_end(&mut encoded)?;
     if hex::encode(blake3::hash(&encoded).as_bytes()) != digest {
         return Ok(None);
     }
     Ok(ContentGenerationIndex::decode(&encoded)
         .ok()
-        .filter(|index| index.generation == generation))
+        .filter(|index| index.generation == generation)
+        .map(|index| (index, file)))
 }
 
-/// Whether `path` is a generation directory holding nothing but shard files
-/// `index` names. Anything else there is debris that is not provably ours.
-fn generation_dir_is_owned(
-    path: &Path,
-    index: &ContentGenerationIndex,
-) -> Result<bool, RepackError> {
-    if !path.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let owned = entry.file_type()?.is_file()
-            && entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix("shard-")
-                    .and_then(|rest| {
-                        rest.strip_suffix(".manifest")
-                            .or_else(|| rest.strip_suffix(".pack"))
-                    })
-                    .filter(|number| number.len() == 6)
-                    .and_then(|number| number.parse::<usize>().ok())
-                    .is_some_and(|shard| shard < index.shards.len())
-            });
-        if !owned {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn shard_number(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("shard-")?;
+    let number = rest
+        .strip_suffix(".manifest")
+        .or_else(|| rest.strip_suffix(".pack"))?;
+    (number.len() == 6 && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| number.parse().expect("six ASCII digits"))
 }
 
-fn authenticated_generation_dir(directory: &Path, generation: u64) -> Result<bool, RepackError> {
-    let path = directory.join(generation.to_string());
-    if !path.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some((named, digest)) = parse_index_file_name(&name) else {
-            continue;
-        };
-        if named != generation {
-            continue;
-        }
-        if let Some(index) = authenticated_index(&entry.path(), generation, digest)?
-            && generation_dir_is_owned(&path, &index)?
+/// Snapshot only the allowed leaves. Do not recursively remove a tree based
+/// on this check: an unreviewed name arriving later must survive cleanup.
+fn generation_shards(
+    child: &PrivateDirectory,
+    index: Option<&ContentGenerationIndex>,
+) -> io::Result<Option<Vec<String>>> {
+    let mut shards = Vec::new();
+    let mut owned = true;
+    child.names(|name, _, is_file| {
+        if let Some(text) = name.to_str().filter(|_| is_file)
+            && shard_number(text).is_some_and(|shard| index.is_none_or(|i| shard < i.shards.len()))
         {
-            return Ok(true);
+            shards.push(text.to_owned());
+        } else {
+            owned = false;
         }
-    }
-    Ok(false)
+        Ok(())
+    })?;
+    Ok(owned.then_some(shards))
 }
 
-/// Removes generation directories a crashed repack staged but never wrote an index
-/// for, with any index file of theirs that doesn't authenticate (the index is
-/// written last, so a crash can cut it short). Only a canonically named directory
-/// holding nothing but shard files counts as one; other debris is left alone.
+fn generation_parent(root: &PrivateDirectory) -> io::Result<Option<PrivateDirectory>> {
+    if_present(root.open_child(OsStr::new("content-generations")))
+}
+
+fn unlink_shards(child: &PrivateDirectory, shards: &[String]) -> io::Result<()> {
+    for shard in shards {
+        if_present(child.unlink(OsStr::new(shard)))?;
+    }
+    child.sync()
+}
+
 /// The on-disk size of `generation`'s index and shard files; 0 when none is selected.
 fn generation_bytes(root: &Path, generation: PhysicalContentGeneration) -> io::Result<u64> {
     if generation == super::catalog::no_content_generation() {
@@ -1470,107 +1457,190 @@ fn generation_bytes(root: &Path, generation: PhysicalContentGeneration) -> io::R
     Ok(bytes)
 }
 
-fn remove_partial_generations(root: &Path, retained: u64) -> Result<(), RepackError> {
-    let directory = root.join("content-generations");
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+fn selected_number(generation: PhysicalContentGeneration) -> Option<u64> {
+    (generation != super::catalog::no_content_generation()).then_some(generation.generation)
+}
+
+/// Removes generation directories left before an authenticated index was
+/// published. Foreign debris is left alone. Keep the numeric shell until
+/// invalid indexes are durably gone so a crash cannot strand them.
+fn remove_partial_generations(
+    root: &PrivateDirectory,
+    retained: Option<u64>,
+    flush_device: impl Fn() -> io::Result<()>,
+) -> Result<(), RepackError> {
+    let Some(parent) = generation_parent(root)? else {
+        return Ok(());
     };
     let mut directories = Vec::new();
-    let mut indexes: HashMap<u64, Vec<(PathBuf, bool)>> = HashMap::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+    let mut indexes: HashMap<u64, Vec<String>> = HashMap::new();
+    parent.names(|name, is_dir, is_file| {
+        let Some(text) = name.to_str() else {
+            return Ok(());
+        };
+        if is_dir {
+            if let Ok(generation) = text.parse::<u64>()
+                && Some(generation) != retained
+                && generation.to_string() == text
+            {
+                directories.push((generation, text.to_owned()));
+            }
+        } else if is_file
+            && let Some((generation, _)) = parse_index_file_name(text)
+            && Some(generation) != retained
+        {
+            indexes.entry(generation).or_default().push(text.to_owned());
+        }
+        Ok(())
+    })?;
+    for (generation, name) in directories {
+        let name = OsStr::new(&name);
+        let Some(child) = if_present(parent.open_child(name))? else {
             continue;
         };
-        if entry.file_type()?.is_dir() {
-            if let Ok(generation) = name.parse::<u64>()
-                && generation.to_string() == name
-                && generation != retained
-            {
-                directories.push((generation, entry.path()));
-            }
-        } else if let Some((generation, digest)) = parse_index_file_name(&name) {
-            let authenticated = authenticated_index(&entry.path(), generation, digest)?.is_some();
-            indexes
-                .entry(generation)
-                .or_default()
-                .push((entry.path(), authenticated));
-        }
-    }
-    let mut removed = false;
-    for (generation, path) in directories {
         let named_by = indexes.get(&generation).map_or(&[][..], Vec::as_slice);
-        if named_by.iter().any(|(_, authenticated)| *authenticated) || !holds_only_shards(&path)? {
+        let mut authenticated = false;
+        for index_name in named_by {
+            let (_, digest) = parse_index_file_name(index_name).expect("classified index");
+            if authenticated_index(&parent, OsStr::new(index_name), generation, digest)?.is_some() {
+                authenticated = true;
+                break;
+            }
+        }
+        if authenticated {
             continue;
         }
-        fs::remove_dir_all(&path)?;
-        for (index, _) in named_by {
-            fs::remove_file(index)?;
+        if let Some(shards) = generation_shards(&child, None)? {
+            parent.verify_child(name, &child)?;
+            unlink_shards(&child, &shards)?;
+            if !named_by.is_empty() {
+                parent.verify_child(name, &child)?;
+                for index in named_by {
+                    if_present(parent.unlink(OsStr::new(index)))?;
+                }
+                parent.sync()?;
+                flush_device()?;
+                generation_cleanup_cut("partial-indexes-durable")?;
+            }
+            parent.remove_empty_directory(name, &child)?;
+            parent.sync()?;
         }
-        removed = true;
-    }
-    if removed {
-        sync_directory(&directory)?;
     }
     Ok(())
 }
 
-/// Whether `path` holds only files named like a generation's shards.
-fn holds_only_shards(path: &Path) -> Result<bool, RepackError> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let shard = entry.file_type()?.is_file()
-            && entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix("shard-")
-                    .and_then(|rest| {
-                        rest.strip_suffix(".manifest")
-                            .or_else(|| rest.strip_suffix(".pack"))
-                    })
-                    .is_some_and(|number| {
-                        number.len() == 6 && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-            });
-        if !shard {
-            return Ok(false);
-        }
+/// Free a staging slot only if prior publication evidence authenticates the
+/// existing payload. The caller has checked this slot is not selected.
+fn remove_partial_generation(
+    parent: &PrivateDirectory,
+    generation: u64,
+) -> Result<(), RepackError> {
+    let name = generation.to_string();
+    let name = OsStr::new(&name);
+    let indexes = generation_index_names(parent, |named| named == generation)?;
+    for index_name in indexes {
+        let (_, digest) = parse_index_file_name(&index_name).expect("classified index");
+        remove_indexed_generation(parent, OsStr::new(&index_name), generation, digest)?;
     }
-    Ok(true)
-}
-
-fn remove_partial_generation(directory: &Path, generation: u64) -> Result<(), RepackError> {
-    let path = directory.join(generation.to_string());
-    if path.exists() {
-        if !authenticated_generation_dir(directory, generation)? {
-            return Err(RepackError::Corrupt(format!(
-                "refusing to delete unauthenticated content generation {generation}"
-            )));
-        }
-        fs::remove_dir_all(&path)?;
-        sync_directory(directory)?;
+    if if_present(parent.open_child(name))?.is_some() {
+        return Err(RepackError::Corrupt(format!(
+            "refusing to delete unauthenticated content generation {generation}"
+        )));
     }
     Ok(())
+}
+
+fn generation_index_names(
+    parent: &PrivateDirectory,
+    mut include: impl FnMut(u64) -> bool,
+) -> io::Result<Vec<String>> {
+    let mut indexes = Vec::new();
+    parent.names(|name, _, is_file| {
+        if let Some(name) = name.to_str().filter(|_| is_file)
+            && let Some((generation, _)) = parse_index_file_name(name)
+            && include(generation)
+        {
+            indexes.push(name.to_owned());
+        }
+        Ok(())
+    })?;
+    Ok(indexes)
 }
 
 fn remove_staged_content_generation(
-    root: &Path,
+    root: &PrivateDirectory,
     generation: PhysicalContentGeneration,
 ) -> Result<(), RepackError> {
-    let directory = root.join("content-generations");
-    if generation.generation != 0
-        && read_content_manifest(root, generation)?.is_some()
-        && authenticated_generation_dir(&directory, generation.generation)?
-    {
-        fs::remove_dir_all(directory.join(generation.generation.to_string()))?;
-        let manifest =
-            content_generation_index_path(&directory, generation.generation, &generation.manifest);
-        if manifest.exists() {
-            fs::remove_file(manifest)?;
+    let Some(parent) = generation_parent(root)? else {
+        return Ok(());
+    };
+    let digest = hex::encode(generation.manifest);
+    let name = format!("{}-{digest}.manifest", generation.generation);
+    remove_indexed_generation(&parent, OsStr::new(&name), generation.generation, &digest)
+}
+
+fn remove_indexed_generation(
+    parent: &PrivateDirectory,
+    index_name: &OsStr,
+    generation: u64,
+    digest: &str,
+) -> Result<(), RepackError> {
+    let Some((index, evidence)) = authenticated_index(parent, index_name, generation, digest)?
+    else {
+        return Ok(());
+    };
+    let generation_name = generation.to_string();
+    let name = OsStr::new(&generation_name);
+    match parent.open_child(name) {
+        Ok(child) => {
+            // A prior interruption may have removed any subset of the shards.
+            let Some(shards) = generation_shards(&child, Some(&index))? else {
+                return Ok(());
+            };
+            parent.verify_child(name, &child)?;
+            unlink_shards(&child, &shards)?;
+            parent.remove_empty_directory(name, &child)?;
         }
-        sync_directory(&directory)?;
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        // A non-directory numeric entry is not evidence of our ownership.
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    // Persist the numeric child removal (including absence from an interrupted
+    // attempt) before dropping the index that attests to its ownership.
+    parent.sync()?;
+    #[cfg(target_os = "macos")]
+    crate::durability::full_sync(&evidence)?;
+    generation_cleanup_cut("indexed-child-durable")?;
+    parent.unlink_open_file(index_name, &evidence)?;
+    parent.sync()?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERATION_CLEANUP_CUT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn generation_cleanup_cut(_phase: &str) -> io::Result<()> {
+    #[cfg(test)]
+    if GENERATION_CLEANUP_CUT.with(|cut| cut.get() == Some(_phase)) {
+        return Err(io::Error::other("interrupted generation cleanup"));
     }
     Ok(())
+}
+
+pub(super) fn settle_removed_loose(
+    catalog: &mut PackedCatalog,
+    kind: LooseKind,
+    removed: &[[u8; 32]],
+) -> Result<(), CatalogError> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    catalog.flush_loose_namespace()?;
+    let files: Vec<_> = removed.iter().map(|&id| (id, None)).collect();
+    catalog.settle_loose(kind, &files)
 }
 
 /// Retires only content whose replacement is already named by the committed
@@ -1582,12 +1652,11 @@ fn remove_staged_content_generation(
 fn retire_repacked_content(
     catalog: &mut PackedCatalog,
     loose: &LooseDirectories,
-    root: &Path,
     retained: PhysicalContentGeneration,
     manifest: Option<&ContentGenerationManifest>,
 ) -> Result<(), RepackError> {
     let Some(manifest) = manifest else {
-        return Ok(());
+        return retire_stale_generations(&loose.root, selected_number(retained));
     };
     if manifest.generation != retained.generation {
         return Err(RepackError::Corrupt(
@@ -1614,74 +1683,22 @@ fn retire_repacked_content(
     let recorded = catalog
         .intend_loose_removals(LooseKind::Content, &covered)
         .map_err(repack_catalog_error)?;
-    let removed = (|| -> Result<(), RepackError> {
-        let mut changed_shards = HashSet::new();
-        for id in &recorded {
-            let path = loose.path(LooseKind::Content, id);
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    changed_shards.extend(path.parent().map(Path::to_path_buf));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        for shard in changed_shards {
-            sync_directory(&shard)?;
-        }
-        Ok(())
-    })();
-    let settled = loose
-        .lengths(LooseKind::Content, &recorded)
-        .map_err(RepackError::from)
-        .and_then(|files| {
-            catalog
-                .settle_loose(LooseKind::Content, &files)
-                .map_err(repack_catalog_error)
-        });
-    removed?;
-    settled?;
+    loose.retire(LooseKind::Content, &recorded, None, Durability::Durable)?;
+    settle_removed_loose(catalog, LooseKind::Content, &recorded).map_err(repack_catalog_error)?;
 
-    let directory = root.join("content-generations");
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+    retire_stale_generations(&loose.root, selected_number(retained))
+}
+
+fn retire_stale_generations(
+    root: &PrivateDirectory,
+    retained: Option<u64>,
+) -> Result<(), RepackError> {
+    let Some(parent) = generation_parent(root)? else {
+        return Ok(());
     };
-    let mut retired = false;
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some((generation, digest)) = parse_index_file_name(&name) else {
-            continue;
-        };
-        if generation == retained.generation {
-            continue;
-        }
-        let Some(index) = authenticated_index(&entry.path(), generation, digest)? else {
-            continue;
-        };
-        let generation_dir = directory.join(generation.to_string());
-        if generation_dir.exists() {
-            // An existing directory must hold only this index's shards before
-            // it is removed; foreign debris is not evidence that this is ours.
-            // If a prior cleanup already removed the directory, the
-            // authenticated stale index is still safe to finish retiring.
-            if !generation_dir_is_owned(&generation_dir, &index)? {
-                continue;
-            }
-            fs::remove_dir_all(generation_dir)?;
-        }
-        fs::remove_file(entry.path())?;
-        retired = true;
-    }
-    if retired {
-        sync_directory(&directory)?;
+    for index in generation_index_names(&parent, |named| Some(named) != retained)? {
+        let (generation, digest) = parse_index_file_name(&index).expect("classified index");
+        remove_indexed_generation(&parent, OsStr::new(&index), generation, digest)?;
     }
     Ok(())
 }
@@ -2129,11 +2146,153 @@ mod tests {
         drop(content);
         drop(objects);
 
-        let reopened = PackedObjectStore::open(&storage).unwrap();
-        let reopened_content = reopened.content_store();
-        assert_eq!(reopened_content.get(id).unwrap(), bytes);
-        assert!(!loose_path.exists());
-        assert_eq!(reopened.stored_bytes().unwrap().loose_content, 0);
+        for _ in 0..2 {
+            let reopened = PackedObjectStore::open(&storage).unwrap();
+            assert_eq!(reopened.content_store().get(id).unwrap(), bytes);
+            assert!(!loose_path.exists());
+            assert_eq!(reopened.stored_bytes().unwrap().loose_content, 0);
+            assert!(
+                reopened
+                    .catalog()
+                    .unwrap()
+                    .pending_loose()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublished_first_repack_is_reclaimed_on_open_and_same_plan_retry() {
+        for reopen in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = root.path().join("storage");
+            let mut store = PackedObjectStore::open(&storage).unwrap();
+            let heads = LocalPublicationStore::new(root.path().join("repository.head"));
+            let content = store.content_store();
+            let bytes = vec![b'c'; 256 * 1024];
+            let id = content.put(&bytes).unwrap();
+            crate::RepositoryPublisher::new(&store, &content, &heads)
+                .initialize(&wheat_core::Repository::new(wheat_core::Tree::new()))
+                .await
+                .unwrap();
+            drop(content);
+            let plan = store
+                .plan_repack(&heads, RepackOptions::default())
+                .await
+                .unwrap();
+            let ContentRepackPlan::Replace(analysis) = plan.prepared_content else {
+                panic!("first repack must stage content");
+            };
+            let staged = prepare_content_repack(&store.content_store(), analysis).unwrap();
+            let installed = stage_content_generation(&store.engine.loose.root, &staged).unwrap();
+            let indexes = storage.join("content-generations");
+            let index =
+                content_generation_index_path(&indexes, installed.generation, &installed.manifest);
+            assert!(index.is_file());
+            if reopen {
+                drop(store);
+                store = PackedObjectStore::open(&storage).unwrap();
+                assert!(!index.exists());
+                assert!(!indexes.join(installed.generation.to_string()).exists());
+            }
+            let repeated = stage_content_generation(&store.engine.loose.root, &staged).unwrap();
+            assert_eq!(repeated, installed);
+            assert_eq!(store.content_store().get(id).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn partial_generation_cleanup_recovers_after_invalid_indexes_are_durable() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("content-generations");
+        let child = parent.join("2");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("shard-000000.pack"), b"partial").unwrap();
+        let invalid = parent.join(format!("2-{}.manifest", "0".repeat(64)));
+        fs::write(&invalid, b"incomplete index").unwrap();
+        let held = PrivateDirectory::open(root.path(), false).unwrap();
+        GENERATION_CLEANUP_CUT.with(|cut| cut.set(Some("partial-indexes-durable")));
+        assert!(remove_partial_generations(&held, Some(1), || Ok(())).is_err());
+        GENERATION_CLEANUP_CUT.with(|cut| cut.set(None));
+        assert!(!invalid.exists());
+        assert!(child.is_dir());
+        for _ in 0..2 {
+            remove_partial_generations(&held, Some(1), || Ok(())).unwrap();
+            assert!(!child.exists());
+        }
+    }
+
+    #[test]
+    fn indexed_generation_cleanup_recovers_after_numeric_child_is_durable() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("2");
+        fs::create_dir(&child).unwrap();
+        // A previous interruption may already have removed all of the shards.
+        let index = ContentGenerationManifest::new(2, Vec::new())
+            .unwrap()
+            .index()
+            .unwrap()
+            .encoded()
+            .unwrap();
+        let digest = hex::encode(blake3::hash(&index).as_bytes());
+        let leaf = format!("2-{digest}.manifest");
+        let path = root.path().join(&leaf);
+        fs::write(&path, index).unwrap();
+        let parent = PrivateDirectory::open(root.path(), false).unwrap();
+        GENERATION_CLEANUP_CUT.with(|cut| cut.set(Some("indexed-child-durable")));
+        assert!(remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest).is_err());
+        GENERATION_CLEANUP_CUT.with(|cut| cut.set(None));
+        assert!(path.is_file());
+        assert!(!child.exists());
+        for _ in 0..2 {
+            remove_indexed_generation(&parent, OsStr::new(&leaf), 2, &digest).unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_generation_cleanup_ignores_linked_index_without_reading_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let generations = root.path().join("content-generations");
+        let partial = generations.join("2");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("shard-000000.pack"), b"partial").unwrap();
+        let name = format!("2-{}.manifest", "0".repeat(64));
+        let unrelated = root.path().join("unrelated");
+        std::os::unix::fs::symlink(&unrelated, generations.join(&name)).unwrap();
+
+        for _ in 0..2 {
+            remove_partial_generations(
+                &PrivateDirectory::open(root.path(), false).unwrap(),
+                Some(1),
+                || Ok(()),
+            )
+            .unwrap();
+            assert!(!partial.exists());
+            assert!(generations.join(&name).is_symlink());
+            assert!(!unrelated.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retired_recovery_refuses_a_symlink_root_without_touching_it() {
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("outside");
+        fs::write(&marker, b"keep").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let retired = root.path().join(sweep::RETIRED_DIRECTORY);
+        std::os::unix::fs::symlink(outside.path(), &retired).unwrap();
+        for _ in 0..2 {
+            assert!(
+                sweep::remove_retired(&PrivateDirectory::open(root.path(), false).unwrap())
+                    .is_err()
+            );
+            assert!(retired.is_symlink());
+            assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        }
     }
 
     #[test]

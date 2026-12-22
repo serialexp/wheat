@@ -33,6 +33,20 @@ the same commit.
   20,000 commits), but each is O(history) per call. Keep running counts in the journal
   (trigger-maintained, like `unmet_parents`) and count the work in a contract.
 
+## Found while auditing private-store recovery (2026-12-22)
+
+- [ ] **Pool GC fully validates shared history once per distinct head.** On 21
+  heads sharing 10,000 changes, with one additional change on each of 20 forks,
+  validation performs 10,185,881 structure reads for 191,007 kept objects;
+  marking already reads each object once. Prefer an invocation-scoped semantic
+  proof that reuses work across heads: validate a shared base completely, then
+  verify extensions with the existing bounded increment validator where it
+  proves the same invariants. Fall back to complete validation if no verified
+  base applies. Reachability alone cannot prove lineage/composition, map or
+  content invariants. Preserve concurrent-publish and fail-closed behavior;
+  enforce a reads-per-kept-object contract on shared-prefix forks and add
+  divergent/corrupt-head tests. Keep this separate from the macOS audit.
+
 ## Found while auditing Git lookup failures (2026-12-21)
 
 - [ ] **Distinguish projection traversal failures from missing history.** Git push

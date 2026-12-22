@@ -6,14 +6,17 @@
 use std::{
     cell::Cell,
     collections::HashSet,
-    fs::{File, OpenOptions},
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
 
-use rusqlite::{Connection, OptionalExtension, StatementStatus, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, StatementStatus, TransactionBehavior, params,
+};
 use thiserror::Error;
 use wheat_core::{ApplicationId, ChangeId, ContentId, RevisionId, ViewId};
+use wheat_store::PrivateDirectory;
 
 // Version 2 introduces crash-durable prepared mappings; version 3 pins how Git LFS
 // pointers are treated and records each LFS object's expansion; version 4 records
@@ -123,6 +126,7 @@ pub struct NativeResult {
 pub struct ImportJournal {
     connection: Connection,
     _ownership: File,
+    _directory: PrivateDirectory,
     /// SQLite virtual-machine steps spent finding work; see [`Self::scheduling_steps`].
     scheduling_steps: Cell<u64>,
 }
@@ -173,19 +177,24 @@ impl ImportJournal {
         durable: bool,
     ) -> Result<(Self, Option<Vec<u8>>), JournalError> {
         let path = path.as_ref();
-        if let Some(parent) = path
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing journal filename")
+        })?;
+        let lock_path = path.with_extension("lock");
+        let lock_name = lock_path.file_name().expect("journal has a filename");
+        let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock_path = path.with_extension("lock");
-        let ownership = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+            .unwrap_or(Path::new("."));
+        // An absolute path cannot be interpreted as a SQLite URI or a special
+        // database name, even by a SQLite build with URI handling enabled.
+        let parent = std::path::absolute(parent)?;
+        let directory = if durable {
+            PrivateDirectory::open(&parent, true)?
+        } else {
+            PrivateDirectory::provision_without_sync(&parent)?
+        };
+        let ownership = directory.lock_file(lock_name)?;
         match ownership.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -194,7 +203,7 @@ impl ImportJournal {
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
 
-        let connection = Connection::open(path)?;
+        let connection = connect(&directory, &parent, name)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", if durable { "FULL" } else { "OFF" })?;
@@ -232,6 +241,7 @@ impl ImportJournal {
             Self {
                 connection,
                 _ownership: ownership,
+                _directory: directory,
                 scheduling_steps: Cell::new(0),
             },
             bound,
@@ -726,6 +736,48 @@ impl ImportJournal {
     }
 }
 
+/// The stock VFS needs a pathname for the database and later sidecar access.
+/// The parent and its entries must remain under cooperative control: the
+/// importer lock and handoff checks do not prevent concurrent substitution.
+fn connect(
+    directory: &PrivateDirectory,
+    parent: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<Connection, JournalError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let parent = PrivateDirectory::dependency_path(parent);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let check_entries = || -> io::Result<bool> {
+        directory.verify_path(&parent)?;
+        let exists = directory.has_private_file(name)?;
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut sidecar = name.to_os_string();
+            sidecar.push(suffix);
+            directory.has_private_file(&sidecar)?;
+        }
+        Ok(exists)
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    check_entries()?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = directory;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(parent.join(name), flags)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !check_entries()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "import journal vanished during open",
+        )
+        .into());
+    }
+    Ok(connection)
+}
+
 /// Adds `oid` as pending work with its ordered `parents`, inside the caller's
 /// transaction. Returns whether it was new; an existing item must have the same parents.
 fn insert_pending(
@@ -1114,5 +1166,123 @@ impl Drop for JournalSeeding<'_> {
 fn seed_parent_view(oid: &[u8]) -> JournalError {
     JournalError::SeedParentView {
         oid: oid.iter().map(|byte| format!("{byte:02x}")).collect(),
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    fn open_in_mode(path: &Path, durable: bool) -> Result<ImportJournal, JournalError> {
+        if durable {
+            ImportJournal::open(path, b"snapshot")
+        } else {
+            ImportJournal::open_deferred(path, b"snapshot")
+        }
+    }
+
+    #[test]
+    fn journal_rejects_linked_parent_before_provisioning() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        let path = link.join("missing/import.sqlite");
+        for durable in [false, true] {
+            assert!(matches!(
+                open_in_mode(&path, durable),
+                Err(JournalError::Io(_))
+            ));
+        }
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn journal_rejects_linked_lock_database_and_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("outside");
+        fs::write(&target, b"unchanged").unwrap();
+        let parent = root.path().join("journal");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("import.sqlite");
+        for leaf in [
+            "import.lock",
+            "import.sqlite",
+            "import.sqlite-journal",
+            "import.sqlite-wal",
+            "import.sqlite-shm",
+        ] {
+            let entry = parent.join(leaf);
+            for hard in [false, true] {
+                if hard {
+                    fs::hard_link(&target, &entry).unwrap();
+                } else {
+                    symlink(&target, &entry).unwrap();
+                }
+                for durable in [false, true] {
+                    assert!(
+                        matches!(open_in_mode(&path, durable), Err(JournalError::Io(_))),
+                        "{leaf}, hard={hard}"
+                    );
+                    let file_type = fs::symlink_metadata(&entry).unwrap().file_type();
+                    assert_eq!(file_type.is_symlink(), !hard);
+                    assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+                    if entry != path {
+                        assert!(!path.exists(), "created database before rejecting {leaf}");
+                    }
+                }
+                fs::remove_file(&entry).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn journal_refuses_sqlite_handoff_after_parent_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("journal");
+        let held = PrivateDirectory::open(&parent, true).unwrap();
+        let original = root.path().join("original");
+        fs::rename(&parent, &original).unwrap();
+        fs::create_dir(&parent).unwrap();
+
+        assert!(matches!(
+            connect(&held, &parent, std::ffi::OsStr::new("import.sqlite")),
+            Err(JournalError::Io(_))
+        ));
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(original).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn journal_opens_exact_filename_with_wal_and_requested_durability() {
+        let root = tempfile::tempdir().unwrap();
+        for (mode, durable, synchronous) in [("durable", true, 2), ("deferred", false, 0)] {
+            let path = root.path().join(mode).join("file:import?mode=memory");
+            let mut journal = open_in_mode(&path, durable).unwrap();
+            let connection = &journal.connection;
+            let wal: String = connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(wal, "wal");
+            let sync: i64 = connection
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(sync, synchronous);
+            let foreign_keys: i64 = connection
+                .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+                .unwrap();
+            assert_eq!(foreign_keys, 1);
+            assert!(path.is_file());
+            journal.add_pending(b"commit", &[]).unwrap();
+            drop(journal);
+            assert!(
+                open_in_mode(&path, durable)
+                    .unwrap()
+                    .contains(b"commit")
+                    .unwrap()
+            );
+        }
     }
 }

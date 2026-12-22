@@ -13,12 +13,18 @@ use wheat_store::RepositoriesDirectory;
 use crate::remote_support::{git, serve_repos_dir_configured, workspace_store, write_config};
 
 mod checker;
+mod fixtures;
+mod retained;
+use checker::git::{Handoff, Target, Tools};
 
 const WHEAT: &str = env!("CARGO_BIN_EXE_wheat");
 const CHILD: &str = "private_store_trace::traced_repository_operation";
 const DISPATCH: &str = "WHEAT_PRIVATE_STORE_TRACE_CHILD";
-const TRACE_SYSCALLS: &str =
-    "trace=%file,clone,clone3,fork,vfork,fchdir,execve,execveat,ftruncate,fallocate";
+const TRACE_SYSCALLS: &str = concat!(
+    "trace=%file,clone,clone3,fork,vfork,fchdir,execve,execveat,",
+    "close,close_range,dup,dup2,dup3,fcntl,",
+    "ftruncate,fallocate,write,pwrite64,writev,pwritev,pwritev2,mmap",
+);
 const LARGE: usize = 192 * 1024;
 
 #[test]
@@ -35,11 +41,9 @@ fn audits_private_store_cli_paths() {
             let temporary = traces.tempdir().unwrap();
             (temporary.path().to_owned(), Some(temporary))
         };
-    let mut audit = Audit {
-        directory: directory.canonicalize().unwrap(),
-        findings: Vec::new(),
-    };
-    for (name, fixture) in [
+    let directory = directory.canonicalize().unwrap();
+    let selection = std::env::var("WHEAT_PRIVATE_STORE_TRACE_FIXTURES").ok();
+    let matrix = [
         ("status", status as Fixture),
         ("add", add),
         ("commit", commit),
@@ -51,29 +55,113 @@ fn audits_private_store_cli_paths() {
         ("submodule-checkout", submodule_checkout),
         ("projection", projection),
         ("restore", restore),
-    ] {
-        // Helpers shared with other integration tests panic on setup failure. A broken
-        // fixture must be reported, but must not hide problems in the rest of the matrix.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture(&mut audit))) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => audit.findings.push(format!("{name}: {error:#}")),
-            Err(payload) => {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown panic");
-                audit
-                    .findings
-                    .push(format!("{name}: fixture panicked: {message}"));
-            }
+    ]
+    .into_iter()
+    .chain(fixtures::MATRIX.iter().copied())
+    .collect::<Vec<_>>();
+    if let Some(selection) = &selection {
+        for requested in selection.split(',') {
+            assert!(
+                matrix.iter().any(|(name, _)| *name == requested),
+                "unknown trace fixture: {requested:?}"
+            );
         }
     }
+    let matrix = matrix
+        .into_iter()
+        .filter(|(name, _)| {
+            selection
+                .as_ref()
+                .is_none_or(|selected| selected.split(',').any(|requested| requested == *name))
+        })
+        .collect::<Vec<_>>();
+    let findings = run_fixtures(&matrix, &directory);
     assert!(
-        audit.findings.is_empty(),
+        findings.is_empty(),
         "private-store trace audit reported {} finding(s):\n{}",
-        audit.findings.len(),
-        audit.findings.join("\n"),
+        findings.len(),
+        findings.join("\n"),
+    );
+}
+
+fn run_fixtures(matrix: &[(&str, Fixture)], directory: &Path) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each fixture owns its sandbox and trace names. Cap the expensive concurrent
+    // strace unwinders, but don't let a long fixture block unrelated captures.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6)
+        .min(matrix.len());
+    let next = AtomicUsize::new(0);
+    let mut reports = std::thread::scope(|scope| {
+        (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut reports = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(name, fixture)) = matrix.get(index) else {
+                            break;
+                        };
+                        reports.push((index, run_fixture(name, fixture, directory)));
+                    }
+                    reports
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    reports.sort_unstable_by_key(|(index, _)| *index);
+    reports
+        .into_iter()
+        .flat_map(|(_, findings)| findings)
+        .collect()
+}
+
+fn run_fixture(name: &str, fixture: Fixture, directory: &Path) -> Vec<String> {
+    let mut audit = Audit {
+        directory: directory.into(),
+        findings: Vec::new(),
+    };
+    // A fixture may panic during setup. That must not hide other fixtures' findings.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture(&mut audit))) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => audit.findings.push(format!("{name}: {error:#}")),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            audit
+                .findings
+                .push(format!("{name}: fixture panicked: {message}"));
+        }
+    }
+    audit.findings
+}
+
+#[test]
+fn private_store_trace_runs_all_fixtures_and_reports_in_matrix_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let matrix: &[(&str, Fixture)] = &[
+        ("first", |_| anyhow::bail!("error")),
+        ("second", |_| panic!("setup failed")),
+        ("third", |audit| {
+            audit.findings.push("operand".into());
+            Ok(())
+        }),
+    ];
+    assert_eq!(
+        run_fixtures(matrix, directory.path()),
+        [
+            "first: error",
+            "second: fixture panicked: setup failed",
+            "operand"
+        ]
     );
 }
 
@@ -92,16 +180,16 @@ impl Audit {
         roots: &[&Path],
         command: &Command,
     ) -> Result<Output> {
-        self.run_with_checkout(operation, cwd, roots, command, None)
+        self.run_with_handoff(operation, cwd, roots, command, None)
     }
 
-    fn run_with_checkout(
+    fn run_with_handoff(
         &mut self,
         operation: &str,
         cwd: &Path,
         roots: &[&Path],
         command: &Command,
-        checkout: Option<(&Path, &Path, &checker::GitTools)>,
+        handoff: Option<&Handoff>,
     ) -> Result<Output> {
         let cwd = cwd
             .canonicalize()
@@ -110,7 +198,7 @@ impl Audit {
         let mut tracer = Command::new("strace");
         tracer
             .current_dir(&cwd)
-            .args(["-f", "-yy", "-q", "-s", "4096", "-e", TRACE_SYSCALLS, "-o"])
+            .args(["-f", "-yy", "-q", "-s", "512", "-e", TRACE_SYSCALLS, "-o"])
             .arg(&trace_path)
             .args(["-k", "--stack-trace-frame-limit=10"])
             .arg("--")
@@ -135,37 +223,34 @@ impl Audit {
                 Ok(())
             });
         }
+        let namespace = checker::Namespace::snapshot(&cwd)?;
+        if std::env::var_os("WHEAT_PRIVATE_STORE_TRACE_DIR").is_some() {
+            let mut links: Vec<_> = namespace.links().collect();
+            links.sort_unstable();
+            let metadata = retained::Capture {
+                operation,
+                cwd: &cwd,
+                roots,
+                handoff,
+                links: &links,
+            };
+            fs::write(
+                trace_path.with_extension("fixture.json"),
+                serde_json::to_vec_pretty(&metadata)?,
+            )?;
+        }
         let output = tracer
             .output()
             .context("running strace (is it installed and is ptrace allowed?)")?;
         let report = (|| -> Result<checker::Report> {
             let trace = fs::read_to_string(&trace_path).context("reading strace output")?;
             ensure!(!trace.trim().is_empty(), "strace produced an empty trace");
-            checker::audit_with_checkout(&trace, roots, operation, &cwd, checkout)
+            checker::audit_with_namespace(&trace, roots, operation, &cwd, handoff, namespace)
                 .map_err(anyhow::Error::msg)
         })();
         let findings = match report {
             Ok(report) => {
-                if checkout.is_some() {
-                    eprintln!(
-                        "{operation}: {} operands attributed to Git in its held checkout",
-                        report.checkout_handoffs.len()
-                    );
-                }
-                eprintln!(
-                    "{operation}: {} SQLite VFS operands, {} unclassified operands",
-                    report.sqlite_handoffs.len(),
-                    report.findings.len()
-                );
-                // Keep reviewed operands in the report, but fail the gate only
-                // on unexpected operands or fixture errors.
-                for operand in report
-                    .checkout_handoffs
-                    .iter()
-                    .chain(&report.sqlite_handoffs)
-                {
-                    eprintln!("reviewed {operand}");
-                }
+                retained::print_reviewed(operation, &report);
                 report.findings
             }
             Err(error) => vec![format!("{operation}: could not audit trace: {error:#}")],
@@ -452,13 +537,13 @@ fn submodule_checkout(audit: &mut Audit) -> Result<()> {
             &base,
         ],
     );
-    let tools = submodule_git_tools()?;
-    audit.run_with_checkout(
+    let handoff = checkout_handoff(&workspace, &base, git_pin(&root.join("lib"))?, false)?;
+    audit.run_with_handoff(
         "submodule-checkout",
         &root,
         &[&stores, &store],
         &command,
-        Some((Path::new(WHEAT), &workspace.join(".wheat"), &tools)),
+        Some(&handoff),
     )?;
     ensure!(
         fs::read(workspace.join("vendor/lib/lib.txt"))? == b"one\n",
@@ -467,23 +552,57 @@ fn submodule_checkout(audit: &mut Audit) -> Result<()> {
     Ok(())
 }
 
-fn submodule_git_tools() -> Result<checker::GitTools> {
+fn git_pin(source: &Path) -> Result<String> {
+    let mut command = Command::new("git");
+    let output = command
+        .current_dir(source)
+        .args(["rev-parse", "HEAD^"])
+        .output()?;
+    Ok(String::from_utf8(successful(&command, output)?.stdout)?
+        .trim()
+        .to_owned())
+}
+
+fn checkout_handoff(
+    workspace: &Path,
+    base: &str,
+    pin: String,
+    may_fetch_pin: bool,
+) -> Result<Handoff> {
+    let server = base
+        .strip_suffix("/super.git")
+        .context("fixture superproject URL")?;
+    Ok(Handoff {
+        wheat: WHEAT.into(),
+        tools: git_tools()?,
+        target: Target::Checkout {
+            control: workspace.join(".wheat"),
+            url: format!("{server}/lib.git"),
+            pin,
+            may_fetch_pin,
+        },
+    })
+}
+
+fn git_tools() -> Result<Tools> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let launcher = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+    let path_entry = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("git"))
         .find(|path| {
             path.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
-        .context("locating the fixture Git executable")?
-        .canonicalize()?;
+        .context("locating the fixture Git executable")?;
+    let launcher = path_entry.canonicalize()?;
     let output = successful(
         &Command::new(&launcher),
         Command::new(&launcher).arg("--exec-path").output()?,
     )?;
-    let exec_path = Path::new(std::str::from_utf8(&output.stdout)?.trim()).canonicalize()?;
-    Ok(checker::GitTools {
+    let exec_spelling = Path::new(std::str::from_utf8(&output.stdout)?.trim());
+    let exec_path = exec_spelling.canonicalize()?;
+    Ok(Tools {
+        path_entry,
         launcher,
         installed: exec_path
             .parent()
@@ -491,6 +610,7 @@ fn submodule_git_tools() -> Result<checker::GitTools> {
             .and_then(|prefix| prefix.join("bin/git").canonicalize().ok()),
         dispatcher: exec_path.join("git").canonicalize().ok(),
         http: exec_path.join("git-remote-http").canonicalize().ok(),
+        http_alias: exec_spelling.join("git-remote-http"),
     })
 }
 
@@ -606,6 +726,8 @@ fn traced_repository_operation() -> Result<()> {
         // Trace server threads as well as the real client command: the private
         // bundle and storage I/O runs on the server, not in `wheat admin`.
         "bundle-export" | "bundle-import" => bundle_child(&root, &operation),
+        "local-gc" => fixtures::collect_local_store(&root),
+        "native-publish" => fixtures::publish_to_server(&root),
         _ => anyhow::bail!("unknown private-store trace fixture: {operation}"),
     }
 }

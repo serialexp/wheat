@@ -3209,13 +3209,13 @@ fn native_clone(
     heads.initialize(head)?;
 
     // Write store metadata.
-    let store = workspace_metadata::StoreMetadata::create(&store_root)?;
-    let canonical_store = canonical_store_path(&store_root)?;
+    let store = new_store.create_metadata()?;
 
     // Write remote config.
     let mut remote_cfg = remote_config::RemoteConfig::new(&arguments.url, &head);
     remote_cfg.shown_hidden_labels = shown_patterns(&arguments.labels);
-    remote_cfg.write(&store_root)?;
+    new_store.write_remote_config(&remote_cfg)?;
+    let canonical_store = canonical_store_path(new_store.verified_root()?)?;
 
     // Initialize the workspace and materialize: the default label, at its own view
     // when it has several descendant frontiers (`wheat switch --frontier` picks one
