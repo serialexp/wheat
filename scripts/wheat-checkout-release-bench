@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Matched release CLI checkout measurements; see wheat-checkout-release-bench.md."""
+
+import argparse
+from collections import Counter
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+LABEL = "bench-target"
+FIXED_DATE = "2025-01-01T00:00:00Z"
+NATIVE_SOURCE = Path(__file__).resolve().with_name("wheat-checkout-release-bench-native.c")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def command(argv, env, *, cwd=None):
+    return subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+
+
+def result(output, operation):
+    document = json.loads(output)
+    require(document["ok"] and document["command"] == operation,
+            f"unexpected {operation} response: {document}")
+    return document["result"]
+
+
+def clean_env():
+    # No ambient user config, tracing, injected faults, library overrides, or
+    # ambient Wheat options. Same locale and tool PATH for both sides.
+    return {"PATH": os.defpath + ":/usr/local/bin", "LC_ALL": "C", "TZ": "UTC"}
+
+
+def payload(version, index):
+    # Distinct, fixed-size leaves. First byte differs between preimage/target.
+    return f"{version}:{index:05d}:".encode().ljust(128, b".") + b"\n"
+
+
+def parent_name(index):
+    return f"p{index:05d}"
+
+
+def verify_files(workspace, fixture, count, version):
+    tree = workspace / "tree"
+    require({p.name for p in workspace.iterdir()} == {".wheat", "tree"},
+            "unexpected workspace entries")
+    with os.scandir(tree) as entries:
+        parents = 0
+        for entry in entries:
+            require(entry.is_dir(follow_symlinks=False) and
+                    re.fullmatch(r"p[0-9]{5}", entry.name), f"unexpected parent {entry.path}")
+            index = int(entry.name[1:])
+            require((index < count and version is not None) or index == count,
+                    f"unexpected fixture parent {entry.path}")
+            path = Path(entry.path) / "file"
+            require([p.name for p in path.parent.iterdir()] == ["file"], f"extra leaf in {entry.path}")
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and not (info.st_mode & 0o111) and info.st_nlink == 1,
+                    f"unexpected type or mode for {path}")
+            expected = payload("keep" if index == count else version, index)
+            require(path.read_bytes() == expected, f"wrong bytes for {path}")
+            if index == count:
+                # The tracked sentinel must not be reinstalled by a switch.
+                identity = (info.st_dev, info.st_ino)
+                if fixture.sentinel is not None:
+                    require(fixture.sentinel == identity, "checkout replaced the unchanged sentinel")
+                fixture.sentinel = identity
+            parents += 1
+        require(parents == (1 if version is None else count + 1), "missing fixture parents")
+
+
+def no_transaction(workspace):
+    control = workspace / ".wheat"
+    transactions = control / "materialization-transactions"
+    require(not (control / "materialization.json").exists() and
+            (not transactions.exists() or not any(transactions.iterdir())),
+            "switch left materialization recovery work")
+
+
+class Fixture:
+    def __init__(self, wheat, root, count, workload):
+        self.wheat = wheat
+        self.root = root
+        self.count = count
+        self.workspace = root / "workspace"
+        self.sentinel = None
+        self.env = clean_env()
+        for d in ("home", "config", "stores", "tmp", "cache"):
+            (root / d).mkdir()
+        self.env.update(HOME=str(root / "home"), TMPDIR=str(root / "tmp"),
+                        XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
+                        WHEAT_STORE_HOME=str(root / "stores"))
+        config = root / "config/wheat"
+        config.mkdir()
+        (config / "config.json").write_text(json.dumps({
+            "format": "wheat-config", "version": 1,
+            "actor": {"name": "Wheat Bench", "email": "bench@example.invalid"},
+            "core": {"default_label": "main"},
+        }))
+        command([wheat, "init", self.workspace], self.env, cwd=root)
+        require(self.workspace.stat().st_dev == (root / "stores").stat().st_dev == root.stat().st_dev,
+                "scratch, workspace and store home must be on the same volume")
+        self.edit("checkout fixture base", "old" if workload == "replace" else None)
+        base = self.call("status")["materialized_view"]
+        verify_files(self.workspace, self, count, "old" if workload == "replace" else None)
+        self.edit("checkout fixture target", "new")
+        self.call("label", "create", LABEL)
+        self.target = next(item["view"] for item in self.call("labels")["labels"]
+                           if item["name"] == LABEL)
+        # Move off target through ordinary CLI. No dirty/deleted local files,
+        # preexisting stages or retry/recovery paths in the measured checkout.
+        self.call("switch", "--view", base)
+        if workload == "create":
+            # Wheat tracks leaves, not empty parent directories. Remove only
+            # known empty fixture parents; fail if switching left any leaf.
+            for index in range(count):
+                parent = self.workspace / "tree" / parent_name(index)
+                if parent.is_dir():
+                    parent.rmdir()
+        verify_files(self.workspace, self, count, "old" if workload == "replace" else None)
+        no_transaction(self.workspace)
+        require(self.check_status(None) == base, "fixture did not reopen on its exact preimage")
+
+    def edit(self, message, version):
+        date = ("--authored-at", FIXED_DATE, "--committed-at", FIXED_DATE)
+        self.call("change", "new", "-m", message, "--created-at", FIXED_DATE, *date)
+        tree = self.workspace / "tree"
+        tree.mkdir(exist_ok=True)
+        for index in range(self.count) if version else ():
+            parent = tree / parent_name(index)
+            parent.mkdir(exist_ok=True)
+            (parent / "file").write_bytes(payload(version, index))
+        sentinel = tree / parent_name(self.count)
+        if not sentinel.exists():
+            sentinel.mkdir()
+            (sentinel / "file").write_bytes(payload("keep", self.count))
+        self.call("add", "tree", "-m", message, *date)
+
+    def argv(self, *args):
+        return [self.wheat, "--workspace", self.workspace, "--format=json", *args]
+
+    def call(self, *args):
+        name = ".".join(args[:2]) if args[0] in ("label", "change", "workspace") else args[0]
+        return result(command(self.argv(*args), self.env, cwd=self.root), name)
+
+    def check_status(self, label):
+        status = self.call("status")
+        untracked = [item for item in status.get("untracked", ())
+                     if (item["path"], item["ignored"]) != (".wheat", True)]
+        require(status["active_label"] == label and not status["changes"] and not untracked,
+                f"reopened workspace is not clean on {label}: {status}")
+        require(status["effective_view"] == status["materialized_view"], "materialized view drift")
+        return status["materialized_view"]
+
+    def verify(self, output):
+        switched = result(output, "switch")
+        require(switched == {"label": LABEL, "view": self.target}, f"unexpected switch target: {switched}")
+        # Check before opening status (which could otherwise replay pending work).
+        no_transaction(self.workspace)
+        verify_files(self.workspace, self, self.count, "new")
+        pins = self.call("workspace", "list")["workspaces"]
+        require(len(pins) == 1 and pins[0]["current"] and pins[0]["status"] == "attached" and
+                pins[0]["effective_view"] == self.target, f"wrong reopened workspace pin: {pins}")
+        require(self.check_status(LABEL) == self.target, "wrong reopened materialized view")
+        no_transaction(self.workspace)
+        return {"target_view": self.target, "files": self.count, "bytes": self.count * 129,
+                "sentinel_unchanged": True, "clean_reopen": True, "attached_pin": True}
+
+
+def launch(argv, fixture, artifacts, env, pass_fds=()):
+    stdout = artifacts / "switch.stdout"
+    stderr = artifacts / "switch.stderr"
+    with stdout.open("wb") as out, stderr.open("wb") as err:
+        before = time.monotonic_ns()
+        with subprocess.Popen(argv, env=env, cwd=fixture.root, stdin=subprocess.DEVNULL,
+                              stdout=out, stderr=err, pass_fds=pass_fds) as process:
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            elapsed = time.monotonic_ns() - before
+        require(process.returncode == 0, f"switch exited {process.returncode}; see {stderr} and {stdout}")
+    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return stdout.read_bytes(), {"elapsed_ns": elapsed, "peak_rss_bytes": rss}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def binary_record(path, role, provenance):
+    path = path.resolve(strict=True)
+    require(path.is_file() and os.access(path, os.X_OK), f"not an executable: {path}")
+    digest = sha256(path)
+    if provenance is not None:
+        require(digest == provenance["sha256"], f"{role} executable does not match the build manifest")
+    return dict(provenance or {}, path=str(path), sha256=digest,
+                version=command([path, "--version"], clean_env()).decode().strip())
+
+
+def compile_native(output):
+    darwin = sys.platform == "darwin"
+    library = output / ("checkout-native.dylib" if darwin else "checkout-native.so")
+    compiler = "cc"
+    link = ["-dynamiclib"] if darwin else ["-shared", "-fPIC"]
+    libraries = [] if darwin else ["-ldl"]
+    command([compiler, "-O2", "-Wall", "-Wextra", "-Werror", *link,
+             "-o", library, NATIVE_SOURCE, *libraries], clean_env())
+    probe = output / "checkout-native-probe"
+    command([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-DCHECKOUT_PROBE",
+             "-o", probe, NATIVE_SOURCE], clean_env())
+    return library, probe
+
+
+def linux_kernel_counts(directory):
+    # -ff keeps completed syscalls in separate files for each TID. Compare every
+    # attempt (including retry errno) to the held-fd stream; fail on mismatches.
+    pattern = re.compile(r"(fsync|fdatasync|syncfs)\((-?\d+)\)\s+= (-?\d+)(?: (E[A-Z0-9]+) \([^\n]*\))?")
+    calls = Counter()
+    for log in directory.glob("kernel.*"):
+        tid = int(log.suffix[1:])
+        with log.open() as handle:
+            for line in handle:
+                match = pattern.fullmatch(line.rstrip("\n"))
+                require(match, f"unexpected kernel count line in {log}: {line.strip()}")
+                op, fd, rc, error = match.groups()
+                code = getattr(errno, error) if error else 0
+                calls[tid, op, int(fd), int(rc), code] += 1
+    return calls
+
+
+def read_native(directory):
+    # The collector records PIE-relative backtraces for call-site attribution
+    # and the held descriptor's identity (not a pathname looked up afterwards).
+    meta = []
+    calls = Counter()
+    totals = Counter()
+    sites = Counter()
+    with (directory / "native.tsv").open() as handle, (directory / "held-counts.tsv").open("w") as out:
+        out.write("tid\top\tfd\tresult\terrno\tdevice\tinode\tmode_octal\tmain_image_base\tstack_offsets\n")
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            if fields[0] == "start":
+                meta.append(fields)
+                continue
+            require(len(fields) == 10, f"invalid native event: {line!r}")
+            tid, op, fd, rc, error, dev, ino, mode, _, stack = fields
+            require(int(ino) > 0 or (int(rc) < 0 and int(error) == errno.EBADF),
+                    f"no held identity for {op}: {fields}")
+            require(stack, f"collector could not capture a Wheat call site: {fields}")
+            file_type = stat.S_IFMT(int(mode, 8))
+            kind = {stat.S_IFREG: "regular", stat.S_IFDIR: "directory", 0: "invalid_fd"}.get(file_type, "other")
+            calls[int(tid), op, int(fd), int(rc), int(error)] += 1
+            totals[op, kind, int(error)] += 1
+            # Native call stack (first eight Wheat PCs) is the site key. Keep
+            # the full stack and identity on each row; don't guess D7 xSyncs
+            # or collapse sites by just syscall name or first wrapper frame.
+            sites[op, kind, int(error), ",".join(stack.split(",", 8)[:8])] += 1
+            out.write(line)
+    require(len(meta) == 1 and len(meta[0]) == 3 and calls,
+            "expected one instrumented process with native calls")
+    if sys.platform == "linux":
+        kernel = linux_kernel_counts(directory)
+        require(calls == kernel, f"interposer and Linux kernel syscall counts differ: "
+                f"interposer-only={sum((calls - kernel).values())}, kernel-only={sum((kernel - calls).values())}")
+    with (directory / "site-counts.tsv").open("w") as out:
+        out.write("operation\tkind\terrno\tattempts\tstack_offsets\n")
+        for (op, kind, error, stack), attempts in sorted(sites.items()):
+            out.write(f"{op}\t{kind}\t{error}\t{attempts}\t{stack}\n")
+    return [{"operation": op, "kind": kind, "errno": error, "attempts": n}
+            for (op, kind, error), n in sorted(totals.items())]
+
+
+def count_command(argv, fixture, directory, library):
+    env = fixture.env.copy()
+    key = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    if sys.platform == "linux":
+        argv = ["strace", "-ff", "-qq", "-e", "signal=none", "-e", "trace=fsync,fdatasync,syncfs",
+                "-o", directory / "kernel", *argv]
+        # Do not inject into strace itself; -E affects its tracee only.
+        at = argv.index("-o")
+    with (directory / "native.tsv").open("wb") as events:
+        settings = {key: str(library), "WHEAT_CHECKOUT_NATIVE_FD": str(events.fileno())}
+        if sys.platform == "linux":
+            argv[at:at] = [part for k, v in settings.items() for part in ("-E", f"{k}={v}")]
+        else:
+            env.update(settings)
+        output, _ = launch(argv, fixture, directory, env, (events.fileno(),))
+    return output, read_native(directory)
+
+
+def device_record(path):
+    if sys.platform == "linux":
+        record = json.loads(command(["findmnt", "-J", "-T", path, "-o", "SOURCE,TARGET,FSTYPE,OPTIONS"], clean_env()))
+        return record["filesystems"][0]
+    import plistlib
+    # diskutil accepts the mount's device, not an arbitrary subdirectory path.
+    mounted = command(["df", "-P", path], clean_env()).decode().splitlines()[-1].split()[0]
+
+    def info(disk):
+        return plistlib.loads(command(["/usr/sbin/diskutil", "info", "-plist", disk], clean_env()))
+
+    keys = ("DeviceIdentifier", "ParentWholeDisk", "FilesystemType", "FilesystemName",
+            "Internal", "BusProtocol", "MountPoint", "VirtualOrPhysical")
+    record = info(mounted)
+    result = {key: record.get(key) for key in keys}
+    if result["FilesystemType"] == "apfs":
+        listing = plistlib.loads(command(["/usr/sbin/diskutil", "apfs", "list", "-plist"], clean_env()))
+        for container in listing["Containers"]:
+            if any(volume["DeviceIdentifier"] == record["DeviceIdentifier"]
+                   for volume in container.get("Volumes", ())):
+                disks = [info(store["DeviceIdentifier"]) for store in container.get("PhysicalStores", ())]
+                result["physical_stores"] = [{key: disk.get(key) for key in keys} for disk in disks]
+                break
+    return result
+
+
+def validate_provenance(path):
+    data = json.loads(path.read_text())
+    target = "darwin" if sys.platform == "darwin" else "linux"
+    require(data["platform"] == target, "provenance platform does not match this host")
+    require(all(isinstance(data[key], str) and data[key].strip() for key in ("d7_policy", "toolchain")),
+            "missing common D7 policy or toolchain")
+    for side in ("baseline", "candidate"):
+        build = data[side]
+        require(re.fullmatch(r"[0-9a-f]{40}", build["revision"]) and
+                re.fullmatch(r"[0-9a-f]{64}", build["sha256"]), f"invalid {side} build identity")
+        require(all(build[key] == data[key] for key in ("d7_policy", "toolchain")) and
+                build["profile"] == "release", f"{side} release provenance differs from common policy/toolchain")
+    require(all(data["baseline"][key] != data["candidate"][key] for key in ("revision", "sha256")),
+            "baseline and candidate are not distinct builds")
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True, help="frozen release wheat (smoke: one prebuilt wheat)")
+    parser.add_argument("--candidate", type=Path, help="frozen release wheat; never built by this script")
+    parser.add_argument("--provenance", type=Path, help="matched per-platform release build manifest")
+    parser.add_argument("--scratch-parent", type=Path, required=True, help="existing directory on the tested volume")
+    parser.add_argument("--output", type=Path, required=True, help="new report directory, normally under bench/results/")
+    parser.add_argument("--smoke", action="store_true", help="single binary, 8 leaves, not comparison evidence")
+    args = parser.parse_args()
+    require(sys.platform in ("linux", "darwin"), "requires native Linux or macOS")
+    if args.smoke:
+        require(not args.candidate and not args.provenance, "smoke takes only one binary; no pair or provenance")
+        provenance, count, repeats = None, 8, 1
+    else:
+        require(args.candidate and args.provenance, "paired runs require candidate and provenance")
+        provenance, count, repeats = validate_provenance(args.provenance), 10_000, 3
+    paths = {"smoke" if args.smoke else "baseline": args.baseline}
+    if args.candidate:
+        paths["candidate"] = args.candidate
+    binaries = {role: binary_record(path, role, provenance and provenance[role]) for role, path in paths.items()}
+    scratch_parent = args.scratch_parent.resolve(strict=True)
+    require(scratch_parent.is_dir(), "scratch parent must already exist")
+    device = device_record(scratch_parent)
+    if sys.platform == "darwin" and not args.smoke:
+        disks = device.get("physical_stores", ())
+        require(device["FilesystemType"] == "apfs" and disks and
+                all(disk["Internal"] is True and disk["VirtualOrPhysical"] == "Physical" and
+                    disk["BusProtocol"] != "Disk Image" for disk in disks),
+                f"canonical macOS timing requires a physical internal APFS volume: {device}")
+    output = args.output.resolve()
+    output.mkdir()
+    report = {"schema": 1, "status": "incomplete", "mode": "smoke" if args.smoke else "paired",
+              "host": platform.uname()._asdict(), "scratch_parent": str(scratch_parent),
+              "device": device, "device_id": scratch_parent.stat().st_dev,
+              "soft_fd_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+              "provenance": provenance, "binaries": binaries, "files_per_operation": count,
+              "fixture": "distinct parents; regular 129-byte leaves; one unchanged tracked sentinel",
+              "runner_sha256": sha256(Path(__file__)), "collector_sha256": sha256(NATIVE_SOURCE),
+              "missing_telemetry": ["exact SQLite VFS xSync by WAL/database and transaction/checkpoint",
+                                    "peak open/held FDs", "charged buffered bytes", "allocation counts/bytes",
+                                    "group sizes/split causes"] +
+                                   (["independent Darwin syscall coverage"] if sys.platform == "darwin" else []),
+              "samples": []}
+    report_path = output / "report.json"
+
+    def save():
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+
+    report["collector_tools"] = {"cc": command(["cc", "--version"], clean_env()).decode().splitlines()[0]}
+    if sys.platform == "linux":
+        report["collector_tools"]["strace"] = command(["strace", "-V"], clean_env()).decode().splitlines()[0]
+    save()
+    library, probe = compile_native(output)
+    calibration = output / "calibration"
+    calibration.mkdir()
+    with tempfile.TemporaryDirectory(prefix="checkout-probe-", dir=scratch_parent) as root:
+        # Tiny probe with known regular file + directory identities and one EBADF.
+        context = argparse.Namespace(root=Path(root), env=clean_env())
+        probe_output, counts = count_command([probe], context, calibration, library)
+        probe_check(Path(root), calibration, counts, probe_output)
+        report["calibration"] = {"artifacts": "calibration", "counts": counts, "held_identity_verified": True}
+    save()
+    for mode in ("timing", "native"):
+        for workload in ("create", "replace"):
+            for repeat in range(repeats if mode == "timing" else 1):
+                roles = tuple(binaries) if repeat % 2 == 0 else tuple(reversed(binaries))
+                for role in roles:
+                    sample = f"{mode}-{workload}-{repeat + 1}-{role}"
+                    artifacts = output / sample
+                    artifacts.mkdir()
+                    wheat = Path(binaries[role]["path"])
+                    with tempfile.TemporaryDirectory(prefix=f"{sample}-", dir=scratch_parent) as root:
+                        fixture = Fixture(wheat, Path(root), count, workload)
+                        argv = fixture.argv("switch", LABEL)
+                        if mode == "timing":
+                            stdout, measurements = launch(argv, fixture, artifacts, fixture.env)
+                        else:
+                            stdout, counts = count_command(argv, fixture, artifacts, library)
+                            measurements = {"native_counts": counts}
+                            require(any(row["operation"] == "fsync" and row["kind"] == "directory" and
+                                        row["errno"] == 0 for row in counts), "no successful directory fsync")
+                            if sys.platform == "darwin":
+                                require(any(row["operation"] == "F_FULLFSYNC" and row["errno"] == 0
+                                            for row in counts), "no successful APFS F_FULLFSYNC")
+                        checks = fixture.verify(stdout)
+                    report["samples"].append(dict(measurements, kind=mode, workload=workload,
+                                                  role=role, trial=repeat + 1, artifacts=sample,
+                                                  verification=checks))
+                    save()
+    for role, record in binaries.items():
+        require(sha256(Path(record["path"])) == record["sha256"], f"{role} binary changed during benchmark")
+    report["status"] = "collected"  # Does not certify the D7 policy, coverage or release gate.
+    save()
+    print(report_path)
+
+
+def probe_check(root, calibration, counts, output):
+    expected = Counter({("fsync", "regular", 0): 1, ("fsync", "directory", 0): 1,
+                        ("fsync", "invalid_fd", errno.EBADF): 1})
+    if sys.platform == "darwin":
+        expected["F_FULLFSYNC", "regular", 0] = 1
+    require(Counter({(r["operation"], r["kind"], r["errno"]): r["attempts"] for r in counts}) == expected,
+            f"native calibration counts differ: {counts}")
+    file_info = (root / "calibration-file").stat()
+    dir_info = root.stat()
+    file_fd, dir_fd = map(int, output.split())
+    with (calibration / "held-counts.tsv").open() as handle:
+        next(handle)
+        for line in handle:
+            _, _, fd, rc, _, dev, ino, mode, _, _ = line.split("\t")
+            if int(rc) == 0:
+                require(int(fd) in (file_fd, dir_fd), f"unrecognized calibration fd: {fd}")
+                info = file_info if int(fd) == file_fd else dir_info
+                require((int(dev), int(ino), int(mode, 8)) == (info.st_dev, info.st_ino, info.st_mode),
+                        "collector did not record the held probe fd's device/inode/type")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        print(error, file=sys.stderr)
+        if error.stderr:
+            print(error.stderr.decode(errors="replace"), file=sys.stderr, end="")
+        sys.exit(1)
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        print(f"checkout benchmark: {error}", file=sys.stderr)
+        sys.exit(1)

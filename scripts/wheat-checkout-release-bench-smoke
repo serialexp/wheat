@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Run and check the checkout runner's small, single-CLI native workflow."""
+
+import csv
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+if len(sys.argv) != 4:
+    raise SystemExit(f"usage: {sys.argv[0]} PREBUILT_WHEAT SCRATCH_PARENT NEW_OUTPUT_DIR")
+
+wheat, scratch, output = map(Path, sys.argv[1:])
+runner = Path(__file__).resolve().with_name("wheat-checkout-release-bench")
+subprocess.run([sys.executable, runner, "--smoke", "--baseline", wheat,
+                "--scratch-parent", scratch, "--output", output], check=True)
+report = json.loads((output / "report.json").read_text())
+require(report["mode"] == "smoke" and report["status"] == "collected", "smoke not verified")
+require(set(report["binaries"]) == {"smoke"} and report["provenance"] is None, "not a single-CLI smoke")
+require(report["calibration"]["held_identity_verified"], "missing held-fd calibration")
+samples = report["samples"]
+require(len(samples) == 4 and {(s["kind"], s["workload"]) for s in samples} == {
+    ("timing", "create"), ("timing", "replace"), ("native", "create"), ("native", "replace"),
+}, "missing smoke workload")
+for sample in samples:
+    artifact = output / sample["artifacts"]
+    check = sample["verification"]
+    require(check["files"] == 8 and check["bytes"] == 1032 and check["clean_reopen"] and
+            check["attached_pin"] and check["sentinel_unchanged"], "incomplete output verification")
+    if sample["kind"] == "timing":
+        require("elapsed_ns" in sample and "peak_rss_bytes" in sample and
+                "native_counts" not in sample and not (artifact / "native.tsv").exists(),
+                "timing is not separate from tracing")
+    else:
+        require("elapsed_ns" not in sample and "peak_rss_bytes" not in sample,
+                "instrumented data entered timing")
+        with (artifact / "held-counts.tsv").open() as lines:
+            events = list(csv.DictReader(lines, delimiter="\t"))
+        with (artifact / "site-counts.tsv").open() as lines:
+            sites = list(csv.DictReader(lines, delimiter="\t"))
+        require(events and sum(int(s["attempts"]) for s in sites) == len(events) ==
+                sum(s["attempts"] for s in sample["native_counts"]), "lost native events")
+        dir_sync = [e for e in events if e["op"] == "fsync" and e["result"] == "0" and
+                    stat.S_ISDIR(int(e["mode_octal"], 8))]
+        require(dir_sync and all(int(e["device"]) == report["device_id"] and int(e["inode"]) and
+                                 e["stack_offsets"] for e in dir_sync), "unattributed directory fsync")
+        if sys.platform == "darwin":
+            full_sync = [e for e in events if e["op"] == "F_FULLFSYNC" and e["result"] == "0"]
+            require(full_sync and all(int(e["device"]) == report["device_id"] and int(e["inode"]) and
+                                      e["stack_offsets"] for e in full_sync), "unattributed F_FULLFSYNC")
