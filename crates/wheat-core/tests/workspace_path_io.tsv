@@ -600,14 +600,9 @@ wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::metadata(segments.join
 # Tests the type of a directory entry or existing metadata; not a Path method.
 wheat-store/src/packed/catalog.rs	latest_catalog_head	metadata.is_file()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	recover_repack_intent	fs::read(&path)
-wheat-store/src/packed/catalog.rs	recover_repack_intent	File::open(&segment_path)
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	recover_repack_intent	reader.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	recover_repack_intent	fs::remove_file(segment_path)
-wheat-store/src/packed/catalog.rs	recover_repack_intent	fs::remove_file(catalogs.join(format!("{}-{}.catalog", new.0, hex(&new.1))))
-wheat-store/src/packed/catalog.rs	remove_durable_file	fs::remove_file(path)
 # Pack collection payloads and scratch in an already-opened packed-store context.
 wheat-store/src/packed/collect.rs	RetiredSegments::drop	fs::remove_file(path)
 wheat-store/src/packed/collect.rs	PackedCatalog::publish_collection	File::open(&path)

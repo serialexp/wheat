@@ -14,15 +14,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::NamedTempFile;
 use wheat_core::{
     ACTIVE_LOG_HEADER_ENCODED_SIZE, CHUNKED_CONTENT_THRESHOLD, ContentId,
-    MAX_PHYSICAL_CATALOG_SEGMENTS, PhysicalSegmentDescriptor, VerifiedContent,
-    decode_active_log_header, decode_physical_catalog_head, decode_physical_catalog_snapshot,
+    PhysicalSegmentDescriptor, VerifiedContent, decode_active_log_header,
+    decode_physical_catalog_head, decode_physical_catalog_snapshot,
 };
 
 use super::{
     catalog::{
-        ACTIVE_FILE, CATALOG_HEAD_FILE, CATALOGS_DIRECTORY, CatalogError, NEXT_ACTIVE_FILE,
-        REPACK_INTENT_FILE, SEGMENTS_DIRECTORY, SESSION_FILE, catalog_snapshot_name,
-        no_content_generation, sealed_segment_name,
+        ACTIVE_FILE, CATALOG_HEAD_FILE, CATALOGS_DIRECTORY, CatalogError, MAX_SNAPSHOT_BYTES,
+        NEXT_ACTIVE_FILE, REPACK_INTENT_FILE, SEGMENTS_DIRECTORY, SESSION_FILE,
+        catalog_snapshot_name, no_content_generation, sealed_segment_name,
     },
     segment::{CONTENT_NAMESPACE, SegmentReader},
 };
@@ -40,9 +40,6 @@ use crate::{
 const SEGMENT_HANDLES: usize = 8;
 // PhysicalCatalogHeadV1: magic, version, optional tag and at most one reference.
 const MAX_HEAD_BYTES: u64 = 4 + 2 + 1 + 8 + 32;
-// PhysicalCatalogSnapshotV1: fixed fields plus fixed-size V1 segment descriptors.
-const MAX_SNAPSHOT_BYTES: u64 =
-    4 + 2 + 8 + 4 + MAX_PHYSICAL_CATALOG_SEGMENTS as u64 * (8 + 8 + 32 + 8) + 8 + 32;
 
 const SCHEMA: &str = "
     PRAGMA journal_mode = OFF;

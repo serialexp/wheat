@@ -206,8 +206,8 @@ impl PackedCatalog {
             self.durability,
         )?;
         remove_durable_file(
-            &self.root,
-            &self.root.join(REPACK_INTENT_FILE),
+            &self.session.root,
+            OsStr::new(REPACK_INTENT_FILE),
             self.durability,
         )?;
         self.poisoned = false;

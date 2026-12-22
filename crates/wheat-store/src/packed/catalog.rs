@@ -73,6 +73,9 @@ pub(crate) const SESSION_FILE: &str = "catalog.session";
 pub(super) const NEXT_ACTIVE_FILE: &str = "active.segment.next";
 pub(super) const BULK_FILE_PREFIX: &str = "bulk-";
 pub(super) const REPACK_INTENT_FILE: &str = "repack.intent";
+// PhysicalCatalogSnapshotV1: fixed fields plus fixed-size V1 segment descriptors.
+pub(super) const MAX_SNAPSHOT_BYTES: u64 =
+    4 + 2 + 8 + 4 + wheat_core::MAX_PHYSICAL_CATALOG_SEGMENTS as u64 * (8 + 8 + 32 + 8) + 8 + 32;
 const DEFAULT_ACTIVE_TARGET_BYTES: u64 = super::active::ACTIVE_SEGMENT_TARGET_BYTES;
 
 #[derive(Debug, Error)]
@@ -519,6 +522,35 @@ mod session_tests {
         assert_eq!(fs::read_dir(&segments).unwrap().count(), 0);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recovery_refuses_a_linked_repack_intent() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open(scratch.path(), false).unwrap();
+        let segments = root
+            .create_directory(OsStr::new(SEGMENTS_DIRECTORY))
+            .unwrap();
+        let catalogs = root
+            .create_directory(OsStr::new(CATALOGS_DIRECTORY))
+            .unwrap();
+        let current = Some((1, [1; 32]));
+        let encoded = encode_repack_intent(&RepackIntent {
+            old: None,
+            new: catalog_ref(current.unwrap()),
+        })
+        .unwrap();
+        let unrelated = scratch.path().join("unrelated");
+        let path = scratch.path().join(REPACK_INTENT_FILE);
+        fs::write(&unrelated, &encoded).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+        assert!(
+            recover_repack_intent(&root, &segments, &catalogs, current, Durability::Deferred)
+                .is_err()
+        );
+        assert_eq!(fs::read_link(path).unwrap(), unrelated);
+        assert_eq!(fs::read(unrelated).unwrap(), encoded);
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -908,7 +940,13 @@ impl PackedCatalog {
             }
             Err(error) => return Err(error),
         };
-        recover_repack_intent(&root, durable_head, durability)?;
+        recover_repack_intent(
+            &session.root,
+            &held_segments,
+            &held_catalogs,
+            durable_head,
+            durability,
+        )?;
         let authority = read_catalog_authority(&catalogs, durable_head)?;
         let mut active = recover_active(&session.root, durability)?;
         if active_was_sealed(&root, authority.as_ref(), &active)? {
@@ -2456,8 +2494,8 @@ impl PackedCatalog {
             self.durability,
         )?;
         remove_durable_file(
-            &self.root,
-            &self.root.join(REPACK_INTENT_FILE),
+            &self.session.root,
+            OsStr::new(REPACK_INTENT_FILE),
             self.durability,
         )?;
         self.poisoned = false;
@@ -3594,16 +3632,24 @@ fn write_repack_intent(
 }
 
 fn recover_repack_intent(
-    root: &Path,
+    root: &PrivateDirectory,
+    segments: &PrivateDirectory,
+    catalogs: &PrivateDirectory,
     current: CatalogHead,
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    let path = root.join(REPACK_INTENT_FILE);
-    let encoded = match fs::read(&path) {
-        Ok(encoded) => encoded,
+    let name = OsStr::new(REPACK_INTENT_FILE);
+    let input = match root.read_file(name) {
+        Ok(input) => input,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let mut encoded = Vec::new();
+    // The intent contains two catalog references at most, not a snapshot.
+    input.take(4097).read_to_end(&mut encoded)?;
+    if encoded.len() > 4096 {
+        return Err(CatalogError::Corrupt("oversized repack intent"));
+    }
     let intent = decode_repack_intent(&encoded)?;
     let old = intent.old.map(catalog_head_pair);
     let new = catalog_head_pair(intent.new);
@@ -3611,31 +3657,45 @@ fn recover_repack_intent(
         return Err(CatalogError::Corrupt("repack intent authority mismatch"));
     }
     if current == old {
-        let catalogs = root.join(CATALOGS_DIRECTORY);
-        let encoded = read_catalog_bytes(&catalogs, new.0, new.1)?;
+        let snapshot_name = catalog_snapshot_name(new.0, &new.1);
+        let snapshot_name = OsStr::new(&snapshot_name);
+        let mut encoded = Vec::new();
+        catalogs
+            .read_file(snapshot_name)?
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut encoded)?;
+        if encoded.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(CatalogError::Corrupt("oversized repack snapshot"));
+        }
+        if blake3::hash(&encoded).as_bytes() != &new.1 {
+            return Err(CatalogError::Corrupt("catalog record identity"));
+        }
         let snapshot = decode_physical_catalog_snapshot(&encoded)?;
         if snapshot.generation != new.0 {
             return Err(CatalogError::Corrupt("repack intent new generation"));
         }
-        let segments = root.join(SEGMENTS_DIRECTORY);
-        for source in authority_sources(&snapshot) {
-            let segment_path = root.join(source.path);
-            let reader = SegmentReader::open(File::open(&segment_path)?)?;
+        for source in &snapshot.segments {
+            let name = sealed_segment_name(source.generation, source.sequence, &source.segment);
+            let name = OsStr::new(&name);
+            let reader = SegmentReader::open(segments.read_file(name)?)?;
             if reader.id().0 != source.segment
                 || reader.metadata().total_length != source.stored_length
             {
                 return Err(CatalogError::Corrupt("repack intent replacement segment"));
             }
-            fs::remove_file(segment_path)?;
+            drop(reader);
+            segments.unlink(name)?;
         }
-        fs::remove_file(catalogs.join(format!("{}-{}.catalog", new.0, hex(&new.1))))?;
-        durability.sync_directory(&segments)?;
-        durability.sync_directory(&catalogs)?;
+        catalogs.unlink(snapshot_name)?;
+        if durability == Durability::Durable {
+            segments.sync()?;
+            catalogs.sync()?;
+        }
     }
     // When the new head is authoritative, normal opening authenticates it and
     // then retires the old generation. The intent can be removed now because
     // both branches have reached a self-describing authority.
-    remove_durable_file(root, &path, durability)
+    remove_durable_file(root, name, durability)
 }
 
 fn atomic_write(
@@ -3692,12 +3752,13 @@ fn with_catalog_temporary(
 }
 
 fn remove_durable_file(
-    directory: &Path,
-    path: &Path,
+    directory: &PrivateDirectory,
+    name: &OsStr,
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    match fs::remove_file(path) {
-        Ok(()) => durability.sync_directory(directory)?,
+    match directory.unlink(name) {
+        Ok(()) if durability == Durability::Durable => directory.sync()?,
+        Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
