@@ -576,18 +576,6 @@ wheat-store/src/packed/catalog.rs	validate_index_files	parent.join(LOCATOR_FILE)
 # Stock SQLite VFS pathname handoff; on macOS/Linux the catalog lock, held-directory entry and identity checks, and SQLITE_OPEN_NOFOLLOW guard it. The directory must remain under cooperative control.
 wheat-store/src/packed/catalog.rs	connect_index	Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	remove_unreachable_catalogs	fs::read_dir(catalogs)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/catalog.rs	remove_unreachable_catalogs	entry.file_type()?.is_file()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	remove_unreachable_catalogs	fs::read(entry.path())
-wheat-store/src/packed/catalog.rs	remove_unreachable_catalogs	fs::remove_file(entry.path())
-wheat-store/src/packed/catalog.rs	remove_unreachable_segments	fs::read_dir(segments)
-# Tests the type of a directory entry or existing metadata; not a Path method.
-wheat-store/src/packed/catalog.rs	remove_unreachable_segments	entry.file_type()?.is_file()
-# Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	remove_unreachable_segments	File::open(entry.path())
-wheat-store/src/packed/catalog.rs	remove_unreachable_segments	fs::remove_file(entry.path())
 wheat-store/src/packed/catalog.rs	read_catalog_head	fs::read(path)
 wheat-store/src/packed/catalog.rs	read_catalog_bytes	fs::read(path)
 wheat-store/src/packed/catalog.rs	latest_catalog_head	fs::read_dir(directory)

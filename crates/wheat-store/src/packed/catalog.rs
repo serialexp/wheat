@@ -574,6 +574,35 @@ mod session_tests {
         remove_superseded_catalog(&catalogs, Some((0, digest)), Durability::Durable).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unreachable_snapshot_cleanup_uses_the_held_child() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open(scratch.path(), false).unwrap();
+        let catalogs = root
+            .create_directory(OsStr::new(CATALOGS_DIRECTORY))
+            .unwrap();
+        let snapshot = PhysicalCatalogSnapshot {
+            generation: 0,
+            segments: Vec::new(),
+            content: no_content_generation(),
+        };
+        let digest =
+            publish_physical_snapshot(&root, &catalogs, &snapshot, Durability::Deferred).unwrap();
+        let path = scratch.path().join(CATALOGS_DIRECTORY);
+        let displaced = scratch.path().join("displaced");
+        fs::rename(&path, &displaced).unwrap();
+        fs::create_dir(&path).unwrap();
+        let name = catalog_snapshot_name(0, &digest);
+        fs::copy(displaced.join(&name), path.join(&name)).unwrap();
+
+        remove_unreachable_catalogs(&catalogs, Some((0, digest)), Durability::Durable).unwrap();
+        assert!(displaced.join(&name).is_file());
+        remove_unreachable_catalogs(&catalogs, None, Durability::Durable).unwrap();
+        assert!(!displaced.join(&name).exists());
+        assert!(path.join(&name).is_file());
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -982,8 +1011,8 @@ impl PackedCatalog {
         remove_interrupted_writes(&session.root, false, durability)?;
         remove_interrupted_writes(&held_segments, true, durability)?;
         remove_unreachable_publications(
-            &segments,
-            &catalogs,
+            &held_segments,
+            &held_catalogs,
             durable_head,
             authority.as_ref(),
             durability,
@@ -2510,8 +2539,8 @@ impl PackedCatalog {
         }
         self.durability.sync_directory(&self.segments)?;
         remove_unreachable_publications(
-            &self.segments,
-            &self.catalogs,
+            &self.held_segments,
+            &self.held_catalogs,
             self.generation.zip(self.head),
             Some(&snapshot),
             self.durability,
@@ -3161,8 +3190,8 @@ fn remove_interrupted_writes(
 /// absent from the already-validated authoritative snapshot. Unknown,
 /// non-canonical, and malformed entries are deliberately preserved.
 fn remove_unreachable_publications(
-    segments: &Path,
-    catalogs: &Path,
+    segments: &PrivateDirectory,
+    catalogs: &PrivateDirectory,
     head: CatalogHead,
     authority: Option<&PhysicalCatalogSnapshot>,
     durability: Durability,
@@ -3171,93 +3200,80 @@ fn remove_unreachable_publications(
     remove_unreachable_segments(segments, authority, durability)
 }
 
-/// Removes the catalog snapshots `head` does not name.
+/// Removes authenticated catalog snapshots `head` does not name.
 fn remove_unreachable_catalogs(
-    catalogs: &Path,
+    catalogs: &PrivateDirectory,
     head: CatalogHead,
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    let reachable_catalogs: HashSet<String> = head
-        .map(|(generation, digest)| {
-            [format!("{}-{}{}", generation, hex(&digest), CATALOG_SUFFIX)]
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut removed_catalog = false;
-    for entry in fs::read_dir(catalogs)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if reachable_catalogs.contains(&name) {
-            continue;
-        }
-        let Some((generation, digest)) = parse_canonical_publication_name(&name, CATALOG_SUFFIX)
+    let mut removed = false;
+    let mut encoded = Vec::new();
+    catalogs.names(|leaf, _, regular| {
+        let Some((generation, digest)) = leaf
+            .to_str()
+            .filter(|_| regular)
+            .and_then(|name| parse_canonical_publication_name(name, CATALOG_SUFFIX))
         else {
-            continue;
+            return Ok(());
         };
-        let encoded = fs::read(entry.path())?;
-        if blake3::hash(&encoded).as_bytes() != &digest {
-            continue;
+        if head == Some((generation, digest)) {
+            return Ok(());
         }
-        let valid_generation =
-            decode_physical_catalog_snapshot(&encoded).map(|snapshot| snapshot.generation);
-        if valid_generation != Ok(generation) {
-            continue;
+        encoded.clear();
+        catalogs
+            .read_file(leaf)?
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut encoded)?;
+        if encoded.len() as u64 <= MAX_SNAPSHOT_BYTES
+            && blake3::hash(&encoded).as_bytes() == &digest
+            && decode_physical_catalog_snapshot(&encoded).map(|snapshot| snapshot.generation)
+                == Ok(generation)
+        {
+            catalogs.unlink(leaf)?;
+            removed = true;
         }
-        fs::remove_file(entry.path())?;
-        removed_catalog = true;
-    }
-    if removed_catalog {
-        durability.sync_directory(catalogs)?;
+        Ok(())
+    })?;
+    if removed && durability == Durability::Durable {
+        catalogs.sync()?;
     }
     Ok(())
 }
 
-/// Removes the segment files `authority` does not list.
+/// Removes authenticated segment files `authority` does not list.
 fn remove_unreachable_segments(
-    segments: &Path,
+    segments: &PrivateDirectory,
     authority: Option<&PhysicalCatalogSnapshot>,
     durability: Durability,
 ) -> Result<(), CatalogError> {
-    let reachable_segments: HashSet<String> = authority
-        .map_or_else(Vec::new, authority_sources)
+    let reachable: HashSet<_> = authority
         .into_iter()
-        .map(|source| source.path.trim_start_matches("segments/").to_owned())
+        .flat_map(|snapshot| &snapshot.segments)
+        .map(|source| (source.generation, source.sequence, source.segment))
         .collect();
-    let mut removed_segment = false;
-    for entry in fs::read_dir(segments)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
+    let mut removed = false;
+    segments.names(|leaf, _, regular| {
+        let Some(key) = leaf
+            .to_str()
+            .filter(|_| regular)
+            .and_then(parse_canonical_segment_name)
+        else {
+            return Ok(());
         };
-        if reachable_segments.contains(&name) {
-            continue;
+        if reachable.contains(&key) {
+            return Ok(());
         }
-        let Some((_generation, _sequence, segment_id)) = parse_canonical_segment_name(&name) else {
-            continue;
+        let Ok(file) = segments.read_file(leaf) else {
+            return Ok(());
         };
-        let Ok(reader) = File::open(entry.path()).and_then(|file| {
-            SegmentReader::open(file)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-        }) else {
-            continue;
-        };
-        if reader.id().0 != segment_id {
-            continue;
+        if SegmentReader::open(file).is_ok_and(|reader| reader.id().0 == key.2) {
+            segments.unlink(leaf)?;
+            removed = true;
         }
-        fs::remove_file(entry.path())?;
-        removed_segment = true;
-    }
-    if removed_segment {
-        durability.sync_directory(segments)?;
+        Ok(())
+    })?;
+    if removed && durability == Durability::Durable {
+        segments.sync()?;
     }
     Ok(())
 }

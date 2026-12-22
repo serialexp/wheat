@@ -201,7 +201,7 @@ impl PackedCatalog {
         let old_sources = std::mem::replace(&mut self.sealed_sources, new_sources);
         self.rebuild_index()?;
         remove_unreachable_catalogs(
-            &self.catalogs,
+            &self.held_catalogs,
             self.generation.zip(self.head),
             self.durability,
         )?;
