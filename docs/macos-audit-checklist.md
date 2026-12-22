@@ -70,6 +70,7 @@ check. Five classes are documentable limits and one is not applicable.
 | D1, D4–D6, D8 | Rewrite intent publication and retirement (inventory A10/A11) | Red `4c6c5af0203a`; Linux `5300f7071abc` and APFS `4a91351682d8`. Returned directory/device cuts exercise both ends and retry of a visible retirement. Whole-operation native replay and compound-error coverage remain open. |
 | D2, D6, D8 | Workspace detachment before independent registry pin removal (A09/N16) | Red `2d08732ac978`; Linux `9a2621ac88f3` and APFS `668a08e23a30`, 9/9 each. Any local barrier failure prevents pin removal; an uncertain detachment may conservatively leave a stale pin. |
 | D1, D2, D5, D8 | First workspace and owned store root enclosing links (N01/N02) | Red `f1f0f1facb28`; 26/26 in Linux `81d3ad0ffda9` and both APFS layouts `808bd1d3f35c`. Held same-volume walk covers visible but previously unsynced setup links; separately placed workspace and store retain independent witnesses. |
+| D1, D2, D5, D6, D8 | Loose-content leaf and successful packed batch settlement (A28/N18 and part of A45) | Red `3fa97198aab1`; 36/36 in Linux `0fb091112b53` and each APFS layout `5b06a86af069`. Failed terminal seal leaves pending rows; same-boot adoption flushes once, and reopen reconciles them. EEXIST race, manifest dependencies, failed/removal settlement volume proof and D7 remain open. |
 
 ## Evidence required to close the gate
 

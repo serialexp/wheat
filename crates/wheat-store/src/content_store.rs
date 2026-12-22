@@ -12,7 +12,7 @@ use std::{
 use thiserror::Error;
 use wheat_core::{ContentChunkManifestRecord, ContentId, ContentMismatch, VerifiedContent};
 
-use crate::{Durability, codec, directory_fs::PrivateDirectory};
+use crate::{Durability, PublicationBarrier, codec, directory_fs::PrivateDirectory};
 
 /// Content to store, with the content it is likely a small change of.
 #[derive(Clone, Copy, Debug)]
@@ -409,6 +409,7 @@ pub struct ContentStore {
     held_parent: Option<(Arc<PrivateDirectory>, &'static OsStr)>,
     backend: Option<Arc<dyn ContentBackend>>,
     durability: Durability,
+    terminal_loose_flush: bool,
 }
 
 impl ContentStore {
@@ -424,6 +425,7 @@ impl ContentStore {
             held_parent: None,
             backend: None,
             durability,
+            terminal_loose_flush: true,
         }
     }
 
@@ -438,7 +440,15 @@ impl ContentStore {
             held_parent: Some((parent, leaf)),
             backend: None,
             durability,
+            terminal_loose_flush: true,
         }
+    }
+
+    /// The packed writer supplies a single device barrier after all shard
+    /// syncs and before catalog settlement. Retain the per-file data syncs.
+    pub(crate) fn group_terminal_loose_flush(mut self) -> Self {
+        self.terminal_loose_flush = false;
+        self
     }
 
     pub(crate) fn with_backend(
@@ -451,6 +461,7 @@ impl ContentStore {
             held_parent: None,
             backend: Some(backend),
             durability,
+            terminal_loose_flush: true,
         }
     }
 
@@ -684,12 +695,18 @@ impl ContentStore {
         // Resync the root even on retries: a previous writer may have created
         // the shard but failed its directory barrier before acknowledging it.
         let shard = root.provision_child(OsStr::new(&hex[..2]), durable)?;
-        let verify = |file| {
+        let verify = |file: fs::File| {
             if let Some(expected) = expected {
-                self.verify_existing(id, expected, file)?;
+                self.verify_existing(id, expected, &file)?;
             }
             if durable {
-                shard.sync()?;
+                self.finish_loose_namespace(
+                    "store.loose-content.observed",
+                    &file,
+                    root,
+                    &shard,
+                    false,
+                )?;
             }
             Ok(())
         };
@@ -716,8 +733,33 @@ impl ContentStore {
             return Err(error.into());
         }
         if durable {
-            shard.sync()?;
+            self.finish_loose_namespace("store.loose-content.install", &file, root, &shard, true)?;
         }
+        Ok(())
+    }
+
+    fn finish_loose_namespace(
+        &self,
+        site: &'static str,
+        witness: &fs::File,
+        root: &PrivateDirectory,
+        shard: &PrivateDirectory,
+        mutated: bool,
+    ) -> io::Result<()> {
+        let barrier = PublicationBarrier::new(site, witness)?;
+        barrier.check_private_directory(root)?;
+        if let Some((parent, _)) = &self.held_parent {
+            barrier.check_private_directory(parent)?;
+        }
+        if !self.terminal_loose_flush {
+            barrier.check_private_directory(shard)?;
+            return shard.sync();
+        }
+        if mutated {
+            barrier.mutated();
+        }
+        barrier.sync_private_directory(shard)?;
+        barrier.finish()?.acknowledge();
         Ok(())
     }
 
@@ -800,7 +842,7 @@ impl ContentStore {
         &self,
         id: ContentId,
     ) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
-        read_envelope(self.open_local_envelope(id)?, id)
+        read_envelope(&self.open_local_envelope(id)?, id)
     }
 
     fn open_local_envelope(&self, id: ContentId) -> Result<fs::File, ContentStoreError> {
@@ -940,7 +982,7 @@ impl ContentStore {
         &self,
         id: ContentId,
         expected_bytes: &[u8],
-        file: fs::File,
+        file: &fs::File,
     ) -> Result<(), ContentStoreError> {
         let (header, payload) = read_envelope(file, id)?;
         let initial = std::cell::RefCell::new(Some(StoredContent::Envelope(header, payload)));
@@ -970,7 +1012,7 @@ fn loose_name(id: ContentId, hex: &mut [u8; 64]) -> (&OsStr, &OsStr) {
 }
 
 fn read_envelope(
-    mut file: fs::File,
+    mut file: &fs::File,
     id: ContentId,
 ) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
     let physical_length = file.metadata()?.len();
@@ -1029,6 +1071,34 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn loose_content_install_and_adoption_require_a_terminal_device_flush() {
+        use crate::publication_fault::capture;
+
+        let run = |cut| {
+            let temp = tempfile::tempdir().unwrap();
+            let store =
+                ContentStore::with_durability(temp.path().join("content"), Durability::Durable);
+            let content = VerifiedContent::new(b"durable loose content".as_slice());
+            let write = || store.put_whole(content);
+            let (result, sites) = capture(cut, write);
+            assert_eq!(store.get(content.id()).unwrap(), content.bytes());
+            let (retried, retry_sites) = capture(None, write);
+            retried.unwrap();
+            assert_eq!(retry_sites.last(), Some(&"durability.device-flush"));
+            let (failed_retry, _) = capture(Some(retry_sites.len() - 1), write);
+            assert!(failed_retry.is_err());
+            (result, sites)
+        };
+        let (result, sites) = run(None);
+        result.unwrap();
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+        let (result, reached) = run(Some(sites.len() - 1));
+        assert!(result.is_err());
+        assert_eq!(reached, sites);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

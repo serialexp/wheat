@@ -266,11 +266,20 @@ impl PackedEngine {
         kind: LooseKind,
         recorded: &[[u8; 32]],
     ) -> Result<AddedFiles, CatalogError> {
+        // A matching row can belong to a writer whose barrier failed. Even
+        // when we own none of the rows, our successful adoption must flush.
         if recorded.is_empty() {
+            if kind == LooseKind::Content {
+                self.catalog.exclusive()?.flush_loose_content_batch()?;
+            }
             return Ok(Vec::new());
         }
         let files = self.loose.lengths(kind, recorded)?;
-        self.catalog.exclusive()?.settle_loose(kind, &files)?;
+        let mut catalog = self.catalog.exclusive()?;
+        if kind == LooseKind::Content {
+            catalog.flush_loose_content_batch()?;
+        }
+        catalog.settle_loose(kind, &files)?;
         Ok(files
             .into_iter()
             .filter_map(|(id, length)| Some((id, length?)))
@@ -529,7 +538,8 @@ impl PackedObjectStore {
                     Arc::clone(&loose.root),
                     OsStr::new("loose-content"),
                     durability,
-                ),
+                )
+                .group_terminal_loose_flush(),
                 loose,
                 generation_bytes: AtomicU64::new(generation_bytes),
                 content_root: root.join("loose-content"),

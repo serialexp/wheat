@@ -70,10 +70,26 @@ impl PackedCatalog {
     /// Complete directory fsyncs before forgetting namespace recovery evidence.
     /// Darwin's directory fsync does not flush the device write cache; use the
     /// store's already-held regular lock file for that barrier.
-    pub(in crate::packed) fn flush_loose_namespace(&self) -> std::io::Result<()> {
-        #[cfg(target_os = "macos")]
+    pub(in crate::packed) fn flush_loose_content_batch(&self) -> std::io::Result<()> {
         if self.durability == Durability::Durable {
+            let barrier =
+                crate::PublicationBarrier::new("store.packed-loose-content.batch", &self._lock)?;
+            // The loose writer checked shard, kind root, and packed root
+            // against its inode before admitting each successful file. Sync
+            // the same held packed root before acknowledging the indexed batch.
+            barrier.sync_private_directory(&self.session.root)?;
+            barrier.finish()?.acknowledge();
+        }
+        Ok(())
+    }
+
+    pub(in crate::packed) fn flush_loose_namespace(&self) -> std::io::Result<()> {
+        if self.durability == Durability::Durable {
+            // The callers have already synced the affected directories.
+            #[cfg(target_os = "macos")]
             crate::durability::full_sync(&self._lock)?;
+            #[cfg(not(target_os = "macos"))]
+            crate::publication_fault::before("durability.device-flush")?;
         }
         Ok(())
     }

@@ -13,6 +13,76 @@ use crate::{
 
 const CONTENT: &[u8] = b"sweep must not remove content";
 
+#[test]
+fn packed_loose_batch_flushes_once_before_settlement_and_reconciles_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PackedObjectStore::open_with_loose_threshold(dir.path(), 0).unwrap();
+    let inputs = [
+        b"one loose blob".as_slice(),
+        b"another loose blob".as_slice(),
+    ];
+    let verified = inputs.map(VerifiedContent::new);
+    let content = store.content_store();
+    let run = || content.put_many(&verified, 1);
+    let (result, sites) = capture(None, run);
+    result.unwrap();
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|site| **site == "durability.device-flush")
+            .count(),
+        1,
+        "{sites:?}"
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    let store = PackedObjectStore::open_with_loose_threshold(other.path(), 0).unwrap();
+    let content = store.content_store();
+    let terminal = sites
+        .iter()
+        .position(|site| *site == "durability.device-flush")
+        .unwrap();
+    let (result, _) = capture(Some(terminal), || content.put_many(&verified, 1));
+    assert!(result.is_err());
+    assert_eq!(
+        store
+            .engine
+            .catalog
+            .exclusive()
+            .unwrap()
+            .pending_loose()
+            .unwrap()
+            .len(),
+        inputs.len()
+    );
+    for (record, bytes) in verified.iter().zip(inputs) {
+        assert_eq!(content.get(record.id()).unwrap(), bytes);
+    }
+    let (retry, retry_sites) = capture(None, || content.put_many(&verified, 1));
+    retry.unwrap();
+    assert_eq!(
+        retry_sites
+            .iter()
+            .filter(|site| **site == "durability.device-flush")
+            .count(),
+        1,
+        "{retry_sites:?}"
+    );
+    drop(content);
+    store.close().unwrap();
+    let reopened = PackedObjectStore::open(other.path()).unwrap();
+    assert!(
+        reopened
+            .engine
+            .catalog
+            .exclusive()
+            .unwrap()
+            .pending_loose()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn object(name: &str) -> (ObjectId, Vec<u8>) {
     let bytes = DirectoryNode::new([(
         name.to_owned(),
