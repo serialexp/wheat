@@ -554,6 +554,11 @@ impl super::Store {
                 let entry = entry?;
                 let mut p = entry.path();
                 crate::fault::check(&p, crate::fault::Site::DirectoryEntry)?;
+                // Git publishes temporary pack/index files by rename. They are
+                // not inventory until they have their final names.
+                if p.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b".tmp-")) {
+                    continue;
+                }
                 if initial_capacity.is_some() && p.extension() == Some(OsStr::new("pack")) {
                     p.set_extension("idx");
                     packs_seen.insert(p);
@@ -589,7 +594,17 @@ impl super::Store {
                 } else {
                     let pack = p.with_extension("pack");
                     crate::fault::check(&pack, crate::fault::Site::PackStat)?;
-                    if !std::fs::metadata(pack)?.is_file() {
+                    let pack_md = match std::fs::metadata(pack) {
+                        Ok(md) => md,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            // Index-before-pack publication: other pairs still
+                            // prove hits. A miss refreshes the partial listing.
+                            unindexed = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    if !pack_md.is_file() {
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-file pack").into());
                     }
                     indices.push((p, md.modified()?, md.len()));

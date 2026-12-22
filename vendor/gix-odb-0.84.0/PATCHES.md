@@ -82,6 +82,11 @@ resource or decode failures within the failing call. ENOENT at discovery or
 lazy open gets one re-scan for concurrent repacks. A matched but vanished pack
 likewise forces a fresh search; an index with no companion is not a clean miss.
 Discovery propagates entry, stat and MIDX errors instead of filtering them out.
+Gothab `29eca1b6f` skips `.tmp-` staging files before classifying inventory.
+An index whose pack has not appeared yet makes the inventory incomplete, just
+like a pack without an index: healthy pairs still prove hits, but a miss
+requires a complete listing. The Wheat inventory regression module exercises
+both publication orders and staging files.
 
 Use the inherent `try_contains` and `try_location_by_oid` methods where a
 negative matters. Upstream's boolean and Option-only traits still cannot

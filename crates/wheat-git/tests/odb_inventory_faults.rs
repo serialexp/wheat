@@ -64,6 +64,51 @@ fn missing_index_with_retained_pack_never_certifies_absence() {
 }
 
 #[test]
+fn index_published_before_its_pack_keeps_healthy_hits_searchable() {
+    for never in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, pack, head) = packed(tmp.path(), 2);
+        let pending = pack.with_file_name("pack-pending.idx");
+        fs::copy(pack.with_extension("idx"), &pending).unwrap();
+
+        let mut repo = open(&path);
+        if never {
+            repo.refresh_never();
+        }
+        assert!(repo.try_contains(&head).unwrap());
+        assert!(repo.try_find(&head, &mut Vec::new()).unwrap().is_some());
+        let absent = gix_hash::ObjectId::Sha1([42; 20]);
+        assert!(repo.try_contains(&absent).is_err());
+        assert!(repo.try_find(&absent, &mut Vec::new()).is_err());
+        assert!(repo.iter().is_err());
+        assert!(
+            repo.lookup_prefix(gix_hash::Prefix::new(&absent, 8).unwrap(), None)
+                .is_err()
+        );
+
+        fs::copy(&pack, pending.with_extension("pack")).unwrap();
+        assert!(!repo.try_contains(&absent).unwrap());
+    }
+}
+
+#[test]
+fn staging_pack_names_do_not_make_inventory_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, pack, head) = packed(tmp.path(), 2);
+    fs::write(pack.with_file_name(".tmp-publishing.idx"), b"partial index").unwrap();
+    fs::write(pack.with_file_name(".tmp-other.pack"), b"partial pack").unwrap();
+
+    let repo = open(&path);
+    assert!(repo.try_contains(&head).unwrap());
+    assert!(
+        !repo
+            .try_contains(&gix_hash::ObjectId::Sha1([42; 20]))
+            .unwrap()
+    );
+    assert!(repo.iter().unwrap().all(|entry| entry.is_ok()));
+}
+
+#[test]
 fn loose_object_shaped_directory_is_not_an_object() {
     let tmp = tempfile::tempdir().unwrap();
     let path = history(tmp.path(), 1);
