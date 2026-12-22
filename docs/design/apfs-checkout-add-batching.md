@@ -1,6 +1,6 @@
 # APFS checkout and add batching — Design
 
-Status: draft for steering review, not implemented; macOS gates HOLD
+Status: steering approved with changes incorporated, not implemented; macOS gates HOLD
 Owner: bart
 Last updated: 2026-12-22
 
@@ -12,11 +12,13 @@ _(nothing implemented under this design)_
 
 ### Outstanding
 
-- [ ] **Review and baseline.** Review the phase boundaries and failure invariants before implementation; capture an optimized native baseline after the independent D7 work.
-- [ ] **Checkout.** Replace per-staged-leaf device flushes with plain file syncs and a separate pre-intent batch seal; retain install, replay and retirement barriers.
-- [ ] **Add.** Seal bounded groups of loose content and oversized structure; batch streaming dependencies without weakening content admission or SQLite intent ordering.
+- [ ] **Baseline.** Capture matched optimized Linux and APFS baselines after the independent D7 work.
+- [ ] **Checkout.** Add the pre-intent stage seal, safe torn-private-leaf recovery and same-progress-fd resync before install replay; retain install and retirement barriers.
+- [ ] **Add sink.** Route captured and generated content/structure through bounded dependency groups, with a canonical-whole singleton and bounded spill.
+- [ ] **Loose recovery.** Replace length-only packed settlement with bounded same-inode and closure verification before catalog settlement.
+- [ ] **Descriptor budget.** Share permits across cached directories, workers and recovery, with plain directory-sync spill; verify wide checkout and loose/streaming add at 64 and 256 FDs.
 - [ ] **Correctness and counts.** Run fault/retry, authority and bounded-work tests on Linux and both APFS layouts; retain native order and counts tied to the candidate.
-- [ ] **Scale evidence.** Run matched 10,000-file checkout and add before/after on Ruth's internal APFS and retain release results and count contracts. This evidence is not a gate decision.
+- [ ] **Scale evidence.** Run matched 10,000-file checkout and add before/after on Linux and Ruth's internal APFS and retain release results and count contracts. This evidence is not a gate decision.
 
 ## Why this exists
 
@@ -38,13 +40,16 @@ Darwin evidence. Count file syncs, directory syncs and native device flushes
 separately. No new persisted format or recovery log is needed.
 
 Do not change user-visible atomicity, command admission, supported filesystems,
-Linux `syncfs`, Windows behavior, submodule install, import/network staging,
-rewrite, GC, or the strict SQLite VFS design. Do not make independently durable
-single-object APIs deferred. Per-parent spelling-only barriers and structural
-transition syncs remain as-is in this pass. Report them separately, including
-when a workload is dominated by them. The macOS checklist and source/enforcement
-guards remain in force; this draft does not authorize a gate change, push or
-release.
+Linux `syncfs` (including its existing staging position), Windows behavior,
+submodule install, import/network staging, rewrite, GC, or the strict SQLite
+VFS design. Keep standalone durable leaf APIs and their replay contracts; the
+new batched replay must not call those APIs per leaf. Respelling (including
+per-parent barriers), structural transitions, and journal publication and
+retirement retain their existing meanings and barriers. Report them separately,
+including when a workload is dominated by them. Shared code can change grouping,
+resource scheduling and replay cuts on Linux; report those changes and test
+ordering there without claiming new Linux device-fence semantics. The macOS
+checklist and source/enforcement guards remain in force: HOLD, no push or release.
 
 ## The batch barrier
 
@@ -63,11 +68,20 @@ Sync the held directories whose entries have changed, including both parents
 of a cross-directory rename and the containing directories of newly created
 ancestor links. Sync children before the enclosing links they rely on. A
 retried visible mutation can require the same syncs as a fresh mutation, even
-when it changes no name this time. Directory batching may deduplicate by held
-identity within the phase; an intervening mutation makes a prior sync stale.
-Keep the current bounded directory-handle spill: spilling performs checked
-ordinary directory syncs, not a device flush. If a required sync or check fails,
-the phase has not sealed.
+when it changes no name this time. At each mkdir, rename/exchange or removal,
+check the actual held directory or directories used by the syscall against the
+held root/witness and expected identity and volume; check each opened ancestor
+before using it for descent or mkdir and validate the created child before use.
+This includes the parent walk and scaffolding in `materialization.rs:3430–3453`,
+not a check on a spelling followed by a later unchecked reopen. Record the
+identity (device and inode) of each dirtied directory from the mutation's held
+fd, not `BatchSyncs`' parent spelling (`materialization.rs:2058–2073`). Dedup only
+that identity in the current phase; a later mutation dirties it again. If a
+name now resolves to a different identity, do not substitute it for the fd
+that incurred the sync debt. Spill dirty directories only after checked plain
+directory fsync on the held fd, not a device flush. Preserve child-before-parent
+ordering when spilling; an early ancestor sync cannot discharge a later ordered
+sync requirement. If a required sync or check fails, the phase has not sealed.
 
 Use the checked `PublicationBarrier` with a retained regular witness **on each
 affected volume**, after all required file and directory syncs on that volume.
@@ -91,6 +105,28 @@ successful rename as equivalent. Publication here means admitting the next
 dependent phase, retiring evidence, or acknowledging durable state. A private
 staged name or an intent-protected installed name can be visible before its
 barrier without being a durability receipt.
+
+### One descriptor budget
+
+A phase uses one permit budget shared by all its workers and helpers, not
+separate allowances of 64 cached parents and 32 staging workers (two fds each
+already use 64 before roots or progress). Size it against the process's soft
+fd limit: subtract the held baseline (stdio, runtime/store/catalog, locks,
+roots and witnesses) and reserve headroom for non-batch/transient opens. Charge
+all incremental fds against the remaining permits, including held parents and
+shards, directory walks, capture and verification input fds, output fds,
+spill files and worker-internal reader fds. Reserve a worker's full fd demand
+before dispatch or starting a walk; release permits when fds close. Keep 32
+checkout workers and 64 cached parents as ceilings, not simultaneous promises.
+
+On pressure, plain-fsync dirty held directories and drop their fds; close
+leaves promptly after validation and plain fsync (retain the stable witness,
+not all leaf fds). Reduce concurrency down to serial work if needed; reserve
+enough permits for one worker/path walk to finish before retaining optional
+handles, so no worker waits on its own phase's cached fds. Never bypass a seal
+or grow the cache to handle `EMFILE`: fail closed if even the minimal working
+set cannot fit or a spill sync fails. An fd spill need not split a durability
+group: the final device seal still follows every required plain sync.
 
 ## Checkout: stage, intent, install
 
@@ -125,21 +161,46 @@ ordinary batch:
    on a later apply error; a compound error must not advance authority or
    consume evidence.
 
-**Interrupted batch.** Before a successful stage seal there is no new batch
-record and no newly authorized live install. Authenticate or recreate only
-unrecorded private staged leaves under the existing plan on restart, and
-re-establish their phase barrier before appending intent. Keep existing
-handling of a torn record; a record that *is* complete on disk can refer only
-to an already-sealed stage, even if its own flush had not returned. After a
-recorded intent, a mixed old/new batch is expected. Revalidate the journal
-and re-establish the observed progress intent's durability before further
-live mutation on retry. Replay the last recorded batch under the lock using
-the actual authenticated live/staged/displaced states, repeat the affected
-directory and volume barriers, and do not treat
-expected-looking names or a missing staged leaf as permission to overwrite or
-invent a rollback. Unrecognized or ambiguous states fail closed and preserve
-bytes and evidence. A full flush error after live mutation is an uncertain
-publication, not rollback and not success. Keep target metadata adoption,
+**Unrecorded torn leaf.** After the private `writing-*` → `leaf-*` rename but
+before the first stage seal, a crash can leave wrong bytes at the staged name.
+Today `prepare_install` and aborted-restore cleanup reject those bytes
+(`materialization.rs:2258–2267`, `3041–3085`). For retry or abort cleanup, first
+validate the journal and progress under the workspace lock. Prove that the
+exact slot belongs to the authorized next staged batch, is beyond every
+complete intent, and is exclusively a plan-owned writing/staging slot in the
+held private transaction directory, not a slot that could have received a
+displaced preimage. Check the name without following links and prove the
+expected type, single link, volume and identity at the named slot before
+unlinking; keep existing live preimage/structural checks. For a symlink leaf,
+check the link itself, never its referent. Only then may an authentication
+mismatch (not an I/O or identity error) be treated as torn private debris:
+retry can remove and exclusively restage it from the plan; abort can retire it
+under the existing abort barrier. Authenticate and re-sync a valid adopted
+leaf instead. A recorded or ambiguous slot keeps the existing strict
+staged/tombstone/displaced checks; do not delete or restage it under this rule.
+Do not extend cleanup to unrelated names or operations past the next batch.
+
+**Recorded intent and terminal error.** Keep existing torn-progress-record
+handling. A complete visible intent can name only an already-sealed stage, but
+its own flush may not have returned or may have failed. After authenticating the
+journal and parsing progress, explicitly run the checked
+`sync_transaction_progress` on the **same held progress fd** for the complete
+visible prefix, before any live replay mutation (or publication/cleanup that
+relies on observed progress). Apply this at recovery dispatch and the replay
+entry (`materialization.rs:1183–1223`, `1836–1877`), without a redundant sync
+when dispatch has just obtained the receipt on that descriptor. The journal's
+observed barrier and the later install seal are not this precondition. Replay
+the last recorded batch from authenticated live/staged/displaced states;
+repeat affected directory and volume barriers even for a rename already
+visible. Do not call a singleton durable leaf API from this batched replay,
+trust expected-looking names, invent a rollback, or overwrite a missing staged
+leaf's destination on that basis alone.
+
+A terminal flush error or `ENOSPC` fails the operation closed: no next phase,
+no success/abort inferred from visibility, no evidence retirement. This is not
+a semantic restore-invalidated error and must not enter that abort shortcut.
+After live mutation the outcome is uncertain, not rolled back; keep the record
+and displaced bytes for authenticated retry. Keep target metadata adoption,
 completion, pin updates and journal unlink before progress retirement in their
 existing order, including terminal orphan retry. A separate store volume
 cannot substitute for the workspace's replay barrier.
@@ -152,12 +213,15 @@ chose three batch fences to preserve the meaning of a recorded intent.
 
 ## Add: dependencies before publication
 
-Keep the authoring store/workspace locks, held store session, checks against
-the original file observation and expected content ID, and publication ordering:
-seal content dependencies, seal structure that refers to them, then use the
-existing head/receipt, workspace intent/metadata and registry-pin protocol.
-Never allow a buffered ID to escape as a durable value. Do not delay an
-independently durable caller behind another operation's batch.
+Keep the authoring store/workspace locks, held store session and checks against
+the original file observation and expected content ID. Seal content dependencies
+before admitting the structure that refers to them, and seal the proposed
+head's and pin's closure before an authority can select it. Keep the existing
+head/receipt, workspace intent/metadata and registry-pin protocol (including
+the pre-head protection pin and expected/proposed recovery intent, not receipts
+for committed state). A batch-aware caller may use an ID for local dependency
+planning, never as a durability receipt. Do not delay an independently durable
+caller behind another operation's batch.
 
 - **Small packed content:** retain `ContentWriteBatch` and the existing active
   frame durable-write boundary. The normal `add` produces groups of at most
@@ -184,48 +248,116 @@ independently durable caller behind another operation's batch.
   or pin can select them without verified adoption and a new barrier. No new
   deletion or ownership protocol for those objects; retain existing temp and
   orphan handling.
-- **Long files, chunks/parts, and deltas:** keep `ContentWriteBatch`'s count and
-  byte caps. In the `add` route, offer buffered over-budget inputs and long
-  streaming captures to the same bounded dependency batching path; never hold
-  the whole input just to avoid an over-budget singleton. Feed verified chunks
-  to a byte/item-bounded queue rather than `put_whole` for each occurrence.
+- **Long files, chunks/parts, and deltas:** in the `add` route, feed buffered
+  over-budget inputs and streaming captures to the same bounded dependency
+  pipeline. Feed verified chunks to a byte/item-bounded queue rather than
+  `put_whole` for each occurrence.
   Group ready leaves at the same dependency level: chunks before referencing
   manifest parts, parts before manifest, durable bases before referencing
   deltas. Flush before a dependency needs to be admitted or when a cap is
   reached; queue ready manifests/parts across inputs within the caps instead
   of syncing every callback or file tail. A full queue drains in dependency
   order; it does not grow to fit the remainder of a file. Use reusable bounded
-  queues for chunks, parts, and completed manifests, charging all queued
-  payload against the same budget. A drain first seals queued chunks, then
-  parts whose chunks are sealed, then manifests whose referenced items are
-  sealed. Keep one active input stream and bounded manifest-builder scratch;
-  a drain must not require that input to reach EOF. Preserve the protection
-  of sealed children under the existing store admission protocol until the
-  parent is admitted. A changed source or mismatched final ID does not admit
-  its manifest; any already sealed chunks are merely
-  immutable unreferenced objects. Keep the existing size, depth, part and
-  canonical-format validation. If a true singleton cannot be grouped within
-  the data/dependency limits, count it as a group, not as an exception to
-  durability.
+  queues for chunks, parts, and completed manifests. A drain first seals queued
+  chunks, then parts whose chunks are sealed, then manifests whose referenced
+  items are sealed. A drain must not require the one active input to reach EOF.
+  Preserve the protection of sealed children under the existing store admission
+  protocol until the parent is admitted. A changed source or mismatched final
+  ID does not admit its manifest; any already sealed chunks are merely immutable
+  unreferenced objects. Keep the existing size, depth, part and canonical-format
+  validation.
 
-**Interrupted loose group.** A checked pending commit without any installs is
-recoverable as absence, not an add receipt. Midway through a group, neither
-presence by ID nor matching envelope length proves durable contents. Under the
-existing held-root and lock protocol, reconcile only authenticated and
-owned/authorized names; distinguish definite absence from I/O or mount errors.
-An observed winner, manifest or delta must validate the actual inode, exact
-representation where required, and durable dependency closure. Existing
-`contains`/length-only shortcuts (`store_long_file`, packed `content_records`,
-stream chunk callbacks, and delta fast paths) cannot admit unsealed state. A
-previously established durable batch or generation proof can be reused;
-otherwise verify and rebarrier as an observed group. Validate every referenced
-chunk/part or base that lacks such proof before admitting the parent. Use the
-existing pending rows, retained across an uncertain or failed seal; on replay
-repeat file syncs where needed, sync observed/missing-entry parents and ancestor
-links, then complete the checked flush before settling or retiring evidence.
-An error that makes that reconciliation uncertain leaves the evidence, not an
-empty or successful receipt. Retain D7-witness and checkpoint ordering even
-when the error occurs on the recovery attempt.
+### Group charge, singleton and spill
+
+Keep the 1,024-record/8 MiB logical submission caps; for the new loose/dependency
+pipeline also cap combined resident batch memory at 8 MiB for ordinary groups.
+Charge owned input/construction buffers in the sink, queued payload capacities
+across all levels, encoded envelopes, read/write buffers, per-worker verification
+and codec/delta scratch and manifest-builder state concurrently, not a fresh
+8 MiB allowance for each. Account for both source and encoded copies when both
+are live. Charge reusable scratch before filling the queue; drain, reduce
+concurrency or spill before the next allocation would exceed the combined cap.
+Track upstream capture/edit-application allocations separately in the total RSS
+and allocation evidence; do not duplicate them gratuitously in the sink.
+
+For canonical bodies **over 8 MiB through 16 MiB inclusive**, allow a
+one-record whole seal group; do not convert the body into a chunk manifest to
+fit the group cap. Drain other queued work first. Admit at most one such whole
+at once, allow up to 16 MiB for that canonical body and at most 8 MiB **combined**
+for all other sink memory (including any envelope, copy, scratch and I/O
+windows); an overlapping full-size encoded copy is not an allowance. If source,
+envelope or codec working state does not fit, use bounded windows over a private
+operation-owned spill, including for streaming capture in that range. Likewise
+spill oversized structure or intermediate encodings that cannot fit under the
+ordinary charge, retaining the existing canonical record and format limits.
+Above 16 MiB use the existing chunking/parts representation for whole-file
+storage; no full-file resident fallback. Spill I/O is bounded by the active
+record/input and existing limits, not accumulated across the command. Spill is
+scratch, never a receipt; final file syncs, namespace seal and settlement are
+unchanged. A singleton uses the same checked group writer and counts as a group.
+
+### Local add sink: all paths to the closure
+
+The sink belongs to the held `authoring::add` operation, not the default store
+interface. Route the following producers and consumers through it:
+
+| Path | Admission requirement |
+| --- | --- |
+| `workspace::author_from_workspace`: `read_captured`/`store_long_file`, placement and guarded/exact capture, `stage_content`/`ContentWriteBatch` | Pass the sink through the add-specific capture route. `store_long_file` must not return on `contains`; use a sealed proof or verify/rebarrier observed dependencies, or stream and check the original kind and final expected ID. Route buffered chunks, stream chunks/parts and final manifests through the same queues. Keep independently durable capture helpers unchanged outside add. |
+| `PersistedRepositoryMutator::revise_changes_in` and edit application (`repository_mutation.rs:1250–1268`); delta/base hints where used | Submit generated content (including reapplied descendants) to the same sink before an application/tree can refer to it durably. Read locally staged data only for local construction, or drain before it is needed; prove base closure before producing/admitting a delta. No per-item `put_verified`, `store_generated` or `put_with_base` durability fallback in the batching route. |
+| `BatchObjectStore` used by `authoring::add`; `prepare_mutation_publication`; `capture_settlement::settle` | Route generated tree/edit/application/revision/view/state/label/envelope and settlement tree writes to the batch-aware structural writer, including the oversize `put_if_absent` fallback in `batch.rs:188–193`. Prove referenced content and structural closure, including carried-forward loose references lacking a valid proof, before a head or durable selected pin can name it. Keep the packed frame boundary; keep non-authoritative workspace intent/protection ordering and the head CAS, then metadata/receipt and pin settlement. |
+| Shared `RepositoryStore::put_publication` adapters | Do not use `put_separately`'s `contains` filter or structural existence shortcut (`repository_store.rs:113–128`), or packed `put_publication`'s `contains`/delta-base path (`packed/store.rs:1951–1980`), as admission for the add sink or its transitive closure. Have the add entry call the verified writer below those adapters; if sharing their core, route every add item and dependency through verified admission before any presence-based skip. `StoredWrite` accounting is not proof. Keep import/network grouping and the existing independently durable API contracts. |
+
+### Interrupted loose groups and catalog recovery
+
+Replace the length-only settlement used after a same-process write error
+(`packed/store.rs:234–255`) **and** on reopen (`packed/loose_files.rs:109–112`,
+`242–277`) with the same verified group recovery. Under the held-root and
+writer-lock protocol, same-process recovery is limited to that writer's rows;
+reopen works through pending rows in bounded pages. Neither a pending row nor
+legacy/bootstrap/settled-by-old-code inventory proves bytes or a prior seal by
+presence. Do not turn a bootstrap listing into a durability receipt. An
+applicable independently established durable frame, batch or generation proof
+may discharge a dependency only for the verified representation and held store
+generation it covers. Otherwise verify and rebarrier the needed IDs on demand.
+Reuse verified dependency proofs within the held operation across pages and
+parents; if proof tracking outgrows the resident budget, spill it to bounded-
+memory, keyed operation scratch. It is not crash-persistent authority. Do not
+scan or reauthenticate the whole store to admit one group.
+
+For each candidate, use the exact typed canonical slot through the held shard.
+Check the actual regular private inode and its identity/volume; validate bytes
+and measure length on that **same fd** and plain-fsync it before closing. Verify
+structural canonical bytes and ID, or content envelope format, bounds and
+reconstructed logical ID, including exact representation where required. For
+manifests, verify parts, chunk lengths/order and reconstructed content; for
+deltas, verify the base chain before the dependent record. Walk only referenced
+closure using bounded batches, depth/format limits, reusable buffers and bounded
+spill when needed; seal/sync children without proof before admitting a parent.
+A supposed winner, `contains`, matching length, or an unproven legacy row does
+not bypass these checks. Do not use standalone durable leaf APIs in this replay.
+
+Only definite absence is recoverable as absence, not an add receipt. A foreign,
+replaced or unexpectedly missing root/shard, read error, malformed bytes, missing
+required dependency or identity ambiguity is not absence. Sync observed or
+authorized absent-entry parents and enclosing links as required, then complete
+the checked volume flush **before** settling verified or absent rows in the
+checked D7 transaction. On any uncertainty, retain the affected pending rows and
+bytes. A returned write, terminal flush or `ENOSPC` error is still a failed call
+even if a separate verified recovery can later settle its rows; no publication
+or success on the strength of that error path. Keep D7 intent, xSync, checkpoint
+and settlement boundaries independent, including on replay.
+
+Page pending rows by indexed key and look up canonical leaves by ID; bound page
+memory by the same item/byte and descriptor budgets, and advance only after
+settlement. Do not run the existing temp-name shard scan once per page. Clean
+only authenticated writer temporaries: keep known temp paths where available;
+for old randomized names use at most one streaming pass per affected typed
+shard, before settling its pending rows, with indexed pending-ID membership
+rather than collecting the shard or all pending IDs. Preserve unmatched entries.
+Keep the existing one-time bootstrap inventory distinct from recovery and
+normal admission. Scale contracts count candidate/closure reads, pages, shard
+visits and entries examined, including many pending pages in one large shard.
 
 ## Audited paths and expected counts
 
@@ -247,10 +379,10 @@ For **N** ordinary same-volume regular checkout installs fitting the count
 rather than the resident/dependency cap, let **B = ceil(N/256)**. Excluding
 operation-level, respelling and retry fences, expect **N + 2B → 3B** full
 flushes, plus **N** explicit plain leaf fsyncs after the change. At 10,000
-files this is **10,080 → 120** and 10,000 leaf fsyncs; report directory fsyncs
-separately. Expect one progress append per batch, not one per leaf. For actual
-mixes count only regular staged leaves in the per-leaf term and count actual
-batches. Symlink-only batches still need the directory/phase fences; a no-op
+files the **forecast, not a measurement, is 10,080 → 120** full flushes and
+10,000 plain leaf fsyncs in the candidate; report directory fsyncs separately.
+Expect one progress append per batch, not one per leaf. For actual mixes count
+only regular staged leaves in the per-leaf term and count actual batches. Symlink-only batches still need the directory/phase fences; a no-op
 with no batch should not add a new batch seal.
 
 For **N** distinct small blobs up to 4 KiB, one new blob per file, and no byte
@@ -265,8 +397,9 @@ dependency phase. Oversized standalone/packed loose structure and standalone
 loose content go from **2L → G_new** inside the explicitly batched route; with
 **R** observed standalone content leaves the old term is **2L + R**. For
 example, 10,000 independent fresh 256 KiB loose envelopes under an 8 MiB logical
-byte cap are 313 groups if none splits for other reasons: **10,313 → 313** for
-packed loose payload/namespace without changing group size. On a singleton
+byte cap give 313 groups by logical bytes alone: **10,313 → 313** for packed
+loose payload/namespace *if* group size is unchanged. The combined charge can
+split earlier; use actual group counts for candidate evidence. On a singleton
 stream path `G_old` can approach the number of submitted leaves. New dependency
 waves, genuinely full batches and actual singleton exceptions can raise the
 count; the acceptance criterion is no avoidable leaf-wise full flush or SQL
@@ -276,28 +409,45 @@ additional authority, metadata, rotation or recovery barriers actually made.
 
 ## Phasing and verification
 
-1. **Review and baseline.** Review phase ownership first and freeze comparable
-   source/optimized binaries. Keep SQLite policy, toolchain, file sizes,
-   device and operation setup the same across revisions. Recheck native
-   syscall mapping and successful barriers by site and held device/inode;
-   distinguish documented `F_FULLFSYNC` success from a logical trace marker.
+1. **Baseline.** Freeze comparable release binaries and use matched fresh
+   fixtures for each baseline/candidate pair, on native Linux and internal APFS.
+   Keep D7 policy, toolchain, fixture shape and operation setup fixed across
+   revisions on each platform. Verify syscall mapping by call site and held
+   device/inode; a logical trace marker is not a successful native flush.
 2. **Checkout.** Implement the checked phase fences and bounded-work counts
    without changing existing progress encoding or install/recovery state
    meanings. Add returned-error and process-exit cuts before and after each
    leaf sync, stage rename/directory sync, stage seal, intent write/sync,
    exchange/move, install seal, target publication and cleanup. Exercise a
    second error during replay, including an already-visible staged or live
-   name; assert last-intent recovery, retained displaced data and no premature
-   metadata, pin or completion advance. Include same-boot retry and reopen.
+   name. Seed a short or wrong-byte `leaf-*` after rename but before the first
+   seal; prove same-boot/reopen restaging and aborted-restore cleanup of only
+   authorized private debris. For bad bytes in a recorded slot, or a hard-linked,
+   wrong-type or identity-ambiguous slot, refuse and retain displaced and
+   unrelated bytes. Force a
+   complete intent write with a failed flush, then fail its recovery resync:
+   no live replay until the checked same-fd resync succeeds. At stage, install
+   and terminal progress barriers inject full-flush errors and `ENOSPC`; assert
+   no premature metadata, pin, completion or evidence retirement. Exercise
+   a substituted same-spelling parent and a foreign held ancestor before
+   mkdir/rename; verify the entries and syncs follow held identity.
 3. **Add.** Use the existing bounded content/structure batches and store-local
    held handles. Add cuts at pending commit, file fsync, exclusive install,
    shard/ancestor sync, terminal seal, settlement and dependency admission;
    exercise partial batches, `EEXIST`, no owned rows, changed streamed input,
    visible-but-unsynced manifests/bases, short writes, quota/space/I/O failures
-   and a recovery failure. Assert reopened head/receipt/pin state, unchanged
-   unrelated bytes, exact replay, and durable reachable dependencies before
-   advancing. If repository roots or shards are missing/replaced/foreign,
-   refusal must not consume evidence. Verify strict-VFS failures separately,
+   and a recovery failure. Seed matching-length bad envelopes/objects, including
+   legacy or bootstrap entries, and confirm they cannot be admitted or settled
+   after a same-process error or reopen. Include valid staged and legacy closures
+   that can be verified and resealed, missing/corrupt descendants and same-length
+   identity replacement. Run a many-page crowded-shard count case. Exercise capture and
+   generated closure through both backends and candidate shared writer paths;
+   check 8 MiB, just over 8 MiB, 16 MiB and just over 16 MiB with incompressible
+   inputs, verify canonical whole versus chunked representation, and force
+   overlapping scratch/envelope spill without exceeding the combined cap.
+   Assert reopened head/receipt/pin state, unchanged unrelated bytes, exact
+   replay, and durable reachable dependencies before advancing. Refusal for
+   missing, replaced or foreign roots/shards must not consume evidence. Verify strict-VFS failures separately,
    including automatic checkpoints, without inferring them from Wheat events.
 4. **Correctness and counts.** Run both default and case-sensitive APFS and
    Linux, including symlink/regular/executable/tombstone, replacements,
@@ -306,23 +456,35 @@ additional authority, metadata, rotation or recovery barriers actually made.
    fixtures on separate volumes; do not claim an image on the same drive is
    independent hardware. Re-run held-root/mount/leaf identity and source guard
    (`workspace_path_io`), the private-store trace checker/inventory, and retain
-   the 256-FD native coverage and existing deep-bundle 64-FD guard. Use the
-   existing path/syscall wrappers; any exact source-guard allowance requires
-   its own held-path justification, not a broadened allowlist. Process exits
+   the 256-FD native coverage and existing deep-bundle 64-FD guard. Run wide
+   checkout (distinct parents, replacement and replay) and loose/streaming add
+   (both store layouts and recovery) with actual `RLIMIT_NOFILE` soft limits of
+   64 and 256. Force cache spill and worker throttling; check peak combined
+   fd count/permits, plain directory sync before drop and the later terminal
+   seal, not just successful exit. Use the existing path/syscall wrappers;
+   any exact source-guard allowance requires its own held-path justification,
+   not a broadened allowlist. Process exits
    and returned-error seams prove software ordering and replay, not hardware
    persistence after a power cut.
 5. **Scale evidence.** Use a release `wheat-bench` checkout/add fixture with
-   smoke size and count contracts; run 10,000 files before and after on Ruth's
-   internal APFS. Time ordinary checkout create and replacement and ordinary
-   add of distinct small files; include a 10,000-file loose-content add and a
-   mixed 10,000-file add exercising long-file streaming/deltas with a bounded
-   total fixture size. Run targeted chunk/part and oversized structure scale
-   cases so a small-file run cannot mask residual singleton submissions. Use
+   smoke size and count contracts; run 10,000 files before and after on Linux
+   and Ruth's internal APFS. Time ordinary checkout create and replacement
+   and ordinary add of distinct small files; include a 10,000-file loose-content
+   add and a mixed 10,000-file add exercising long-file streaming/deltas with
+   a bounded total fixture size. Run targeted chunk/part and oversized structure
+   scale cases so a small-file run cannot mask residual singleton submissions. Use
    fresh equivalent fixtures rather than already-written clean leaves, and
    capture Git defaults as context, not a durability-equivalent baseline.
-   Keep counts and wall-time (untraced timing, matched instrumented count run)
-   with fixture shape, size, candidate SHA, native device/layout, runner,
-   resource peaks and persisted output verification in `bench/results/`. The
+   For every workload pair, retain elapsed from matched **untraced** runs and
+   a separate matched native count run: successful `F_FULLFSYNC` and failed
+   attempts/retries by site and held device/inode, plain leaf and directory
+   fsync counts separately, and D7 VFS xSync counts by WAL/database and
+   transaction/checkpoint site (not inferred from Wheat events). Report peak
+   held/open FDs, peak RSS, peak charged buffered bytes, allocation counts/bytes
+   and actual group sizes/split causes (count, bytes, dependency, singleton,
+   pressure and retry; distinguish handle spill without a group split).
+   Record fixture shape, size, both SHAs, toolchain, native device/layout,
+   runner and reopened output verification in `bench/results/`. The
    case-sensitive APFS image is required for correctness, not a substitute for
    internal-APFS timings. Report actual runtime and residual costs; no
    wall-clock assertions in the gating test suite.
@@ -330,11 +492,11 @@ additional authority, metadata, rotation or recovery barriers actually made.
 Keep work proportional to bytes written/authenticated, affected entries and
 required path components, not the whole workspace or store. In addition to the
 flush contracts, count unnecessary directory rescans, reads/rewrites, distinct
-held descriptors, and peak buffered bytes. Keep existing checkout worker,
-64-parent-handle and resident limits and bounded add buffers, with at most a
-stable witness per participating volume. Reuse worker scratch, borrowed keys
-and flat bounded collections; no new heap allocation/descriptor per file just
-to track fsync completion and no post-phase full-tree sweep. Use the existing
+held descriptors, and peak buffered bytes. Retain checkout's resident limit,
+apply the combined descriptor budget and add buffer charge above, and retain
+at most one stable witness per participating volume. Reuse worker scratch,
+borrowed keys and flat bounded collections; no new heap allocation/descriptor
+per file just to track fsync completion and no post-phase full-tree sweep. Use the existing
 debug spans and structured barrier events, not per-item timing prints. Test a
 wide set of distinct parents as well as clustered leaves and cap boundaries so
 performance does not depend on all names fitting a single directory group.
@@ -348,8 +510,12 @@ all gates on HOLD.
 
 ## Review
 
-This is for steering review only. Independent Codex and Antigravity review
-has not been run in this drafting pass; obtain both before acting on the design.
+Steering disposition for `c60d3643`: **APPROVE WITH CHANGES**. This revision
+incorporates the required torn-slot recovery, progress/directory checks,
+combined fd budget, verified loose settlement, and bounded add sink/closure
+routing, with the matched native evidence plan. Do not request a second design
+review unless departing from the approved design. No implementation or native
+measurements are claimed here; macOS gates stay **HOLD**, with no push or release.
 
 ## References
 
