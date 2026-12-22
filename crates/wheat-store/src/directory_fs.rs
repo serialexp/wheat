@@ -936,14 +936,23 @@ impl PrivateDirectory {
     }
 
     pub(crate) fn install(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        self.install_into(from, self, to)
+    }
+
+    pub(crate) fn install_into(
+        &self,
+        from: &OsStr,
+        destination: &Self,
+        to: &OsStr,
+    ) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            self.directory.install(from, &self.directory, to)
+            self.directory.install(from, &destination.directory, to)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let from = self.path.join(from);
-            std::fs::hard_link(&from, self.path.join(to))?;
+            std::fs::hard_link(&from, destination.path.join(to))?;
             std::fs::remove_file(from)
         }
     }

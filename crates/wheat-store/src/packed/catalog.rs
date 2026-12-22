@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -284,6 +284,7 @@ pub(crate) struct PackedCatalog {
     root: PathBuf,
     segments: PathBuf,
     catalogs: PathBuf,
+    held_catalogs: PrivateDirectory,
     index: Connection,
     /// A second connection to the locator, for appends: an [`AppendJob`] takes it
     /// and writes its rows while `index` serves reads.
@@ -468,6 +469,33 @@ mod session_tests {
         assert_eq!(fs::read_dir(&displaced).unwrap().count(), 2);
         assert!(displaced.join(REPACK_INTENT_FILE).is_dir());
         assert!(!root.join(REPACK_INTENT_FILE).exists());
+    }
+
+    #[test]
+    fn snapshot_publication_accepts_only_identical_retries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open(scratch.path(), false).unwrap();
+        let catalogs = root
+            .create_directory(OsStr::new(CATALOGS_DIRECTORY))
+            .unwrap();
+        let bytes = b"catalog snapshot";
+        let digest =
+            publish_catalog_bytes(&root, &catalogs, 0, bytes, Durability::Durable).unwrap();
+        assert_eq!(
+            publish_catalog_bytes(&root, &catalogs, 0, bytes, Durability::Deferred).unwrap(),
+            digest
+        );
+        let path = scratch
+            .path()
+            .join(CATALOGS_DIRECTORY)
+            .join(catalog_snapshot_name(0, &digest));
+        fs::write(&path, b"catalog snapshot trailing byte").unwrap();
+        assert!(matches!(
+            publish_catalog_bytes(&root, &catalogs, 0, bytes, Durability::Deferred),
+            Err(CatalogError::Corrupt("conflicting catalog retry"))
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"catalog snapshot trailing byte");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -834,7 +862,8 @@ impl PackedCatalog {
         try_lock_exclusive(&lock)?;
         let (held_segments, segments_created) =
             directory.ensure_child(OsStr::new(SEGMENTS_DIRECTORY))?;
-        let (_, catalogs_created) = directory.ensure_child(OsStr::new(CATALOGS_DIRECTORY))?;
+        let (held_catalogs, catalogs_created) =
+            directory.ensure_child(OsStr::new(CATALOGS_DIRECTORY))?;
         let created = segments_created || catalogs_created;
         let (unclean, session) = Session::begin(directory)?;
         // A new store's directories are synced at once. After a crash, recovery below
@@ -885,6 +914,7 @@ impl PackedCatalog {
             root,
             segments,
             catalogs,
+            held_catalogs,
             _lock: lock,
             index,
             append_index: Some(append_index),
@@ -1920,8 +1950,8 @@ impl PackedCatalog {
             stored_length,
         });
         publish_physical_snapshot(
-            &self.root,
-            &self.catalogs,
+            &self.session.root,
+            &self.held_catalogs,
             &PhysicalCatalogSnapshot {
                 generation,
                 segments,
@@ -2352,8 +2382,12 @@ impl PackedCatalog {
             segments: descriptors,
             content: replacement_content,
         };
-        let digest =
-            publish_physical_snapshot(&self.root, &self.catalogs, &snapshot, self.durability)?;
+        let digest = publish_physical_snapshot(
+            &self.session.root,
+            &self.held_catalogs,
+            &snapshot,
+            self.durability,
+        )?;
         write_repack_intent(
             &self.session.root,
             self.generation.zip(self.head),
@@ -2525,6 +2559,7 @@ impl PackedCatalog {
             root,
             segments,
             catalogs,
+            held_catalogs: _,
             _lock,
             index,
             append_index,
@@ -3308,8 +3343,8 @@ fn remove_superseded_catalog(
 }
 
 fn publish_physical_snapshot(
-    root: &Path,
-    catalogs: &Path,
+    root: &PrivateDirectory,
+    catalogs: &PrivateDirectory,
     snapshot: &PhysicalCatalogSnapshot,
     durability: Durability,
 ) -> Result<[u8; 32], CatalogError> {
@@ -3318,26 +3353,45 @@ fn publish_physical_snapshot(
 }
 
 fn publish_catalog_bytes(
-    root: &Path,
-    catalogs: &Path,
+    root: &PrivateDirectory,
+    catalogs: &PrivateDirectory,
     generation: u64,
     encoded: &[u8],
     durability: Durability,
 ) -> Result<[u8; 32], CatalogError> {
     let digest = *blake3::hash(encoded).as_bytes();
-    let path = catalogs.join(catalog_snapshot_name(generation, &digest));
-    let mut temporary = NamedTempFile::new_in(root)?;
-    temporary.write_all(encoded)?;
-    durability.sync_file(temporary.as_file())?;
-    if let Err(error) = temporary.persist_noclobber(&path) {
-        if error.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error.error.into());
+    let name = catalog_snapshot_name(generation, &digest);
+    let name = OsStr::new(&name);
+    with_catalog_temporary(root, encoded, durability, |temporary| {
+        match root.install_into(temporary, catalogs, name) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut existing = catalogs.read_file(name)?;
+                let mut scratch = [0; 8192];
+                for expected in encoded.chunks(scratch.len()) {
+                    let actual = &mut scratch[..expected.len()];
+                    if let Err(error) = existing.read_exact(actual) {
+                        if error.kind() != io::ErrorKind::UnexpectedEof {
+                            return Err(error.into());
+                        }
+                        return Err(CatalogError::Corrupt("conflicting catalog retry"));
+                    }
+                    if actual != expected {
+                        return Err(CatalogError::Corrupt("conflicting catalog retry"));
+                    }
+                }
+                if existing.read(&mut scratch[..1])? != 0 {
+                    return Err(CatalogError::Corrupt("conflicting catalog retry"));
+                }
+                root.unlink(temporary)?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         }
-        if fs::read(path)? != encoded {
-            return Err(CatalogError::Corrupt("conflicting catalog retry"));
-        }
+    })?;
+    if durability == Durability::Durable {
+        catalogs.sync()?;
     }
-    durability.sync_directory(catalogs)?;
     Ok(digest)
 }
 
@@ -3563,6 +3617,22 @@ fn atomic_write(
     bytes: &[u8],
     durability: Durability,
 ) -> Result<(), CatalogError> {
+    with_catalog_temporary(root, bytes, durability, |temporary| {
+        Ok(root.replace(temporary, name)?)
+    })?;
+    if durability == Durability::Durable {
+        root.sync()?;
+    }
+    Ok(())
+}
+
+/// The consumer removes the owned temporary on success (by moving or unlinking it).
+fn with_catalog_temporary(
+    root: &PrivateDirectory,
+    bytes: &[u8],
+    durability: Durability,
+    consume: impl FnOnce(&OsStr) -> Result<(), CatalogError>,
+) -> Result<(), CatalogError> {
     // Keep the crash-recovery naming convention. A collision is not ours to
     // delete, including when recovery has not run yet during initial open.
     for _ in 0..16 {
@@ -3576,20 +3646,16 @@ fn atomic_write(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         };
-        let publish = (|| -> io::Result<()> {
+        let result = (|| {
             file.write_all(bytes)?;
             durability.sync_file(&file)?;
             drop(file);
-            root.replace(temporary, name)
+            consume(temporary)
         })();
-        if let Err(error) = publish {
+        if result.is_err() {
             let _ = root.unlink(temporary);
-            return Err(error.into());
         }
-        if durability == Durability::Durable {
-            root.sync()?;
-        }
-        return Ok(());
+        return result;
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,

@@ -175,8 +175,12 @@ impl PackedCatalog {
             segments: descriptors,
             content,
         };
-        let digest =
-            publish_physical_snapshot(&self.root, &self.catalogs, &snapshot, self.durability)?;
+        let digest = publish_physical_snapshot(
+            &self.session.root,
+            &self.held_catalogs,
+            &snapshot,
+            self.durability,
+        )?;
         write_repack_intent(
             &self.session.root,
             self.generation.zip(self.head),
