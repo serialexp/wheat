@@ -30,8 +30,8 @@ use wheat_core::{
 };
 use wheat_ignore::WORKSPACE_CONTROL_NAMES as RESERVED;
 use wheat_store::{
-    ContentReader, ContentStore, MerkleTreeStore, PublicationStore, RepositoryHead, TreeDiffLimits,
-    TreeFile, TreeWalkLimits,
+    ContentReader, ContentStore, MerkleTreeStore, PublicationBarrier, PublicationStore,
+    RepositoryHead, TreeDiffLimits, TreeFile, TreeWalkLimits,
 };
 
 use crate::{
@@ -1136,13 +1136,21 @@ pub async fn recover_locked(
 ) -> Result<()> {
     let control = lock.control();
     workspace_names::cleanup_probe(control)?;
-    let Some(journal) = read_journal(control)? else {
+    let Some((journal, journal_file)) = read_journal(control)? else {
         cleanup_orphan_transactions(control)?;
         crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
         return Ok(());
     };
     let submodules = authenticate_journal(repository, metadata, &journal).await?;
     let (tx, mut progress) = open_transaction(control, journal.transaction_id)?;
+    let barrier =
+        PublicationBarrier::new("client.materialization-journal.observed", &journal_file)?;
+    // Transaction setup synced the transaction link and progress entry before
+    // the journal rename. Re-establish the control-directory and device barrier
+    // before recovery can adopt the journal and mutate live workspace state.
+    barrier.check_directory(&tx)?;
+    barrier.sync_directory(control)?;
+    barrier.finish()?.acknowledge();
     let progress_state = read_progress(
         &mut progress,
         journal.transaction_id,
@@ -1161,6 +1169,7 @@ pub async fn recover_locked(
             progress_state.intents == journal.installs.len(),
             "published materialization is missing install intents"
         );
+        metadata.settle_observed(control, root)?;
         append_completion(
             &mut progress,
             journal.transaction_id,
@@ -1235,7 +1244,7 @@ fn publish_target(
         }
         Err(WorkspaceMetadataPublishError::PublishedButUnsynced(error)) => {
             *metadata = next;
-            Err(error).context("workspace metadata published but directory sync failed")
+            Err(error).context("workspace metadata published but durability barrier failed")
         }
     }
 }
@@ -2730,7 +2739,7 @@ pub(crate) fn journal_exists(control: &File) -> Result<bool> {
     leaf_exists(control, JOURNAL_NAME)
 }
 
-fn read_journal(control: &File) -> Result<Option<Journal>> {
+fn read_journal(control: &File) -> Result<Option<(Journal, File)>> {
     let file = match sys::open_file_at(control, JOURNAL_NAME, sys::OpenFile::READ) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2743,7 +2752,8 @@ fn read_journal(control: &File) -> Result<Option<Journal>> {
         "materialization journal is not a regular file"
     );
     let mut bytes = Vec::new();
-    file.take(u64::try_from(MAX_JOURNAL_BYTES)?.saturating_add(1))
+    (&file)
+        .take(u64::try_from(MAX_JOURNAL_BYTES)?.saturating_add(1))
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_JOURNAL_BYTES,
@@ -2751,7 +2761,7 @@ fn read_journal(control: &File) -> Result<Option<Journal>> {
     );
     let journal = serde_json::from_slice(&bytes).context("decode materialization journal")?;
     validate_journal_bounds(&journal)?;
-    Ok(Some(journal))
+    Ok(Some((journal, file)))
 }
 
 fn validate_journal_bounds(journal: &Journal) -> Result<()> {
@@ -3824,6 +3834,99 @@ mod tests {
                 "{bad:?}: {error}"
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recovery_rebarriers_journal_and_visible_target_before_completion_and_cleanup() {
+        use wheat_store::publication_fault::capture;
+
+        let store = tempfile::tempdir().unwrap();
+        crate::local::initialize(store.path()).unwrap();
+        let identity = crate::workspace_metadata::StoreMetadata::create(store.path()).unwrap();
+        let repository = crate::local::open(store.path()).unwrap();
+        let rt = crate::local::runtime().unwrap();
+        let head = repository.heads.read().unwrap();
+        let basis = wheat_core::Repository::new(wheat_core::Tree::new())
+            .base_view()
+            .id;
+        let reader = wheat_store::RepositoryReader::new(&repository.objects, &repository.content);
+        let tree = rt.block_on(reader.view(basis)).unwrap().tree;
+        let root = tempfile::tempdir().unwrap();
+        let mut metadata = WorkspaceMetadata::new(
+            store.path().to_owned(),
+            identity.store_id,
+            Some("main".into()),
+            basis,
+            None,
+        );
+        metadata.initialize(root.path()).unwrap();
+        let lock = WorkspaceLock::acquire(root.path()).unwrap();
+        let control = lock.control();
+        let id = Uuid::now_v7();
+        let journal = Journal {
+            version: VERSION,
+            operation: Operation::Materialize,
+            transaction_id: id,
+            workspace_id: metadata.workspace_id,
+            store_id: identity.store_id,
+            source: None,
+            active_label: metadata.active_label.clone(),
+            basis,
+            observed_label_binding: basis,
+            selected_frontier: None,
+            selectors: Vec::new(),
+            target: MaterializedState {
+                repository_head: head.into(),
+                view: basis,
+                tree,
+            },
+            installs: Vec::new(),
+        };
+        let (tx, mut progress) = create_transaction(control, id).unwrap();
+        write_journal(control, &encode_journal(&journal).unwrap()).unwrap();
+        publish_target(control, &mut metadata, &journal).unwrap();
+        let directory_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+        for (cut, site) in [
+            directory_sync,
+            "durability.device-flush",
+            directory_sync,
+            "durability.device-flush",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, sites) = capture(Some(cut), || {
+                rt.block_on(recover_locked(
+                    root.path(),
+                    &lock,
+                    &repository,
+                    &mut metadata,
+                ))
+            });
+            assert_eq!(sites.get(cut), Some(&site), "{sites:?}");
+            result.unwrap_err();
+            assert!(journal_exists(control).unwrap());
+            assert!(!read_progress(&mut progress, id, 0).unwrap().complete);
+            assert_eq!(
+                lock.read_metadata(root.path()).unwrap().materialized,
+                Some(journal.target.clone())
+            );
+        }
+        rt.block_on(recover_locked(
+            root.path(),
+            &lock,
+            &repository,
+            &mut metadata,
+        ))
+        .unwrap();
+        assert!(!journal_exists(control).unwrap());
+        assert!(read_progress(&mut progress, id, 0).unwrap().complete);
+        drop(tx);
     }
 
     #[test]

@@ -280,8 +280,26 @@ impl WorkspaceMetadata {
         let path = Self::path(root);
         let file = open_regular_metadata(directory, WORKSPACE_METADATA_FILE)
             .with_context(|| format!("read {}", path.display()))?;
-        Self::decode(&read_metadata_bytes(file, &path)?)
+        Self::decode(&read_metadata_bytes(&file, &path)?)
             .with_context(|| format!("unsupported Wheat workspace metadata at {}", path.display()))
+    }
+
+    /// Re-establishes the durability of matching metadata after an ambiguous
+    /// publication. The workspace lock holds the control directory and excludes
+    /// cooperating writers; use the exact inode whose contents were checked.
+    pub(crate) fn settle_observed(&self, control: &File, root: &Path) -> Result<()> {
+        let path = Self::path(root);
+        let file = open_regular_metadata(control, WORKSPACE_METADATA_FILE)
+            .with_context(|| format!("open {} for recovery", path.display()))?;
+        let observed = Self::decode(&read_metadata_bytes(&file, &path)?)?;
+        anyhow::ensure!(
+            observed == *self,
+            "workspace metadata changed during recovery"
+        );
+        let barrier = PublicationBarrier::new("client.workspace-metadata.observed", &file)?;
+        barrier.sync_directory(control)?;
+        barrier.finish()?.acknowledge();
+        Ok(())
     }
 
     /// Decodes a workspace metadata file's bytes.
@@ -572,10 +590,10 @@ fn open_regular_metadata(directory: &File, name: &str) -> io::Result<File> {
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("read {}", path.display()))?;
-    read_metadata_bytes(file, path)
+    read_metadata_bytes(&file, path)
 }
 
-fn read_metadata_bytes(file: File, path: &Path) -> Result<Vec<u8>> {
+fn read_metadata_bytes(file: &File, path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_METADATA_BYTES + 1)
         .read_to_end(&mut bytes)
