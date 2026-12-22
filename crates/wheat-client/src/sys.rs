@@ -16,6 +16,25 @@ pub(crate) fn same_file_handles(left: &File, right: &File) -> io::Result<bool> {
     matches_file_identity(left, &right.metadata()?)
 }
 
+/// Inode within the workspace volume. The publication barrier separately
+/// checks live volume identity; device numbers need not survive a reboot.
+pub(crate) fn inode_number(metadata: &std::fs::Metadata) -> io::Result<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(metadata.ino())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = metadata;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub(crate) fn held_inode_number(file: &File) -> io::Result<u64> {
+    inode_number(&file.metadata()?)
+}
+
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
@@ -100,7 +119,7 @@ pub const BATCH_STAGING_FLUSH: bool = cfg!(target_os = "linux");
 /// Flushes directories on portable backends, or the entire staging batch on Linux.
 pub fn sync_staged_batch(directory: &std::fs::File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    return posix::sync_filesystem(directory);
+    return wheat_store::sync_filesystem(directory);
     #[cfg(not(target_os = "linux"))]
     sync_directory(directory)
 }
@@ -651,13 +670,6 @@ mod posix {
         } else {
             Err(io::Error::last_os_error())
         }
-    }
-
-    /// Waits until every dirty write on the filesystem holding `file` is durable:
-    /// one flush for many files' data, where a sync per file flushes once each.
-    #[cfg(target_os = "linux")]
-    pub(super) fn sync_filesystem(file: &File) -> io::Result<()> {
-        check(unsafe { libc::syncfs(file.as_raw_fd()) })
     }
 
     /// Enumerates the open directory, even after its name has changed.

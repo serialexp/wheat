@@ -452,6 +452,7 @@ impl From<RespellMode> for sys::Rename {
 enum Operation {
     Materialize,
     Restore,
+    Submodule,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -471,6 +472,8 @@ struct Journal {
     selectors: Vec<String>,
     target: MaterializedState,
     installs: Vec<Install>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submodule: Option<crate::submodules::PublicationIntent>,
 }
 
 /// The authenticated descendants and operation boundary for one directory-to-file
@@ -655,6 +658,10 @@ impl WorkspaceLock {
     pub fn control(&self) -> &File {
         &self.control
     }
+
+    pub(crate) fn witness(&self) -> &File {
+        &self.lock
+    }
 }
 
 impl Drop for WorkspaceLock {
@@ -785,6 +792,7 @@ pub async fn materialize_locked(
         selectors: Vec::new(),
         target,
         installs,
+        submodule: None,
     };
     let planner = PlannerContext::new(&journal.installs);
     checkpoint("preflight-complete")?;
@@ -997,6 +1005,7 @@ pub async fn restore(
         selectors: normalized_selectors,
         target: pinned,
         installs,
+        submodule: None,
     };
     let planner = PlannerContext::new(&journal.installs);
     authenticate_preflight(lock.root(), repository, &journal.installs, &planner)?;
@@ -1141,6 +1150,26 @@ pub async fn recover_locked(
         crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
         return Ok(());
     };
+    if let Some(intent) = &journal.submodule {
+        ensure!(
+            journal.version == VERSION
+                && journal.workspace_id == metadata.workspace_id
+                && journal.store_id == metadata.store.store_id
+                && journal.store_id == repository.store_id
+                && metadata.materialized.as_ref() == Some(&journal.target),
+            "submodule journal does not belong to this workspace/store state"
+        );
+        return crate::submodules::recover_publication(
+            root,
+            lock,
+            repository,
+            journal.target.tree,
+            journal.transaction_id,
+            intent,
+            journal_file,
+        )
+        .await;
+    }
     let submodules = authenticate_journal(repository, metadata, &journal).await?;
     let (tx, mut progress) = open_transaction(control, journal.transaction_id)?;
     let barrier =
@@ -1455,6 +1484,7 @@ async fn authenticate_journal(
                 .collect::<Result<Vec<_>>>()?;
             (installs, submodules)
         }
+        Operation::Submodule => bail!("unexpected submodule journal in leaf recovery"),
     };
     authenticate_install_list(journal.operation, &journal.installs, expected)?;
     Ok(submodules)
@@ -2748,8 +2778,8 @@ fn read_journal(control: &File) -> Result<Option<(Journal, File)>> {
         }
     };
     ensure!(
-        file.metadata()?.is_file(),
-        "materialization journal is not a regular file"
+        sys::verified_path::single_link(&file)?,
+        "materialization journal is not a private single-link file"
     );
     let mut bytes = Vec::new();
     (&file)
@@ -2765,6 +2795,21 @@ fn read_journal(control: &File) -> Result<Option<(Journal, File)>> {
 }
 
 fn validate_journal_bounds(journal: &Journal) -> Result<()> {
+    if journal.operation == Operation::Submodule {
+        ensure!(
+            journal.installs.is_empty() && journal.selectors.is_empty(),
+            "submodule journal contains leaf operations"
+        );
+        return journal
+            .submodule
+            .as_ref()
+            .context("missing submodule publication intent")?
+            .validate();
+    }
+    ensure!(
+        journal.submodule.is_none(),
+        "unexpected submodule publication intent"
+    );
     ensure!(
         journal.installs.len() <= MAX_SELECTED_FILES,
         "materialization journal exceeds install count"
@@ -2839,6 +2884,7 @@ fn validate_journal_bounds(journal: &Journal) -> Result<()> {
                 "restore journal contains no changed installs"
             );
         }
+        Operation::Submodule => unreachable!("validated separately"),
     }
     Ok(())
 }
@@ -2876,21 +2922,88 @@ fn encode_journal(journal: &Journal) -> Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
+/// Persist a submodule install in the same exclusive workspace journal as leaf
+/// installs. The caller keeps its stage until this journal is durably retired.
+pub(crate) fn write_submodule_intent(
+    lock: &WorkspaceLock,
+    metadata: &WorkspaceMetadata,
+    transaction_id: Uuid,
+    intent: crate::submodules::PublicationIntent,
+) -> Result<File> {
+    let pinned = metadata
+        .materialized
+        .clone()
+        .context("workspace is not materialized")?;
+    let journal = Journal {
+        version: VERSION,
+        operation: Operation::Submodule,
+        transaction_id,
+        workspace_id: metadata.workspace_id,
+        store_id: metadata.store.store_id,
+        source: Some(pinned.clone()),
+        active_label: metadata.active_label.clone(),
+        basis: metadata.basis,
+        observed_label_binding: metadata.observed_label_binding,
+        selected_frontier: metadata.selected_frontier,
+        selectors: Vec::new(),
+        target: pinned,
+        installs: Vec::new(),
+        submodule: Some(intent),
+    };
+    let bytes = encode_journal(&journal)?;
+    write_journal_held(
+        lock.control(),
+        &bytes,
+        Some("client.submodule-journal.install"),
+    )
+}
+
+pub(crate) fn retire_submodule_intent(control: &File, journal: &File) -> Result<()> {
+    let installed = sys::open_file_at(control, JOURNAL_NAME, sys::OpenFile::READ)?;
+    ensure!(
+        sys::same_file_handles(journal, &installed)?,
+        "submodule journal changed"
+    );
+    let barrier = PublicationBarrier::new("client.submodule-journal.retire", journal)?;
+    barrier.check_directory(control)?;
+    sys::remove_file_at(control, JOURNAL_NAME)?;
+    barrier.mutated();
+    barrier.sync_directory(control)?;
+    barrier.finish()?.acknowledge();
+    Ok(())
+}
+
 fn write_journal(control: &File, bytes: &[u8]) -> Result<()> {
+    write_journal_held(control, bytes, None).map(|_| ())
+}
+
+fn write_journal_held(control: &File, bytes: &[u8], site: Option<&'static str>) -> Result<File> {
     let temporary_name = format!(".materialization-{}.tmp", Uuid::now_v7());
     let mut temporary = create_regular_at(control, &temporary_name, 0o600)?;
     let result = (|| {
         temporary.write_all(bytes)?;
-        temporary.sync_all()?;
-        rename_noreplace(control, &temporary_name, control, JOURNAL_NAME)?;
-        sys::sync_directory(control)?;
-        sys::finish_directory_barrier(&temporary)?;
+        if let Some(site) = site {
+            // The terminal flush also persists the quiesced file data on Darwin.
+            #[cfg(not(target_os = "macos"))]
+            temporary.sync_all()?;
+            let barrier = PublicationBarrier::new(site, &temporary)?;
+            barrier.check_directory(control)?;
+            rename_noreplace(control, &temporary_name, control, JOURNAL_NAME)?;
+            barrier.mutated();
+            barrier.sync_directory(control)?;
+            barrier.finish()?.acknowledge();
+        } else {
+            temporary.sync_all()?;
+            rename_noreplace(control, &temporary_name, control, JOURNAL_NAME)?;
+            sys::sync_directory(control)?;
+            sys::finish_directory_barrier(&temporary)?;
+        }
         Ok(())
     })();
     if result.is_err() {
         let _ = remove_file_if_exists(control, &temporary_name);
     }
-    result
+    result.map(|()| temporary)
 }
 
 fn abort_restore(
@@ -3882,6 +3995,7 @@ mod tests {
                 tree,
             },
             installs: Vec::new(),
+            submodule: None,
         };
         let (tx, mut progress) = create_transaction(control, id).unwrap();
         write_journal(control, &encode_journal(&journal).unwrap()).unwrap();

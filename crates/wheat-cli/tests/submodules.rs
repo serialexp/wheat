@@ -112,6 +112,10 @@ impl Fixture {
     }
 
     fn wheat(&self, arguments: &[&str]) -> Output {
+        self.wheat_with(arguments, &[])
+    }
+
+    fn wheat_with(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_wheat"))
             .current_dir(self.root.path())
             .arg("--workspace")
@@ -126,6 +130,7 @@ impl Fixture {
             .env_remove("HTTPS_PROXY")
             .env_remove("all_proxy")
             .env_remove("ALL_PROXY")
+            .envs(environment.iter().copied())
             .output()
             .unwrap()
     }
@@ -691,4 +696,85 @@ fn submodule_update_publishes_into_a_vacant_target() {
         &format!("{base}/super.git"),
     ]);
     assert_eq!(git(&directory, &["rev-parse", "HEAD"]), fixture.first);
+}
+
+#[test]
+fn submodule_update_recovers_interrupted_publication_before_observing_current() {
+    for (point, mode) in [
+        ("submodule-before-device-barrier", None),
+        ("submodule-renamed", Some("exit")),
+        ("submodule-exchanged", Some("exit")),
+    ] {
+        let fixture =
+            Fixture::new(&GITMODULES.replace("https://example.invalid/lib.git", "../lib.git"));
+        let base = publish_library(&fixture);
+        let arguments = [
+            "submodule",
+            "update",
+            "--base-url",
+            &format!("{base}/super.git"),
+        ];
+        let mut environment = vec![("WHEAT_TEST_MATERIALIZATION_FAIL_AFTER", point)];
+        if let Some(mode) = mode {
+            environment.push(("WHEAT_TEST_MATERIALIZATION_FAIL_MODE", mode));
+        }
+        let output = fixture.wheat_with(&arguments, &environment);
+        if mode == Some("exit") {
+            assert_eq!(output.status.code(), Some(86), "{output:?}");
+        } else {
+            assert!(!output.status.success(), "{output:?}");
+        }
+        let checkout = fixture.path("vendor/lib");
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), fixture.first);
+        let journal = fixture.path(".wheat/materialization.json");
+        assert!(
+            journal.is_file(),
+            "interrupted publication lost its journal"
+        );
+
+        let interrupted_retry = fixture.wheat_with(
+            &["submodule", "update"],
+            &[(
+                "WHEAT_TEST_MATERIALIZATION_FAIL_AFTER",
+                "submodule-before-device-barrier",
+            )],
+        );
+        assert!(!interrupted_retry.status.success(), "{interrupted_retry:?}");
+        assert!(journal.is_file(), "unsynced retry discarded its journal");
+        let evidence = fixture.path("submodule-recovery-evidence");
+        fs::create_dir(&evidence).unwrap();
+        let retry = fixture.wheat_with(
+            &["submodule", "update"],
+            &[(
+                "WHEAT_PUBLICATION_TEST_TRACE_DIR",
+                evidence.to_str().unwrap(),
+            )],
+        );
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(
+            String::from_utf8_lossy(&retry.stdout).contains("already at"),
+            "{retry:?}"
+        );
+        let counts = crate::publication_order::check_capture(&evidence).unwrap();
+        for site in [
+            "client.submodule-journal.observed",
+            "client.submodule.install",
+            "client.submodule-journal.retire",
+        ] {
+            assert_eq!(counts.get(site), Some(&1), "{counts:?}");
+        }
+        assert!(!journal.exists());
+
+        fs::write(checkout.join("lib.txt"), b"user edit\n").unwrap();
+        let observed = fixture.wheat_with(
+            &["submodule", "update"],
+            &[(
+                "WHEAT_TEST_MATERIALIZATION_FAIL_AFTER",
+                "submodule-before-device-barrier",
+            )],
+        );
+        assert!(observed.status.success(), "{observed:?}");
+        assert_eq!(fs::read(checkout.join("lib.txt")).unwrap(), b"user edit\n");
+        assert!(!journal.exists());
+    }
 }

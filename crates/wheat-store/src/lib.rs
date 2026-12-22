@@ -158,7 +158,11 @@ pub use content_map::{
     ContentMapCursor, ContentMapDelta, ContentMapDeltaLimits, ContentMapError, ContentMapStore,
 };
 pub use directory_fs::{PrivateDirectory, open_private_lock_file, remove_staged_directory};
-pub use durability::{Durability, sync_directory, sync_directory_handle, sync_staged_directory};
+#[cfg(target_os = "linux")]
+pub use durability::sync_filesystem;
+pub use durability::{
+    Durability, sync_directory, sync_directory_handle, sync_staged_checkout, sync_staged_directory,
+};
 pub use loose::{
     ImmutableObjectStore, LooseObjectStore, ObjectKind, ObjectStoreError, StoredObject,
 };

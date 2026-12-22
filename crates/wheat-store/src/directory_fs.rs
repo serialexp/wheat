@@ -81,19 +81,28 @@ mod platform {
 
     impl WalkEntry<'_> {
         #[cfg(target_os = "macos")]
-        pub(crate) fn sync(self) -> io::Result<Option<File>> {
+        pub(crate) fn sync(self, device: Option<u64>) -> io::Result<Option<File>> {
             use crate::durability::fsync;
             match self {
                 Self::Directory { directory, .. } => {
+                    // The walker checks the held directory before descending.
                     fsync(directory)?;
                     Ok(None)
                 }
                 Self::File { parent, name } => {
                     let file = open_file(parent, name, OFlags::RDONLY)?;
+                    check_volume(file.as_fd(), device)?;
                     fsync(&file)?;
                     Ok(Some(file))
                 }
-                Self::Other { .. } => Err(io::ErrorKind::InvalidData.into()),
+                Self::Other { parent, name } => {
+                    let metadata = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if FileType::from_raw_mode(metadata.st_mode) != FileType::Symlink {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    // Sync the containing directory, not the symlink target.
+                    Ok(None)
+                }
             }
         }
 
@@ -115,6 +124,26 @@ mod platform {
             crate::publication_fault::before("directory.walk-leaf-unlink")?;
             Ok(fs::unlinkat(parent, *name, AtFlags::empty())?)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn device_number(device: rustix::fs::Dev) -> u64 {
+        device
+    }
+
+    #[cfg(target_os = "macos")]
+    fn device_number(device: rustix::fs::Dev) -> u64 {
+        u64::from(device as u32)
+    }
+
+    fn check_volume(fd: BorrowedFd<'_>, device: Option<u64>) -> io::Result<()> {
+        if let Some(device) = device {
+            let actual = device_number(fs::fstat(fd)?.st_dev);
+            if actual != device {
+                return Err(io::ErrorKind::CrossesDevices.into());
+            }
+        }
+        Ok(())
     }
 
     #[derive(Debug)]
@@ -361,10 +390,30 @@ mod platform {
             self.walk_entries(root_depth, false, visit)
         }
 
+        pub(crate) fn walk_checkout(
+            &self,
+            mut visit: impl FnMut(&Path, WalkEntry<'_>, u64) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let device = device_number(fs::fstat(&self.0)?.st_dev);
+            self.walk_entries_on_volume(0, true, Some(device), |path, entry| {
+                visit(path, entry, device)
+            })
+        }
+
         fn walk_entries(
             &self,
             root_depth: usize,
             allow_other: bool,
+            visit: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
+        ) -> io::Result<()> {
+            self.walk_entries_on_volume(root_depth, allow_other, None, visit)
+        }
+
+        fn walk_entries_on_volume(
+            &self,
+            root_depth: usize,
+            allow_other: bool,
+            device: Option<u64>,
             mut visit: impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
         ) -> io::Result<()> {
             fn walk_stream(
@@ -372,9 +421,11 @@ mod platform {
                 path: &mut std::path::PathBuf,
                 depth: usize,
                 allow_other: bool,
+                device: Option<u64>,
                 from: Option<(BorrowedFd<'_>, &OsStr)>,
                 visit: &mut impl FnMut(&Path, WalkEntry<'_>) -> io::Result<()>,
             ) -> io::Result<()> {
+                check_volume(stream.fd()?, device)?;
                 while let Some(entry) = stream.read() {
                     let entry = entry?;
                     let name = entry.file_name();
@@ -402,6 +453,7 @@ mod platform {
                                 path,
                                 depth + 1,
                                 allow_other,
+                                device,
                                 Some((parent, name)),
                                 visit,
                             )?;
@@ -436,6 +488,7 @@ mod platform {
                 &mut std::path::PathBuf::new(),
                 root_depth,
                 allow_other,
+                device,
                 None,
                 &mut visit,
             )
@@ -470,8 +523,8 @@ mod platform {
             }
             // Check depth before unlinking anything so an unsupported tree stays
             // intact, with its marker, for manual recovery. Symlinks are never followed.
-            child.walk_entries(0, true, |_, _| Ok(()))?;
-            child.walk_entries(0, true, |path, entry| match entry {
+            child.walk_checkout(|_, _, _| Ok(()))?;
+            child.walk_checkout(|path, entry, _| match entry {
                 // Only the marker at the root is special.
                 _ if marker.is_some_and(|(name, _)| path == Path::new(name)) => Ok(()),
                 WalkEntry::Directory {

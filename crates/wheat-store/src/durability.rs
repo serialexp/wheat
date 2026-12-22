@@ -54,11 +54,17 @@ pub fn sync_staged_directory(path: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> io::Result<()> {
+    sync_filesystem(directory.file())
+}
+
+/// Batch staged data on the filesystem identified by an already-open descriptor.
+#[cfg(target_os = "linux")]
+pub fn sync_filesystem(directory: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     crate::publication_fault::before("durability.stage-filesystem-sync")?;
     // SAFETY: the directory owns the descriptor, which lives through the call.
-    let result = unsafe { libc::syncfs(directory.file().as_raw_fd()) };
+    let result = unsafe { libc::syncfs(directory.as_raw_fd()) };
     if result == 0 {
         Ok(())
     } else {
@@ -72,7 +78,7 @@ pub(crate) fn sync_staged_handle(directory: &crate::directory_fs::Directory) -> 
     // device-cache flush once. A regular file on the stage can issue that flush.
     let mut flush = None;
     directory.walk(0, |_, entry| {
-        let file = entry.sync()?;
+        let file = entry.sync(None)?;
         if flush.is_none() {
             flush = file;
         }
@@ -92,7 +98,24 @@ pub(crate) fn sync_staged_handle(_directory: &crate::directory_fs::Directory) ->
     ))
 }
 
-// A stage holds store files, not materialized source trees. Actual packed-store
+/// Sync the data and directory entries of a quiesced, held checkout tree. On
+/// Darwin symlinks are persisted by syncing their parent without following them.
+/// The caller provides the terminal volume flush after the enclosing rename.
+#[tracing::instrument(level = "debug", skip_all)]
+pub fn sync_staged_checkout(directory: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return sync_filesystem(directory);
+    #[cfg(target_os = "macos")]
+    return Directory(directory.try_clone()?)
+        .walk_checkout(|_, entry, device| entry.sync(Some(device)).map(|_| ()));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = directory;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+// Store stages hold store files, not materialized source trees. Actual packed-store
 // layouts need only a handful of levels. A fixed depth limit keeps descriptor
 // use independent of untrusted input while one stream per level and one shared
 // path keep both I/O and allocation linear on wide trees.
@@ -286,6 +309,30 @@ mod tests {
             }
         }
         Ok(count)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn checkout_staging_syncs_each_regular_leaf_and_directory_without_following_links() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        fs::create_dir(&child).unwrap();
+        const FILES: usize = 256;
+        for i in 0..FILES {
+            fs::write(child.join(i.to_string()), b"payload").unwrap();
+        }
+        symlink("not-present", child.join("link")).unwrap();
+        let root = Directory::open(temp.path()).unwrap();
+        let (synced, sites) =
+            crate::publication_fault::capture(None, || sync_staged_checkout(root.file()));
+        synced.unwrap();
+        assert_eq!(sites.len(), FILES + 2);
+        assert!(sites.iter().all(|site| *site == "durability.fsync"));
+        assert_eq!(
+            fs::read_link(child.join("link")).unwrap(),
+            Path::new("not-present")
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

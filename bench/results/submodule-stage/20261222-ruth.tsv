@@ -1,0 +1,3 @@
+layout	filesystem	os	hardware	files	file_bytes	batched_write_and_sync_seconds	per_file_write_and_flush_seconds	calibration_cycles	changed_write_fsync_mean_us	changed_write_f_fullfsync_mean_us
+apfs-default-internal	/dev/disk3s5	macOS 27.0 26A425	Mac18,5 arm64	4096	4096	0.205984	14.724686	1000	12.178375	3119.626250
+apfs-case-sensitive-sparse-image	/dev/disk10s1	macOS 27.0 26A425	Mac18,5 arm64	4096	4096	0.445845	72.039408	1000	58.308375	17436.106792

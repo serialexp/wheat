@@ -60,6 +60,8 @@ mod snapshot_export;
 mod state_scan;
 mod status_scale;
 mod structure_gc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod submodule_stage;
 mod transition_validate;
 mod workspace;
 
@@ -112,6 +114,8 @@ pub const CASES: &[&str] = &[
     import_finalize::NAME,
     import_lfs::NAME,
     materialize_wide::NAME,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    submodule_stage::NAME,
     publish_contention::NAME,
     remote_latency::NAME,
     head_receipts::NAME,
@@ -293,6 +297,8 @@ pub fn run_case(
         import_finalize::NAME => import_finalize::run(&context),
         import_lfs::NAME => import_lfs::run(&context),
         materialize_wide::NAME => materialize_wide::run(&context),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        submodule_stage::NAME => submodule_stage::run(&context),
         publish_contention::NAME => publish_contention::run(&context),
         remote_latency::NAME => remote_latency::run(&context),
         head_receipts::NAME => head_receipts::run(&context),

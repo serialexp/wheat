@@ -72,8 +72,16 @@ check. Five classes are documentable limits and one is not applicable.
 | D1, D2, D5, D8 | First workspace and owned store root enclosing links (N01/N02) | Red `f1f0f1facb28`; 26/26 in Linux `81d3ad0ffda9` and both APFS layouts `808bd1d3f35c`. Held same-volume walk covers visible but previously unsynced setup links; separately placed workspace and store retain independent witnesses. |
 | D1, D2, D5, D6, D8 | Loose-content leaf and successful packed batch settlement (A28/N18 and part of A45) | Red `3fa97198aab1`; 36/36 in Linux `0fb091112b53` and each APFS layout `5b06a86af069`. Failed terminal seal leaves pending rows; same-boot adoption flushes once, and reopen reconciles them. EEXIST race, manifest dependencies, failed/removal settlement volume proof and D7 remain open. |
 | D2, D5, D6, D8 | Packed loose reconciliation and retirement (A46/N48/N49) | Wrong-volume regression red on APFS; green 9/9 per APFS layout and Linux `f486b9ce53e2`. Root, kind root and every visited shard must match the held lock witness before pending rows are settled. This is the post-namespace boundary, not D7’s pre-mutation SQLite commit. |
-
 | D1, D2, D5, D8 | Local and global config replacement (A12/A13/N04) | The CLI promises durable atomic replacement in both scopes, including same-volume enclosing links at the global path. Post-rename sync errors can leave the new bytes visible; direct editor writes are outside the guarantee. Linux `ae73e97f2363` regression passes; APFS `c325548b8d2b` passed 7/7 on each layout. |
+| D1–D6, D8, N4 | Journalled submodule checkout (A23/N15) | Red `a4d8c0e3245f`; 71/71 on Linux `b1fa0587bc79` and both APFS layouts `736c2e3d4d7b`, then final narrow APFS `80cbea320816` 14/14 each with return/error cuts, process exit, native checked order and byte preservation. `Current` without an intent inspects Git HEAD only, not worktree bytes or durability. A real foreign mount and aggregate replay remain open. |
+
+The optimized [submodule staging probe](../bench/results/submodule-stage/20261222-ruth.tsv)
+compares **fresh writes** on both sides: 4,096 × 4 KiB on internal APFS took
+0.206 s batched vs 14.725 s with one extra full flush immediately after each item.
+The 1,000-cycle changed-write calibration on internal APFS averaged 12.178 µs
+with plain `fsync` and 3,119.626 µs with successful `F_FULLFSYNC`. The sparse
+case-sensitive image is not independent hardware and its slower costs are
+recorded separately. Do not use the earlier clean-file timing as an estimate.
 
 ## Evidence required to close the gate
 

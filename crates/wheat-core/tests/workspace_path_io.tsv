@@ -130,6 +130,13 @@ wheat-bench/src/quick/large_file_git.rs	run	fs::create_dir_all(&remote)
 wheat-bench/src/quick/materialize_wide.rs	build_git_history	fs::create_dir_all(root)
 wheat-bench/src/quick/materialize_wide.rs	write_files	fs::create_dir_all(path.parent().expect("files live in a directory"))
 wheat-bench/src/quick/materialize_wide.rs	write_files	fs::write(&path, file_contents(index, version))
+# Provision and inspect only the benchmark’s private synthetic staging fixture.
+wheat-bench/src/submodule_stage_fixture.rs	measure	File::open(scratch)
+wheat-bench/src/submodule_stage_fixture.rs	measure	File::create_new(scratch.join("witness"))
+wheat-bench/src/submodule_stage_fixture.rs	measure	File::open(&tree)
+wheat-bench/src/submodule_stage_fixture.rs	write_fixture	fs::create_dir(path)
+wheat-bench/src/submodule_stage_fixture.rs	write_fixture	fs::create_dir(path)
+wheat-bench/src/submodule_stage_fixture.rs	write_fixture	File::create_new(path)
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
 wheat-bench/src/quick/mirror.rs	measure	std::fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
@@ -230,8 +237,6 @@ wheat-client/src/local.rs	storage_path	root.join(".wheat/repository.yaml").exist
 wheat-client/src/materialization.rs	open_progress_with	file.metadata()?.is_file()
 wheat-client/src/materialization.rs	open_progress_with	file.metadata()
 wheat-client/src/materialization.rs	read_progress	progress.metadata()
-wheat-client/src/materialization.rs	read_journal	file.metadata()?.is_file()
-wheat-client/src/materialization.rs	read_journal	file.metadata()
 wheat-client/src/materialization.rs	cleanup_orphan_transactions	progress.metadata()
 wheat-client/src/materialization.rs	cleanup_orphan_transactions	progress.metadata()
 # Integration-test fault injection compiled into the CLI: pause/reached sentinel is explicitly supplied in the process environment, not a workspace location.
@@ -364,6 +369,9 @@ wheat-client/src/submodules.rs	stage_and_publish	checkout.metadata()
 wheat-client/src/submodules.rs	directory_matches	directory.metadata()
 wheat-client/src/submodules.rs	publish	directory.metadata()
 wheat-client/src/submodules.rs	publish	checkout.metadata()
+# Inspect only already-held checkout and parent descriptors, not paths.
+wheat-client/src/submodules/publication.rs	recover_publication	parent.metadata()
+wheat-client/src/submodules/publication.rs	recover_publication	checkout.metadata()
 # Compare the canonical destination root itself with existing workspace roots for identity at the clone boundary.
 wheat-client/src/workspace_clone.rs	clone_local	workspace_root.canonicalize()
 # Distinguish an explicit source argument from a network selector before opening a repository.
@@ -514,6 +522,13 @@ wheat-store/src/packed/segment.rs	SegmentReader::open	file.metadata()
 wheat-store/src/packed/segment.rs	claimed_object_count	file.metadata()
 wheat-store/src/packed/store.rs	SelectedContentGeneration::stamps	file.metadata()
 wheat-store/src/packed/store.rs	SelectedContentGeneration::validate	file.metadata()
+# Descriptor: inspect the held regular witness and directories, never their paths.
+wheat-store/src/publication_barrier.rs	PublicationBarrier::new	witness.metadata()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::new	metadata.is_file()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::inspect_directory	directory.metadata()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::inspect_directory	metadata.is_dir()
+# Private scratch: create-new diagnostic file only in the test fixture's selected trace directory.
+wheat-store/src/publication_record.rs	enabled::trace	OpenOptions::new() .create_new(true) .write(true) .open(path)
 # Private scratch: prepare a UUID head payload directory inside the unpublished held stage.
 wheat-store/src/repositories_directory.rs	RepositoriesDirectory::create_empty	fs::create_dir_all(stage.head_directory(location.repository))
 # Standalone read: enumerate heads and files in the caller-selected network, quiesced for export; not packed recovery or cleanup authority.

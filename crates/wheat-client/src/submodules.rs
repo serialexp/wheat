@@ -20,6 +20,9 @@ use wheat_git::submodule::{
 };
 use wheat_store::MerkleTreeStore;
 
+mod publication;
+pub(crate) use publication::{PublicationIntent, recover_publication};
+
 use crate::{
     discovery::resolve_context,
     local::{open, runtime},
@@ -177,8 +180,16 @@ pub fn update(
         let outcome = match action {
             Action::Report(outcome) => outcome,
             Action::Clone { url, destination } => {
-                stage_and_publish(&context.root, &lock, &path, destination, &url, commit)
-                    .with_context(|| format!("check out submodule {path} from {url}"))?;
+                stage_and_publish(
+                    &context.root,
+                    &lock,
+                    &metadata,
+                    &path,
+                    destination,
+                    &url,
+                    commit,
+                )
+                .with_context(|| format!("check out submodule {path} from {url}"))?;
                 SubmoduleOutcome::CheckedOut { url }
             }
         };
@@ -272,13 +283,15 @@ fn is_empty(directory: &File) -> std::io::Result<bool> {
 fn stage_and_publish(
     workspace: &Path,
     lock: &WorkspaceLock,
+    metadata: &crate::workspace_metadata::WorkspaceMetadata,
     path: &str,
     destination: Destination,
     url: &str,
     commit: gix::ObjectId,
 ) -> Result<()> {
     let control = lock.control();
-    let stage_name = format!(".submodule-{}.tmp", uuid::Uuid::now_v7());
+    let id = uuid::Uuid::now_v7();
+    let stage_name = publication::stage_name(id);
     let stage = sys::make_owned_directory_at(control, OsStr::new(&stage_name), 0o700)?;
     let mut preserve = false;
     let result = (|| {
@@ -294,26 +307,25 @@ fn stage_and_publish(
             directory_matches(&stage, "checkout", &checkout_identity)?,
             "private checkout stage changed"
         );
-        publish(
+        publication::install(
+            workspace,
+            lock,
+            metadata,
+            id,
+            path,
+            commit,
             &stage,
             &checkout,
             &parent,
             name,
-            destination.empty.as_ref(),
-            &mut preserve,
-        )?;
-        sys::sync_directory(&parent)?;
-        verify_publication(
-            workspace,
-            lock,
-            path,
-            &destination.parent,
+            &destination,
             &checkout_identity,
+            &mut preserve,
         )
     })();
     if preserve {
         return result
-            .with_context(|| format!("retained displaced entry in .wheat/{stage_name}/checkout"));
+            .with_context(|| format!("retained pending submodule stage .wheat/{stage_name}"));
     }
     let cleanup = wheat_store::remove_staged_directory(control, OsStr::new(&stage_name), &stage);
     match (result, cleanup) {
@@ -394,6 +406,7 @@ fn publish(
     // Never recursively clean a displaced entry. Only rmdir the exact empty
     // directory planned; if the exchange caught a racing change, put it back.
     *preserve = true;
+    materialization::checkpoint("submodule-exchanged")?;
     let removed = verify_empty(stage, "checkout").and_then(|()| {
         sys::remove_directory_at(stage, "checkout")
             .context("displaced submodule directory is no longer empty")
