@@ -25,8 +25,7 @@ use crate::packed::segment::CONTENT_NAMESPACE;
 pub(crate) struct CollectionSources {
     authority: CatalogPhysicalAuthority,
     generation_before: u64,
-    root: PathBuf,
-    segments: PathBuf,
+    directory: Arc<PrivateDirectory>,
     sources: Vec<SealedSource>,
 }
 
@@ -105,8 +104,7 @@ impl PackedCatalog {
         Ok(CollectionSources {
             authority: self.physical_authority()?,
             generation_before: self.generation.unwrap_or(0),
-            root: self.root.clone(),
-            segments: self.segments.clone(),
+            directory: Arc::clone(&self.held_segments),
             sources: self.sealed_sources.clone(),
         })
     }
@@ -144,13 +142,9 @@ impl PackedCatalog {
                 hex(&replacement.id.0),
                 SEGMENT_SUFFIX
             );
-            let path = self.segments.join(&name);
-            replacement
+            let file = replacement
                 .file
-                .persist_noclobber(&path)
-                .map_err(|error| error.error)?;
-            let file = File::open(&path)?;
-            self.durability.sync_file(&file)?;
+                .install(OsStr::new(&name), self.durability, false)?;
             let reader = SegmentReader::open(file)?;
             if reader.id() != replacement.id {
                 return Err(CatalogError::Corrupt("replacement segment identity"));
@@ -170,7 +164,9 @@ impl PackedCatalog {
             });
             new_readers.insert(replacement.id.0, reader);
         }
-        self.durability.sync_directory(&self.segments)?;
+        if self.durability == Durability::Durable {
+            self.held_segments.sync()?;
+        }
         let snapshot = PhysicalCatalogSnapshot {
             generation: next_generation,
             segments: descriptors,
@@ -261,10 +257,10 @@ pub(crate) fn build_collection(
     let target = target_segment_bytes.clamp(1, MAX_SEGMENT_PAYLOAD_BYTES);
     let mut counts = CollectionCounts::default();
     let mut replacements = Vec::new();
-    let mut builder = SegmentBuilder::new(&sources.segments)?;
+    let mut builder = SegmentBuilder::in_catalog(Arc::clone(&sources.directory))?;
     let mut builder_is_empty = true;
     for source in &sources.sources {
-        let file = File::open(sources.root.join(&source.path))?;
+        let file = sources.directory.read_file(source.leaf())?;
         if file.metadata()?.len() != source.stored_length {
             return Err(CatalogError::Corrupt("authoritative source length"));
         }
@@ -320,7 +316,7 @@ pub(crate) fn build_collection(
                     .is_none_or(|bytes| bytes > target)
             {
                 replacements.push(builder.seal()?);
-                builder = SegmentBuilder::new(&sources.segments)?;
+                builder = SegmentBuilder::in_catalog(Arc::clone(&sources.directory))?;
             }
             builder.push_prepared(whole)?;
             builder_is_empty = false;

@@ -561,11 +561,9 @@ wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(sel
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	PackedCatalog::seal_active	segment_path.exists()
-wheat-store/src/packed/catalog.rs	PackedCatalog::seal_active	File::open(&segment_path)
-wheat-store/src/packed/catalog.rs	PackedCatalog::repack_structural	File::open(&path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	File::open(self.root.join(&source.path))
 # Metadata on an already-open handle or reader; does not resolve a path.
+wheat-store/src/packed/catalog.rs	PackedCatalog::seal_active	reader.metadata()
 wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 wheat-store/src/packed/catalog.rs	active_was_sealed	File::open(&path)
@@ -589,8 +587,6 @@ wheat-store/src/packed/catalog.rs	latest_catalog_head	metadata.is_file()
 wheat-store/src/packed/catalog.rs	recover_repack_intent	reader.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
 # Pack collection payloads and scratch in an already-opened packed-store context.
-wheat-store/src/packed/collect.rs	PackedCatalog::publish_collection	File::open(&path)
-wheat-store/src/packed/collect.rs	build_collection	File::open(sources.root.join(&source.path))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/collect.rs	build_collection	file.metadata()
 # Read-only immutable generation manifest/pack payloads under the selected and pinned generation.

@@ -18,7 +18,6 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing::debug_span;
 use wheat_core::{
@@ -294,7 +293,6 @@ impl<'a> ValidatedContentGeneration<'a> {
 /// A process-exclusive writer/read facade over a packed-store root.
 pub(crate) struct PackedCatalog {
     root: PathBuf,
-    segments: PathBuf,
     catalogs: PathBuf,
     held_catalogs: PrivateDirectory,
     held_segments: Arc<PrivateDirectory>,
@@ -610,6 +608,35 @@ mod session_tests {
         remove_unreachable_catalogs(&catalogs, None, Durability::Durable).unwrap();
         assert!(!displaced.join(&name).exists());
         assert!(path.join(&name).is_file());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sealing_and_abandoned_staging_use_the_held_segments_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut catalog = PackedCatalog::open(scratch.path(), Durability::Durable).unwrap();
+        let payload = wheat_core::VerifiedContent::new(b"held segment".as_slice());
+        catalog
+            .put_records(&[CheckedRecord::content(payload)])
+            .unwrap();
+        let segments = scratch.path().join(SEGMENTS_DIRECTORY);
+        let abandoned = SegmentBuilder::in_catalog(Arc::clone(&catalog.held_segments)).unwrap();
+        let displaced = scratch.path().join("original");
+        fs::rename(&segments, &displaced).unwrap();
+        fs::create_dir(&segments).unwrap();
+        let temp = fs::read_dir(&displaced)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        fs::write(segments.join(&temp), b"replacement").unwrap();
+        drop(abandoned);
+        assert!(!displaced.join(&temp).exists());
+        catalog.seal_active().unwrap();
+        assert_eq!(fs::read_dir(displaced).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&segments).unwrap().count(), 1);
+        assert_eq!(fs::read(segments.join(temp)).unwrap(), b"replacement");
     }
 
     #[test]
@@ -1032,7 +1059,6 @@ impl PackedCatalog {
         let sealed_bytes = stored_length_sum(&sealed_sources)?;
         let mut catalog = Self {
             root,
-            segments,
             catalogs,
             held_catalogs,
             held_segments: Arc::new(held_segments),
@@ -1952,23 +1978,18 @@ impl PackedCatalog {
         let sealed = self.rebuild_active_as_block_compressed()?;
 
         let segment_name = format!("{}-0-{}{}", generation, hex(&sealed.id.0), SEGMENT_SUFFIX);
-        let segment_path = self.segments.join(&segment_name);
-        if !segment_path.exists() {
-            let mut temporary = NamedTempFile::new_in(&self.segments)?;
-            let mut source = sealed
-                .file
-                .reopen()
-                .map_err(|e| CatalogError::Segment(SegmentError::Io(e)))?;
-            io::copy(&mut source, &mut temporary)?;
-            self.durability.sync_file(temporary.as_file())?;
-            if let Err(error) = temporary.persist_noclobber(&segment_path)
-                && error.error.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Err(error.error.into());
-            }
+        let file = sealed
+            .file
+            .install(OsStr::new(&segment_name), self.durability, true)?;
+        let reader = SegmentReader::open(file)?;
+        if reader.id() != sealed.id
+            || reader.metadata().total_length != sealed.metadata.total_length
+        {
+            return Err(CatalogError::Corrupt("sealed segment identity"));
         }
-        let reader = SegmentReader::open(File::open(&segment_path)?)?;
-        self.durability.sync_directory(&self.segments)?;
+        if self.durability == Durability::Durable {
+            self.held_segments.sync()?;
+        }
 
         let superseded = self.generation.zip(self.head);
         let digest =
@@ -2039,7 +2060,7 @@ impl PackedCatalog {
     /// `SegmentBuilder`, which applies block compression to small records.
     fn rebuild_active_as_block_compressed(&mut self) -> Result<SealedSegment, CatalogError> {
         let entries = self.active.entries().to_vec();
-        let mut builder = SegmentBuilder::new(&self.segments)?;
+        let mut builder = SegmentBuilder::in_catalog(Arc::clone(&self.held_segments))?;
         for entry in &entries {
             let (_, payload) = self
                 .active
@@ -2357,7 +2378,7 @@ impl PackedCatalog {
         let mut max_resident_bodies = 0u64;
         let mut delta_records = 0u64;
         let mut max_delta_depth = 0u8;
-        let mut builder = SegmentBuilder::new(&self.segments)?;
+        let mut builder = SegmentBuilder::in_catalog(Arc::clone(&self.held_segments))?;
         let mut builder_is_empty = true;
         // The previously written record's body, kept only when a planned
         // delta uses it as a base. In base-first layout that delta usually
@@ -2411,7 +2432,7 @@ impl PackedCatalog {
                 // The chain is cut here: this record's base stays behind in
                 // the sealed segment, so it starts the next one whole.
                 replacements.push(builder.seal()?);
-                builder = SegmentBuilder::new(&self.segments)?;
+                builder = SegmentBuilder::in_catalog(Arc::clone(&self.held_segments))?;
                 delta = None;
             }
             match delta {
@@ -2472,13 +2493,9 @@ impl PackedCatalog {
                 hex(&replacement.id.0),
                 SEGMENT_SUFFIX
             );
-            let path = self.segments.join(&name);
-            replacement
+            let file = replacement
                 .file
-                .persist_noclobber(&path)
-                .map_err(|error| error.error)?;
-            let file = File::open(&path)?;
-            self.durability.sync_file(&file)?;
+                .install(OsStr::new(&name), self.durability, false)?;
             let reader = SegmentReader::open(file)?;
             if reader.id() != replacement.id {
                 return Err(CatalogError::Corrupt("replacement segment identity"));
@@ -2501,7 +2518,9 @@ impl PackedCatalog {
             });
             new_readers.insert(replacement.id.0, reader);
         }
-        self.durability.sync_directory(&self.segments)?;
+        if self.durability == Durability::Durable {
+            self.held_segments.sync()?;
+        }
         let snapshot = PhysicalCatalogSnapshot {
             generation: next_generation,
             segments: descriptors,
@@ -2685,7 +2704,6 @@ impl PackedCatalog {
         self.finalize_bulk()?;
         let Self {
             root,
-            segments,
             catalogs,
             held_catalogs: _,
             held_segments: _,
@@ -2745,7 +2763,6 @@ impl PackedCatalog {
         drop(active);
         drop(_lock);
         drop(catalogs);
-        drop(segments);
         drop(root);
         closed
     }
@@ -3766,35 +3783,41 @@ fn with_catalog_temporary(
     durability: Durability,
     consume: impl FnOnce(&OsStr) -> Result<(), CatalogError>,
 ) -> Result<(), CatalogError> {
-    // Keep the crash-recovery naming convention. A collision is not ours to
-    // delete, including when recovery has not run yet during initial open.
+    let (name, mut file) = reserve_catalog_temporary(root)?;
+    let temporary = temporary_leaf(&name);
+    let result = (|| {
+        file.write_all(bytes)?;
+        durability.sync_file(&file)?;
+        drop(file);
+        consume(temporary)
+    })();
+    if result.is_err() {
+        let _ = root.unlink(temporary);
+    }
+    result
+}
+
+pub(super) fn temporary_leaf(name: &[u8; 10]) -> &OsStr {
+    OsStr::new(std::str::from_utf8(name).expect("ASCII temporary name"))
+}
+
+pub(super) fn reserve_catalog_temporary(root: &PrivateDirectory) -> io::Result<([u8; 10], File)> {
+    // Use the crash-recovery naming convention. A collision is not ours to delete.
     for _ in 0..16 {
         let mut random = uuid::Uuid::encode_buffer();
         let random = uuid::Uuid::new_v4().simple().encode_lower(&mut random);
-        let mut temporary = *b".tmp000000";
-        temporary[4..].copy_from_slice(&random.as_bytes()[..6]);
-        let temporary = OsStr::new(std::str::from_utf8(&temporary).expect("ASCII temporary name"));
-        let mut file = match root.create_file(temporary) {
-            Ok(file) => file,
+        let mut name = *b".tmp000000";
+        name[4..].copy_from_slice(&random.as_bytes()[..6]);
+        match root.create_read_write(temporary_leaf(&name)) {
+            Ok(file) => return Ok((name, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let result = (|| {
-            file.write_all(bytes)?;
-            durability.sync_file(&file)?;
-            drop(file);
-            consume(temporary)
-        })();
-        if result.is_err() {
-            let _ = root.unlink(temporary);
+            Err(error) => return Err(error),
         }
-        return result;
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "could not reserve a catalog control temporary",
-    )
-    .into())
+        "could not reserve a catalog temporary",
+    ))
 }
 
 fn remove_durable_file(

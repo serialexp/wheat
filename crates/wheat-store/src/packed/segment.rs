@@ -7,8 +7,10 @@
 use std::path::Path;
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    sync::Arc,
 };
 
 use tempfile::NamedTempFile;
@@ -26,7 +28,7 @@ use wheat_core::{
 };
 
 use crate::codec::{self, Codec, PhysicalPayload};
-use crate::delta;
+use crate::{Durability, delta, directory_fs::PrivateDirectory};
 use crate::{ObjectKind, ObjectStoreError};
 
 const _: () = assert!(
@@ -161,9 +163,79 @@ pub(crate) struct SegmentMetadata {
 
 #[derive(Debug)]
 pub(crate) struct SealedSegment {
-    pub file: NamedTempFile,
+    pub file: SegmentTemporary,
     pub id: SegmentId,
     pub metadata: SegmentMetadata,
+}
+
+#[derive(Debug)]
+pub(crate) enum SegmentTemporary {
+    Scratch(NamedTempFile),
+    Held(HeldTemporary),
+}
+
+#[derive(Debug)]
+pub(crate) struct HeldTemporary {
+    directory: Arc<PrivateDirectory>,
+    name: [u8; 10],
+    file: File,
+}
+
+impl Drop for HeldTemporary {
+    fn drop(&mut self) {
+        if self.name[0] != 0 {
+            let _ = self
+                .directory
+                .unlink(super::catalog::temporary_leaf(&self.name));
+        }
+    }
+}
+
+impl SegmentTemporary {
+    fn as_file_mut(&mut self) -> &mut File {
+        match self {
+            Self::Scratch(file) => file.as_file_mut(),
+            Self::Held(held) => &mut held.file,
+        }
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<File> {
+        match self {
+            Self::Scratch(file) => file.reopen(),
+            Self::Held(held) => held
+                .directory
+                .read_file(super::catalog::temporary_leaf(&held.name)),
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn persist(self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self {
+            Self::Scratch(file) => file.persist(path).map(|_| ()).map_err(|e| e.error),
+            Self::Held(_) => unreachable!("catalog stages install relative to their directory"),
+        }
+    }
+
+    pub(super) fn install(
+        self,
+        name: &OsStr,
+        durability: Durability,
+        retry: bool,
+    ) -> io::Result<File> {
+        let Self::Held(mut held) = self else {
+            unreachable!("packed publication requires a held temporary");
+        };
+        durability.sync_file(&held.file)?;
+        match held
+            .directory
+            .install(super::catalog::temporary_leaf(&held.name), name)
+        {
+            Ok(()) => held.name[0] = 0,
+            Err(error) if retry && error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        held.directory.read_file(name)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -336,7 +408,7 @@ struct PendingBlockRecord {
 /// (codec 2 or 3) are always standalone and must name a metadata record
 /// already pushed to this builder.
 pub(crate) struct SegmentBuilder {
-    file: NamedTempFile,
+    file: SegmentTemporary,
     entries: Vec<SegmentIndexEntry>,
     payload_bytes: u64,
     io_buffer: Vec<u8>,
@@ -350,10 +422,22 @@ pub(crate) struct SegmentBuilder {
 
 impl SegmentBuilder {
     pub(crate) fn new(directory: impl AsRef<Path>) -> Result<Self, SegmentError> {
-        let mut file = NamedTempFile::new_in(directory)?;
+        Self::from_temporary(SegmentTemporary::Scratch(NamedTempFile::new_in(directory)?))
+    }
+
+    pub(super) fn in_catalog(directory: Arc<PrivateDirectory>) -> Result<Self, SegmentError> {
+        let (name, file) = super::catalog::reserve_catalog_temporary(&directory)?;
+        Self::from_temporary(SegmentTemporary::Held(HeldTemporary {
+            directory,
+            name,
+            file,
+        }))
+    }
+
+    fn from_temporary(mut file: SegmentTemporary) -> Result<Self, SegmentError> {
         let prefix = encode_segment_prefix()?;
         debug_assert_eq!(prefix.len(), SEGMENT_PREFIX_ENCODED_SIZE);
-        file.write_all(&prefix)?;
+        file.as_file_mut().write_all(&prefix)?;
         Ok(Self {
             file,
             entries: Vec::new(),
@@ -452,7 +536,7 @@ impl SegmentBuilder {
             return Err(SegmentError::TooLarge);
         }
         let offset = PREFIX_LEN + self.payload_bytes;
-        self.file.write_all(&physical.bytes)?;
+        self.file.as_file_mut().write_all(&physical.bytes)?;
         self.payload_bytes += stored_length;
         self.entries.push(SegmentIndexEntry {
             namespace: record.namespace,
@@ -507,7 +591,7 @@ impl SegmentBuilder {
 
         // Write compressed block.
         let block_offset = PREFIX_LEN + self.payload_bytes;
-        self.file.write_all(&compressed)?;
+        self.file.as_file_mut().write_all(&compressed)?;
         self.payload_bytes += stored_length;
 
         // Emit one SegmentIndexEntry per record. All share the same
@@ -542,7 +626,7 @@ impl SegmentBuilder {
             index_start,
             &mut self.io_buffer,
         )?;
-        self.file.flush()?;
+        self.file.as_file_mut().flush()?;
 
         Ok(SealedSegment {
             file: self.file,
