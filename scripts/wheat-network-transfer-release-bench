@@ -122,7 +122,7 @@ def sample(child, log, transfer_root, action):
     def stage_paths():
         if action == "export":
             return transfer_root.glob("*.wheat-stage-*")
-        return (transfer_root / "output/imports").glob("*/*.wheat-stage-*")
+        return (transfer_root / "output/.wheat-imports").glob("*/.*.wheat-stage-*.tmp")
 
     next_tree = 0
     with log.open("rb") as event:

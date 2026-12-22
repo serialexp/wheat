@@ -51,9 +51,9 @@ int main(int argc, char **argv) {
     char stage[PATH_MAX];
     if (importing) {
         layout(output);
-        snprintf(path, sizeof path, "%s/imports", output); make_dir(path);
-        snprintf(path, sizeof path, "%s/imports/id", output); make_dir(path);
-        snprintf(stage, sizeof stage, "%s/imports/id/.probe.wheat-stage-1", output);
+        snprintf(path, sizeof path, "%s/.wheat-imports", output); make_dir(path);
+        snprintf(path, sizeof path, "%s/.wheat-imports/id", output); make_dir(path);
+        snprintf(stage, sizeof stage, "%s/.wheat-imports/id/.probe.wheat-stage-1.tmp", output);
     } else {
         snprintf(stage, sizeof stage, "%s.wheat-stage-1", output);
     }
