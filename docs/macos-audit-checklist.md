@@ -102,9 +102,18 @@ reset or unlink. Leave D7 and the publication gate open.
   a descriptor from SQLite's private `unixFile` layout or open a second DB fd.
   Each strict open has a cooperatively held parent and a stable **different**
   regular-file witness on the same volume. Track exact DB and sidecar names
-  through the lifetime of that connection, including last close. Refuse
-  unsupported paths, modes or ambiguous ownership; reopening a user-supplied
-  pathname is not authority. Linux and ordinary cache VFS behavior stay unchanged.
+  through the lifetime of that connection, including partial opens and final
+  delegated `xClose`. Use `sqlite3_database_file_object` on the original WAL or
+  main-journal `xOpen` name to find its owning main file. `xDelete` receives a
+  different kind of name: consult the exact live registration for an owned
+  DB/sidecar; never call that helper on the `xDelete` argument. Keep the holder
+  shared across open/sidecar/close, with exactly-once delegation and cleanup
+  even when a partially initialized base file requires `xClose`. Refuse
+  unsupported/mixed strict and deferred opens, modes or ambiguous ownership;
+  reopening a user-supplied pathname is not authority. Do not unwind panic
+  across any C callback: map recoverable callback failures to status and latch
+  poison; a panic in a callback with no status result fails closed. Linux and
+  ordinary cache VFS behavior stay unchanged.
 - [ ] **Checked `xSync`.** For a strict database, WAL or persistent journal
   `xSync`, delegate the ordinary data sync first (`SQLITE_SYNC_NORMAL` and
   preserve `SQLITE_SYNC_DATAONLY` where SQLite requested it). Then perform a
@@ -113,16 +122,35 @@ reset or unlink. Leave D7 and the publication gate open.
   the held regular witness. Do not rely on the base VFS's optional directory
   sync or fall back from a failed full flush. Apple's [XNU `fcntl(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
   says this drains the device queue and covers earlier data fsynced on the same
-  device, not dirty host buffers for unrelated fds. Return a SQLite I/O error
-  identifying file sync vs directory sync; do not report success from unwind or
-  panic across the C boundary. Also check a durability-relevant `xDelete`
-  directory sync on the held parent, or explicitly show ordering makes that
-  delete repeatable. SQLite must not see acknowledged database `xSync` before
-  the full barrier, so its subsequent checkpoint/WAL reset relies on the right
-  order. A failed strict hook latches the connection unusable for durable
-  writes/claims until rollback/close and re-open/re-authentication; close must
-  retain the witness through SQLite cleanup and must not silently checkpoint
-  past a failed barrier. Define and test last-close behavior explicitly.
+  device, not dirty host buffers for unrelated fds. Return the corresponding
+  SQLite extended I/O status (`IOERR_FSYNC`, `IOERR_DIR_FSYNC`, or the base
+  result). Check authority-bearing rollback-journal `xDelete` during first WAL
+  transition: use its tracked parent, propagate delete and directory errors,
+  and preserve base `IOERR_DELETE_NOENT` semantics (never reinterpret a sync
+  error as absence). After a checked checkpoint, SQLite's WAL/SHM cleanup is
+  repeatable; no manual removal on error. Where a pathname deletion is used
+  as an authority boundary, finish the held-parent/device barrier before
+  acknowledgement and retain failure in the shared latch if SQLite ignores its
+  status. Verify `PRAGMA journal_mode=WAL` actually returns `wal`.
+- [ ] **Checked checkpoint and close.** The bundled 3.46.0 automatic WAL hook
+  ignores checkpoint status; pager last close drops `sqlite3WalClose` status
+  and WAL close ignores delete status. Recheck these call paths in the pinned
+  upgrade. Disable autocheckpoint and close checkpoint on *every* strict handle
+  (`wal_autocheckpoint=0`, `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, checked), and
+  preserve WAL at close. Use explicit checked checkpoints at bounded frame
+  thresholds under the DB's write/checkpoint guard: count partial `PASSIVE`
+  results, retry at a reader gap, and at the high-water budget use a bounded
+  blocking `FULL` checkpoint or refuse more writes if still busy. Bound an
+  individual transaction separately; no unbounded busy loop. SQLite must not
+  see successful database `xSync` before the full barrier, before WAL frames
+  can be reset/reused. Latch first error **database-wide** across both locator
+  handles and `AppendJob`, including any error SQLite suppresses. Consult the
+  latch before publishing any commit, exact receipt or checkpoint result.
+  `BUSY` without I/O failure is backpressure, not corruption. A poisoned DB
+  refuses durable work and receipt claims; roll back if still in a transaction,
+  close with the parent, witness and WAL retained, reopen and authenticate the
+  observed commit/pending/rollover state. A possibly committed intent is never
+  treated as absent just because its API reported an error.
 - [ ] **Policy and reconstruction.** Import journal durable WAL connections
   use the shim; schedule/prepare/promotion/rollover already operate in bounded
   transactions. Prepared hints and discovery can be reconstructed from pinned
@@ -138,24 +166,39 @@ reset or unlink. Leave D7 and the publication gate open.
   row can hide an unrecorded admission/deletion. Until a tested reconstruction
   protocol covers that case, pending adds/removals require strict batched
   transactions, and both connections that can checkpoint or close their common
-  WAL must participate. Keep NORMAL for ordinary derived locator commits and
-  do not add a flush per SQL row. Other disposable indexes remain stock.
+  WAL must participate. `open_locator` may rebuild only on positively diagnosed
+  rebuildable corruption, with a tested proof pending rows can be recovered;
+  transient VFS errors, barrier failure, `BUSY` and uncertain recovery must
+  preserve the DB, WAL and unclean markers. Preserve import identity, mappings
+  and rollover on recovery errors. Keep NORMAL for ordinary derived locator
+  commits and do not add a flush per SQL row. Other disposable indexes remain
+  stock. Bump the bundled engine first: SQLite's [WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug)
+  is in 3.51.3 and newer; use `rusqlite` 0.44/`libsqlite3-sys` 0.41 whose
+  downloaded bundled source identifies SQLite 3.55.0, in a separate commit.
   Content-GC marks have no WAL: unfinished files are disposable, finished
   marker relies on a separate prior payload barrier, then a held-file and
   enclosing namespace barrier before finish/observed admission. A caller can
   re-mark from the original head set; a missing or unfinished file is refused
-  by both open and merge. Do not require strict VFS on the unsynced mark loop.
+  by both open and merge. Validate the same attached SQLite snapshot that
+  supplies merged rows; a held input/parent check binds the VFS handoff. Do not
+  require strict VFS on the unsynced mark loop.
 - [ ] **Cost and evidence.** Internal APFS calibration is about 3.12 ms for a
   full flush of newly dirtied data; budget by VFS syncs per authoritative
   transaction or checkpoint, not SQL rows. Measure real frame and xSync counts
-  and before/after native cost (including first WAL creation, passive/automatic
-  checkpoint and last close) on both APFS layouts. Inject returned errors at
-  base file sync, explicit directory sync and terminal device sync for main DB
-  and WAL, and at their checkpoint/order edges; inject a second failure during
-  retry/close. Assert no protected namespace mutation, WAL reset past a failed
-  database sync, false unchanged receipt, or premature acknowledgement.
-  Verify reopened state, WAL creation/reset/reuse and stable mode across fault
-  recovery. Capture native target identity, flags, sync results and ordering;
+  and before/after native cost on both APFS layouts. Count current durable
+  blob-content autocommits (`tree_diff.rs`, `journal.rs`); batch reconstructible
+  hints with their enclosing prepare/discovery transaction or justify the
+  measured residual rather than paying a strict flush per hint. Include first
+  and recreated WAL, partial/passive and busy/full checkpoints, and last-close
+  teardown. Inject returned errors at base file sync, explicit directory sync
+  and terminal device sync for main DB and WAL, and at their checkpoint/order
+  edges; inject suppressed errors and a second failure during reopen/close.
+  Assert no protected namespace mutation, WAL reset past a failed database
+  sync, false unchanged/exact receipt, or premature acknowledgement. Verify
+  reopened state, WAL creation/reset/reuse, mixed strict/deferred refusal and
+  stable mode; two locator connections must share poison, but normal lock and
+  descriptor lifetimes must stay governed by SQLite. Capture native target
+  identity, flags, sync results and ordering, and report representative throughput;
   a trace of a requested pragma or a successful `fcntl` is not a hardware
   power-cut test. Keep reconstruction/source-guard and bounded-work regressions
   for ordinary paths. Review this proposal before implementing the adapter.
