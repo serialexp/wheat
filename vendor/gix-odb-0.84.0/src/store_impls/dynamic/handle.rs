@@ -213,6 +213,7 @@ impl super::Store {
     pub(crate) fn remove_handle(&self, mode: Mode) {
         match mode {
             Mode::KeepDeletedPacksAvailable => {
+                crate::gothab_seam::count_lock();
                 let _lock = self.write.lock();
                 self.num_handles_stable.fetch_sub(1, Ordering::SeqCst)
             }
@@ -221,6 +222,7 @@ impl super::Store {
     }
     pub(crate) fn upgrade_handle(&self, mode: Mode) -> Mode {
         if let Mode::DeletedPacksAreInaccessible = mode {
+            crate::gothab_seam::count_lock();
             let _lock = self.write.lock();
             self.num_handles_stable.fetch_add(1, Ordering::SeqCst);
             self.num_handles_unstable.fetch_sub(1, Ordering::SeqCst);

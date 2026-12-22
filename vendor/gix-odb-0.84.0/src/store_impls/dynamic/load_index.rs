@@ -1,8 +1,12 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsStr,
+    ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -26,12 +30,12 @@ mod error {
     #[derive(thiserror::Error, Debug)]
     #[expect(missing_docs)]
     pub enum Error {
+        #[error("pack inventory incomplete: a pack lacks a usable index")]
+        UnindexedPack,
         #[error("The objects directory at '{0}' is not an accessible directory")]
         Inaccessible(PathBuf),
         #[error("Could not inspect Git object database: {0}")]
         Io(#[from] std::io::Error),
-        #[error("Could not list Git pack directory '{path}': {source}")]
-        ReadPackDirectory { path: PathBuf, source: std::io::Error },
         #[error("Could not open Git pack index '{path}': {source}")]
         OpenIndex { path: PathBuf, source: std::io::Error },
         #[error(transparent)]
@@ -75,9 +79,21 @@ impl super::Store {
         Ok(snapshot)
     }
 
-    /// If `None` is returned, there is new indices and the caller should give up. This is a possibility even if it's allowed to refresh
-    /// as here might be no change to pick up.
-    pub(crate) fn load_one_index(
+    /// `None` means the caller exhausted a complete inventory.
+    pub(crate) fn load_one_index(&self, ctx: IndexCtx) -> Result<Option<Snapshot>, Error> {
+        // A concurrent repack may unlink a file after discovery. Only ENOENT
+        // earns a retry. Other failures must reach the initiating caller.
+        match self.load_one_index_once(ctx) {
+            Err(Error::Io(err) | Error::OpenIndex { source: err, .. })
+                if err.kind() == std::io::ErrorKind::NotFound => {
+                crate::gothab_seam::fire_before_index_rescan();
+                self.consolidate_with_disk_state(false, true, ctx.loose_compression)
+            }
+            result => result,
+        }
+    }
+
+    fn load_one_index_once(
         &self,
         IndexCtx {
             refresh_mode,
@@ -94,76 +110,126 @@ impl super::Store {
             );
         }
 
-        let changed = {
-            // A lookup through already-loaded indices does not take this lock. On
-            // a miss, serialize index loading against other loaders and refreshes
-            // so a failed load doesn't consume its slot or let a reader skip it.
-            let write = self.write.lock();
-            let index = self.index.load();
-            marker.generation != index.generation
-                || marker.state_id != index.state_id()
-                || self.load_next_index(&write, &index)?
-        };
-        if changed {
-            return Ok(Some(self.collect_snapshot()));
+        if index.is_incomplete() {
+            return self.consolidate_with_disk_state(false, true, loose_compression);
         }
-
-        match refresh_mode {
-            RefreshMode::Never => Ok(None),
-            RefreshMode::AfterAllIndicesLoaded => self.consolidate_with_disk_state(
-                false, /* needs init */
-                true,  /* load one new index */
-                loose_compression,
-            ),
+        if marker.generation != index.generation || marker.state_id != index.state_id() {
+            // We have a more recent state already, provide it.
+            Ok(Some(self.collect_snapshot()))
+        } else {
+            // always compare to the latest state
+            // Nothing changed in the meantime, try to load another index…
+            let unindexed = index.unindexed;
+            if self.load_next_index(index)? {
+                Ok(Some(self.collect_snapshot()))
+            } else if {
+                // Gothab: another thread may have finished loading an index between the comparison
+                // with the marker above and `load_next_index()` reading the state it compares to.
+                // Then nothing was left to load, yet the caller's snapshot is older than the store.
+                let current = self.index.load();
+                marker.generation != current.generation || marker.state_id != current.state_id()
+            } {
+                Ok(Some(self.collect_snapshot()))
+            } else {
+                // …and if that didn't yield anything new consider refreshing our disk state.
+                match refresh_mode {
+                    RefreshMode::Never if !unindexed => Ok(None),
+                    RefreshMode::Never | RefreshMode::AfterAllIndicesLoaded => self.consolidate_with_disk_state(
+                        false, /* needs init */
+                        true,  /* load one new index */
+                        loose_compression,
+                    ),
+                }
+            }
         }
     }
 
-    /// Load the next index, skipping indices that have disappeared and can be
-    /// reconciled by a refresh. Leave the cursor in place on other failures.
-    fn load_next_index(&self, _write: &parking_lot::MutexGuard<'_, ()>, index: &SlotMapIndex) -> Result<bool, Error> {
-        while let Some(&slot_index) = index.slot_indices.get(index.next_index_to_load.load(Ordering::Relaxed)) {
-            let slot = &self.files[slot_index];
-            let _lock = slot.write.lock();
-            let mut bundle = slot.files.load_full();
-            if bundle
-                .as_ref()
-                .as_ref()
-                .expect("current index refers to a populated slot")
-                .index_is_loaded()
-            {
-                index.next_index_to_load.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let files = Arc::make_mut(&mut bundle)
-                .as_mut()
-                .expect("current index refers to a populated slot");
-            let loaded = match files.load_index(self.object_hash, self.alloc_limit_bytes) {
-                Ok(()) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    #[cfg(test)]
-                    {
-                        let on_missing = self.after_missing_index.lock().take();
-                        if let Some(on_missing) = on_missing {
-                            on_missing();
+    /// load a new index (if not yet loaded), and return true if one was indeed loaded (leading to a `state_id()` change) of the current index.
+    /// Note that interacting with the slot-map is inherently racy and we have to deal with it, being conservative in what we even try to load
+    /// as our index might already be out-of-date as we try to use it to learn what's next.
+    // Gothab: upstream targets an older Rust; see GOTHAB-PATCHES.md.
+    #[allow(deprecated)]
+    fn load_next_index(&self, mut index: arc_swap::Guard<Arc<SlotMapIndex>>) -> Result<bool, Error> {
+        'retry_with_changed_index: loop {
+            let previous_state_id = index.state_id();
+            'retry_with_next_slot_index: loop {
+                // Gothab: counted as loading before the slot is taken, not after. Upstream counts
+                // after, so a thread that found no slot left could see nothing in flight while the
+                // thread holding the last slot had not started yet, and report its object missing.
+                let ongoing_operation = IncOnNewAndDecOnDrop::new(&index.num_indices_currently_being_loaded);
+                match index
+                    .next_index_to_load
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                        (current != index.slot_indices.len()).then_some(current + 1)
+                    }) {
+                    Ok(slot_map_index) => {
+                        // This slot-map index is in bounds and was only given to us.
+                        let _ongoing_operation = ongoing_operation;
+                        crate::gothab_seam::fire_index_slot_taken();
+                        let slot = &self.files[index.slot_indices[slot_map_index]];
+                        crate::gothab_seam::count_lock();
+                        let _lock = slot.write.lock();
+                        if slot.generation.load(Ordering::SeqCst) > index.generation {
+                            // There is a disk consolidation in progress which just overwrote a slot that could be disposed with some other
+                            // index, one we didn't intend to load.
+                            // Continue with the next slot index in the hope there is something else we can do…
+                            continue 'retry_with_next_slot_index;
+                        }
+                        let mut bundle = slot.files.load_full();
+                        let bundle_mut = Arc::make_mut(&mut bundle);
+                        if let Some(files) = bundle_mut.as_mut() {
+                            // these are always expected to be set, unless somebody raced us. We handle this later by retrying.
+                            if let Err(err) = files.load_index(self.object_hash, self.alloc_limit_bytes) {
+                                // Publish failure before releasing the in-flight guard. A
+                                // follower exhausting the cursor must never certify a miss.
+                                index.incomplete.store(true, Ordering::Release);
+                                crate::gothab_errors::report("index", &err);
+                                return Err(Error::OpenIndex { path: files.index_path().to_owned(), source: err });
+                            }
+                            slot.files.store(bundle);
+                            index.loaded_indices.fetch_add(1, Ordering::SeqCst);
+                            break 'retry_with_next_slot_index;
                         }
                     }
-                    false
+                    Err(_nothing_more_to_load) => {
+                        // There can be contention as many threads start working at the same time and take all the
+                        // slots to load indices for. Some threads might just be left-over and have to wait for something
+                        // to change.
+                        // TODO: potentially hot loop - could this be a condition variable?
+                        // This is a timing-based fix for the case that the `num_indices_being_loaded` isn't yet incremented,
+                        // and we might break out here without actually waiting for the loading operation. Then we'd fail to
+                        // observe a change and the underlying handler would not have all the indices it needs at its disposal.
+                        // Yielding means we will definitely loose enough time to observe the ongoing operation,
+                        // or its effects.
+                        // Gothab: with the count taken before the slot, whoever holds a slot is
+                        // already counted, so this wait no longer depends on timing. Our own count
+                        // is given back first, or the wait would be for ourselves.
+                        drop(ongoing_operation);
+                        std::thread::yield_now();
+                        while index.num_indices_currently_being_loaded.load(Ordering::SeqCst) != 0 {
+                            std::thread::yield_now();
+                        }
+                        break 'retry_with_next_slot_index;
+                    }
                 }
-                Err(source) => {
-                    return Err(Error::OpenIndex {
-                        path: files.index_path().into(),
-                        source,
-                    });
+            }
+            if previous_state_id == index.state_id() {
+                let potentially_new_index = self.index.load();
+                if std::ptr::eq(Arc::as_ptr(&potentially_new_index), Arc::as_ptr(&index)) {
+                    // There isn't a new index with which to retry the whole ordeal, so nothing could be done here.
+                    if index.is_incomplete() {
+                        return Err(std::io::Error::other("concurrent pack index load failed").into());
+                    }
+                    return Ok(false);
+                } else {
+                    // the index changed, worth trying again
+                    index = potentially_new_index;
+                    continue 'retry_with_changed_index;
                 }
-            };
-            slot.files.store(bundle);
-            index.next_index_to_load.fetch_add(1, Ordering::Relaxed);
-            if loaded {
-                index.loaded_indices.fetch_add(1, Ordering::SeqCst);
+            } else {
                 return Ok(true);
             }
         }
-        Ok(false)
     }
 
     /// refresh and possibly clear out our existing data structures, causing all pack ids to be invalidated.
@@ -178,6 +244,7 @@ impl super::Store {
         let previous_index_state = Arc::as_ptr(&index) as usize;
 
         // IMPORTANT: get a lock after we recorded the previous state.
+        crate::gothab_seam::count_lock();
         let write = self.write.lock();
         let objects_directory = &self.path;
 
@@ -200,8 +267,10 @@ impl super::Store {
         }
         self.num_disk_state_consolidation.fetch_add(1, Ordering::Relaxed);
 
+        // A failed refresh must also invalidate no-refresh handles sharing this store.
+        let mark_incomplete = || index.incomplete.store(true, Ordering::Release);
         let db_paths: Vec<_> = std::iter::once(objects_directory.to_owned())
-            .chain(crate::alternate::resolve(objects_directory.clone(), &self.current_dir)?)
+            .chain(crate::alternate::resolve(objects_directory.clone(), &self.current_dir).inspect_err(|_| mark_incomplete())?)
             .collect();
 
         // turn db paths into loose object databases. Reuse what's there, but only if it is in the right order.
@@ -231,19 +300,18 @@ impl super::Store {
             Arc::clone(&index.loose_dbs)
         };
 
-        let indices_by_modification_time = Self::collect_indices_and_mtime_sorted_by_size(
+        let (indices_by_modification_time, unindexed) = Self::collect_indices_and_mtime_sorted_by_size(
             db_paths,
             index.slot_indices.len().into(),
             self.use_multi_pack_index.then_some(self.object_hash),
             self.alloc_limit_bytes,
-        )?;
+        ).inspect_err(|_| mark_incomplete())?;
         let mut idx_by_index_path: BTreeMap<_, _> = index
             .slot_indices
             .iter()
-            .enumerate()
-            .filter_map(|(position, &idx)| {
+            .filter_map(|&idx| {
                 let f = &self.files[idx];
-                Option::as_ref(&f.files.load()).map(|f| (f.index_path().to_owned(), (idx, position)))
+                Option::as_ref(&f.files.load()).map(|f| (f.index_path().to_owned(), idx))
             })
             .collect();
 
@@ -256,15 +324,24 @@ impl super::Store {
 
         // Figure out this number based on what we see while handling the existing indices
         let mut num_loaded_indices = 0;
-        let mut rearmed_index = false;
         for (index_info, mtime) in indices_by_modification_time.into_iter().map(|(a, b, _)| (a, b)) {
             match idx_by_index_path.remove(index_info.path()) {
-                Some((slot_idx, position)) => {
+                Some(slot_idx) => {
                     let slot = &self.files[slot_idx];
                     let files_guard = slot.files.load();
                     let files =
                         Option::as_ref(&files_guard).expect("slot is set or we wouldn't know it points to this file");
-                    if index_info.is_multi_index() && files.mtime() != mtime {
+                    // Discovery excluded individual indexes using the *new* MIDX.
+                    // Only reuse the mapped lookup if it describes that same inventory.
+                    let changed_midx = match (&index_info, files) {
+                        (Either::MultiIndexFile(fresh), IndexAndPacks::MultiIndex(old)) => {
+                            files.mtime() != mtime
+                                || old.multi_index.loaded().is_none_or(|mapped| mapped.checksum() != fresh.checksum())
+                        }
+                        (Either::MultiIndexFile(_), _) => true,
+                        _ => false,
+                    };
+                    if changed_midx {
                         // we have a changed multi-pack index. We can't just change the existing slot as it may alter slot indices
                         // that are currently available. Instead, we have to move what's there into a new slot, along with the changes,
                         // and later free the slot or dispose of the index in the slot (like we do for removed/missing files).
@@ -277,14 +354,7 @@ impl super::Store {
                         // packs and indices are immutable, so no need to check modification times. Unchanged multi-pack indices also
                         // are handled like this just to be sure they are in the desired state. For these, the only way this could happen
                         // is if somebody deletes and then puts back
-                        if files.index_is_missing() {
-                            // Rewind the old cursor as we rearm the slot, even if
-                            // refresh later fails to allocate a new inventory.
-                            // A changed slot map starts with a fresh cursor.
-                            index.next_index_to_load.fetch_min(position, Ordering::Relaxed);
-                            rearmed_index = true;
-                        }
-                        if Self::assure_slot_matches_index(&write, slot, index_info, index.generation) {
+                        if Self::assure_slot_matches_index(&write, slot, index_info, mtime, index.generation) {
                             num_loaded_indices += 1;
                         }
                         new_slot_map_indices.push(slot_idx);
@@ -302,10 +372,11 @@ impl super::Store {
             .map_or(0, |idx| (idx + 1) % self.files.len());
         let mut num_indices_checked = 0;
         let mut needs_generation_change = false;
-        let mut slot_indices_to_remove: Vec<_> = idx_by_index_path.into_values().map(|(idx, _)| idx).collect();
+        let mut slot_indices_to_remove: Vec<_> = idx_by_index_path.into_values().collect();
         while let Some((mut index_info, mtime, move_from_slot_idx)) = index_paths_to_add.pop_front() {
             'increment_slot_index: loop {
                 if num_indices_checked == self.files.len() {
+                    mark_incomplete();
                     return Err(Error::InsufficientSlots {
                         current: self.files.len(),
                         needed: index_paths_to_add.len() + 1, /*the one currently popped off*/
@@ -377,35 +448,33 @@ impl super::Store {
             "By this time we have assigned all new files to slots"
         );
 
+        // An emptied slot may be filled by a later refresh. Fence readers
+        // holding offsets from before removal, not just direct replacements.
+        needs_generation_change |= !needs_stable_indices && !slot_indices_to_remove.is_empty();
         let generation = if needs_generation_change {
             index.generation.checked_add(1).ok_or(Error::GenerationOverflow)?
         } else {
             index.generation
         };
         let index_unchanged = index.slot_indices == new_slot_map_indices;
-        if generation != index.generation {
-            assert!(
-                !index_unchanged,
-                "if the generation changed, the slot index must have changed for sure"
-            );
+        // The same slot number can now hold a different index. Never retire
+        // the replacement along with the previous occupant of that slot.
+        if needs_generation_change {
+            let retained: std::collections::HashSet<_> = new_slot_map_indices.iter().copied().collect();
+            slot_indices_to_remove.retain(|slot| !retained.contains(slot));
         }
-        if !index_unchanged || loose_dbs != index.loose_dbs {
+        if !index_unchanged || needs_generation_change || loose_dbs != index.loose_dbs || index.unindexed != unindexed || index.is_incomplete() {
             let new_index = Arc::new(SlotMapIndex {
                 slot_indices: new_slot_map_indices,
                 loose_dbs,
                 generation,
-                // if there was a prior generation, some indices might already be loaded. But we deal with it by trying to load the next index then,
-                // until we find one.
-                next_index_to_load: if index_unchanged {
-                    Arc::clone(&index.next_index_to_load)
-                } else {
-                    Default::default()
-                },
-                loaded_indices: if index_unchanged {
-                    Arc::clone(&index.loaded_indices)
-                } else {
-                    Arc::new(num_loaded_indices.into())
-                },
+                // Never inherit a cursor from another snapshot: its pending
+                // loaders can still fail after this snapshot is published.
+                next_index_to_load: Default::default(),
+                loaded_indices: Arc::new(num_loaded_indices.into()),
+                incomplete: Default::default(),
+                unindexed,
+                num_indices_currently_being_loaded: Default::default(),
             });
             self.index.store(new_index);
         }
@@ -413,6 +482,7 @@ impl super::Store {
         // deleted items - remove their slots AFTER we have set the new index if we may alter indices, otherwise we only declare them garbage.
         // removing slots may cause pack loading to fail, and they will then reload their indices.
         for slot in slot_indices_to_remove.into_iter().map(|idx| &self.files[idx]) {
+            crate::gothab_seam::count_lock();
             let _lock = slot.write.lock();
             let mut files = slot.files.load_full();
             let files_mut = Arc::make_mut(&mut files);
@@ -433,13 +503,18 @@ impl super::Store {
         }
 
         let new_index = self.index.load();
-        let inventory_changed = !Arc::ptr_eq(&index, &new_index);
-        let loaded = load_new_index
-            && (inventory_changed || rearmed_index)
-            && self.load_next_index(&write, &new_index)?;
-        // If a rearmed index disappeared again, don't refresh indefinitely in
-        // this lookup: return None unless we made actual progress.
-        Ok((inventory_changed || loaded).then(|| self.collect_snapshot()))
+        Ok(if index.state_id() == new_index.state_id() {
+            if unindexed {
+                return Err(Error::UnindexedPack);
+            }
+            // there was no change, and nothing was loaded in the meantime, reflect that in the return value to not get into loops.
+            None
+        } else {
+            if load_new_index {
+                self.load_next_index(new_index)?;
+            }
+            Some(self.collect_snapshot())
+        })
     }
 
     pub(crate) fn collect_indices_and_mtime_sorted_by_size(
@@ -447,68 +522,93 @@ impl super::Store {
         initial_capacity: Option<usize>,
         multi_pack_index_object_hash: Option<gix_hash::Kind>,
         alloc_limit_bytes: Option<usize>,
-    ) -> Result<Vec<(Either, SystemTime, u64)>, Error> {
+    ) -> Result<(Vec<(Either, SystemTime, u64)>, bool), Error> {
+        Self::discover_indices(db_paths, initial_capacity, multi_pack_index_object_hash, alloc_limit_bytes)
+            .inspect_err(|err| {
+                if let Error::Io(io) = err {
+                    crate::gothab_errors::report("discovery", io);
+                }
+            })
+    }
+
+    fn discover_indices(
+        db_paths: Vec<PathBuf>,
+        initial_capacity: Option<usize>,
+        multi_pack_index_object_hash: Option<gix_hash::Kind>,
+        alloc_limit_bytes: Option<usize>,
+    ) -> Result<(Vec<(Either, SystemTime, u64)>, bool), Error> {
         let mut indices_by_modification_time = Vec::with_capacity(initial_capacity.unwrap_or_default());
+        let mut unindexed = false;
         for db_path in db_paths {
             let packs = db_path.join("pack");
-            let entries = match std::fs::read_dir(&packs) {
+            crate::fault::check(&packs, crate::fault::Site::DirectoryOpen)?;
+            let entries = match std::fs::read_dir(packs) {
                 Ok(e) => e,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(source) => return Err(Error::ReadPackDirectory { path: packs, source }),
+                Err(err) => return Err(err.into()),
             };
             let mut indices = Vec::new();
+            let mut packs_seen = std::collections::HashSet::new();
+            let mut multi_index_info = None;
             for entry in entries {
                 let entry = entry?;
-                let path = entry.path();
-                let is_single_index = path.extension() == Some(OsStr::new("idx"));
-                if !is_single_index && !(multi_pack_index_object_hash.is_some() && is_multipack_index(&path)) {
+                let mut p = entry.path();
+                crate::fault::check(&p, crate::fault::Site::DirectoryEntry)?;
+                if initial_capacity.is_some() && p.extension() == Some(OsStr::new("pack")) {
+                    p.set_extension("idx");
+                    packs_seen.insert(p);
                     continue;
                 }
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if !metadata.is_file() {
+                let midx = multi_pack_index_object_hash.is_some() && is_multipack_index(&p);
+                if !midx && p.extension() != Some(OsStr::new("idx")) {
                     continue;
                 }
-                if is_single_index {
-                    match path.with_extension("pack").metadata() {
-                        Ok(metadata) if metadata.is_file() => {}
-                        Ok(_) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.into()),
-                    }
+                crate::fault::check(&p, crate::fault::Site::IndexStat)?;
+                let md = entry.metadata()?;
+                if !md.is_file() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-file pack index").into());
                 }
-                indices.push((path, metadata.modified()?, metadata.len()));
-            }
-
-            let mut multi_index_info = None;
-            if let Some(hash) = multi_pack_index_object_hash
-                && let Some((path, mtime, size)) = indices.iter().find(|(path, _, _)| is_multipack_index(path))
-            {
-                use gix_pack::multi_index::init::Error as MultiIndexError;
-                match gix_pack::multi_index::File::at(path, alloc_limit_bytes) {
-                    Ok(index) if index.object_hash() == hash => {
-                        if index.num_indices() > PackId::max_packs_in_multi_index() {
-                            return Err(Error::TooManyPacksInMultiIndex {
-                                index_path: path.clone(),
-                                actual: index.num_indices(),
-                                limit: PackId::max_packs_in_multi_index(),
-                            });
-                        }
-                        multi_index_info = Some((index, *mtime, *size));
+                if midx {
+                    crate::fault::check(&p, crate::fault::Site::IndexOpen)?;
+                    crate::fault::check(&p, crate::fault::Site::IndexRead)?;
+                    let file = gix_pack::multi_index::File::at(&p, alloc_limit_bytes).map_err(|err| match err {
+                        gix_pack::multi_index::init::Error::Io { source, .. } => source,
+                        err => std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+                    })?;
+                    if Some(file.object_hash()) != multi_pack_index_object_hash {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "multi-index hash mismatch").into());
                     }
-                    Err(MultiIndexError::Io { source, .. }) if source.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(Error::OpenIndex {
-                            path: path.clone(),
-                            source,
+                    if file.num_indices() > PackId::max_packs_in_multi_index() {
+                        return Err(Error::TooManyPacksInMultiIndex {
+                            index_path: p,
+                            actual: file.num_indices(),
+                            limit: PackId::max_packs_in_multi_index(),
                         });
                     }
-                    // An optional multi-pack index can be absent or unusable; fall back to individual indices.
-                    _ => {}
+                    multi_index_info = Some((file, md.modified()?, md.len()));
+                } else {
+                    let pack = p.with_extension("pack");
+                    crate::fault::check(&pack, crate::fault::Site::PackStat)?;
+                    if !std::fs::metadata(pack)?.is_file() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-file pack").into());
+                    }
+                    indices.push((p, md.modified()?, md.len()));
                 }
             }
+            // Check both directions. Keep usable indexes searchable, but do not
+            // certify absence or enumerate a partial set while a pack is unaccounted for.
+            for (idx, _, _) in &indices {
+                packs_seen.remove(idx);
+            }
+            if let Some((midx, _, _)) = &multi_index_info {
+                let mut path = db_path.join("pack");
+                for name in midx.index_names() {
+                    path.push(name);
+                    packs_seen.remove(&path);
+                    path.pop();
+                }
+            }
+            unindexed |= !packs_seen.is_empty();
             if let Some((multi_index, mtime, flen)) = multi_index_info {
                 let index_names_in_multi_index: Vec<_> = multi_index.index_names().iter().map(AsRef::as_ref).collect();
                 let mut indices_not_in_multi_index: Vec<(Either, _, _)> = indices
@@ -539,7 +639,7 @@ impl super::Store {
         //       with big packs first, then sorting by recency for smaller packs.
         //       We also want to implement `fetch.unpackLimit` to alleviate this issue a little.
         indices_by_modification_time.sort_by(|l, r| l.2.cmp(&r.2).reverse());
-        Ok(indices_by_modification_time)
+        Ok((indices_by_modification_time, unindexed))
     }
 
     /// returns `Ok(dest_slot_was_empty)` if the copy could happen because dest-slot was actually free or disposable.
@@ -553,7 +653,7 @@ impl super::Store {
     ) -> Result<bool, Either> {
         let (dest_slot_was_empty, generation) = match &**dest_slot.files.load() {
             Some(bundle) => {
-                if bundle.index_path() == index_info.path() || (bundle.is_disposable() && needs_stable_indices) {
+                if bundle.index_path() == index_info.path() || needs_stable_indices {
                     // it might be possible to see ourselves in case all slots are taken, but there are still a few more destination
                     // slots to look for.
                     return Err(index_info);
@@ -590,6 +690,7 @@ impl super::Store {
         mtime: SystemTime,
         generation: Generation,
     ) {
+        crate::gothab_seam::count_lock();
         let _lock = slot.write.lock();
         let mut files = slot.files.load_full();
         let files_mut = Arc::make_mut(&mut files);
@@ -607,6 +708,7 @@ impl super::Store {
         _lock: &parking_lot::MutexGuard<'_, ()>,
         slot: &MutableIndexAndPack,
         index_info: Either,
+        mtime: SystemTime,
         current_generation: Generation,
     ) -> bool {
         match Option::as_ref(&slot.files.load()) {
@@ -620,15 +722,18 @@ impl super::Store {
                     // put it into the correct mode, it's now available for sure so should not be missing or garbage.
                     // The latter can happen if files are removed and put back for some reason, but we should definitely
                     // have them in a decent state now that we know/think they are there.
+                    crate::gothab_seam::count_lock();
                     let _lock = slot.write.lock();
                     let mut files = slot.files.load_full();
                     let files_mut = Arc::make_mut(&mut files)
                         .as_mut()
                         .expect("BUG: cannot change from something to nothing, would be race");
                     files_mut.put_back();
-                    // A single-pack index can be restored with a new mtime.
-                    // Only a multi-pack index needs to match its old mtime,
-                    // and consolidation has already filtered out changed ones.
+                    debug_assert_eq!(
+                        files_mut.mtime(),
+                        mtime,
+                        "BUG: we can only put back files that didn't obviously change"
+                    );
                     // Safety: can't race as we hold the lock, must be set before replacing the data.
                     // NOTE that we don't change the generation as it's still the very same index we talk about, it doesn't change
                     // identity.
@@ -657,37 +762,44 @@ impl super::Store {
     }
 
     pub(crate) fn collect_snapshot(&self) -> Snapshot {
+        // We don't observe changes-on-disk in our 'wait-for-load' loop.
+        // That loop is meant to help assure the marker (which includes the amount of loaded indices) matches
+        // the actual amount of indices we collect.
         let index = self.index.load();
-        // Read the marker before the slots: a concurrent load may add an index
-        // to this snapshot, but cannot make the marker claim an unseen load.
-        let marker = index.marker();
-        let indices = if index.is_initialized() {
-            index
-                .slot_indices
-                .iter()
-                .map(|idx| (*idx, &self.files[*idx]))
-                .filter_map(|(id, file)| {
-                    let lookup = match (**file.files.load()).as_ref()? {
-                        types::IndexAndPacks::Index(bundle) => handle::SingleOrMultiIndex::Single {
-                            index: bundle.index.loaded()?.clone(),
-                            data: bundle.data.loaded().cloned(),
-                        },
-                        types::IndexAndPacks::MultiIndex(multi) => handle::SingleOrMultiIndex::Multi {
-                            index: multi.multi_index.loaded()?.clone(),
-                            data: multi.data.iter().map(|f| f.loaded().cloned()).collect(),
-                        },
-                    };
-                    handle::IndexLookup { file: lookup, id }.into()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        loop {
+            if index.num_indices_currently_being_loaded.deref().load(Ordering::SeqCst) != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            let marker = index.marker();
+            let indices = if index.is_initialized() {
+                index
+                    .slot_indices
+                    .iter()
+                    .map(|idx| (*idx, &self.files[*idx]))
+                    .filter_map(|(id, file)| {
+                        let lookup = match (**file.files.load()).as_ref()? {
+                            types::IndexAndPacks::Index(bundle) => handle::SingleOrMultiIndex::Single {
+                                index: bundle.index.loaded()?.clone(),
+                                data: bundle.data.loaded().cloned(),
+                            },
+                            types::IndexAndPacks::MultiIndex(multi) => handle::SingleOrMultiIndex::Multi {
+                                index: multi.multi_index.loaded()?.clone(),
+                                data: multi.data.iter().map(|f| f.loaded().cloned()).collect(),
+                            },
+                        };
+                        handle::IndexLookup { file: lookup, id }.into()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-        Snapshot {
-            indices,
-            loose_dbs: Arc::clone(&index.loose_dbs),
-            marker,
+            return Snapshot {
+                indices,
+                loose_dbs: Arc::clone(&index.loose_dbs),
+                marker,
+            };
         }
     }
 }
@@ -695,6 +807,19 @@ impl super::Store {
 // Outside of this method we will never assign new slot indices.
 fn is_multipack_index(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new("multi-pack-index"))
+}
+
+struct IncOnNewAndDecOnDrop<'a>(&'a AtomicU16);
+impl<'a> IncOnNewAndDecOnDrop<'a> {
+    pub fn new(v: &'a AtomicU16) -> Self {
+        v.fetch_add(1, Ordering::SeqCst);
+        Self(v)
+    }
+}
+impl Drop for IncOnNewAndDecOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) enum Either {
@@ -742,5 +867,5 @@ impl Ord for Either {
     }
 }
 
-#[cfg(all(test, feature = "sha1"))]
+#[cfg(test)]
 mod tests;

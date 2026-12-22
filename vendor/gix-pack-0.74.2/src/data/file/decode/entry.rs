@@ -247,7 +247,7 @@ where
         // Find the first full base, either an undeltified object in the pack or a reference to another object.
         let mut total_delta_data_size: u64 = 0;
         while cursor.header.is_delta() {
-            if let Some((kind, packed_size)) = cache.get(self.id, cursor.data_offset, out) {
+            if let Some((kind, packed_size)) = cache.get(self.decode_id, cursor.data_offset, out) {
                 base_buffer_size = Some(out.len());
                 object_kind = Some(kind);
                 // If the input entry is a cache hit, keep the packed size as it must be returned.
@@ -423,7 +423,7 @@ where
             .expect("a base object as root of any delta chain that we are here to resolve");
         let consumed_input = consumed_input.expect("at least one decompressed delta object");
         cache.put(
-            self.id,
+            self.decode_id,
             first_entry.data_offset,
             out.as_slice(),
             object_kind,

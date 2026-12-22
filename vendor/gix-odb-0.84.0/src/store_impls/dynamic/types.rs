@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
     },
     time::SystemTime,
 };
@@ -96,14 +96,26 @@ pub struct SlotMapIndex {
     pub(crate) generation: Generation,
     /// The number of indices loaded thus far when the index of the slot map was last examined, which can change as new indices are loaded
     /// in parallel.
-    /// Shared across SlotMapIndex instances of the same generation.
     pub(crate) next_index_to_load: Arc<AtomicUsize>,
-    /// Incremented when a previously undiscovered index is loaded, allowing readers to detect new indices.
-    /// Shared across SlotMapIndex instances of the same generation.
+    /// Incremented by one up to `slot_indices.len()` once an attempt to load an index completed.
+    /// Failed loads invalidate this generation instead of advancing the count.
     pub(crate) loaded_indices: Arc<AtomicUsize>,
+    /// Failed discovery or lazy load: no negative answer until a fresh disk
+    /// inventory has replaced this generation and restarted its cursor.
+    pub(crate) incomplete: std::sync::atomic::AtomicBool,
+    pub(crate) unindexed: bool,
+    /// The amount of indices that are currently being loaded.
+    /// Zero if no loading operation is currently happening, or more otherwise.
+    pub(crate) num_indices_currently_being_loaded: Arc<AtomicU16>,
 }
 
 impl SlotMapIndex {
+    #[inline]
+    pub(crate) fn is_incomplete(&self) -> bool {
+        crate::gothab_seam::count_check();
+        self.incomplete.load(Ordering::Acquire)
+    }
+
     pub(crate) fn state_id(self: &Arc<SlotMapIndex>) -> StateId {
         // We let the loaded indices take part despite not being part of our own snapshot.
         // This is to account for indices being loaded in parallel without actually changing the snapshot itself.
@@ -127,7 +139,7 @@ impl SlotMapIndex {
 #[derive(Clone)]
 pub(crate) struct OnDiskFile<T: Clone> {
     /// The last known path of the file
-    path: Arc<PathBuf>,
+    pub(super) path: Arc<PathBuf>,
     /// the time the file was last modified
     mtime: SystemTime,
     state: OnDiskFileState<T>,
@@ -155,16 +167,12 @@ impl<T: Clone> OnDiskFile<T> {
         matches!(self.state, OnDiskFileState::Loaded(_) | OnDiskFileState::Garbage(_))
     }
 
-    fn is_missing(&self) -> bool {
-        matches!(self.state, OnDiskFileState::Missing)
-    }
-
     /// Return true if we are to be collected as garbage
     pub fn is_disposable(&self) -> bool {
         matches!(self.state, OnDiskFileState::Garbage(_) | OnDiskFileState::Missing)
     }
 
-    // Only a missing file is marked as missing; other failures are retryable.
+    // A failed open is not evidence that this immutable file is gone.
     pub(crate) fn load_strict(&mut self, load: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<()> {
         use OnDiskFileState::*;
         match self.state {
@@ -173,12 +181,7 @@ impl<T: Clone> OnDiskFile<T> {
                     self.state = Loaded(v);
                     Ok(())
                 }
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        self.state = Missing;
-                    }
-                    Err(err)
-                }
+                Err(err) => Err(err),
             },
             Loaded(_) | Garbage(_) => Ok(()),
         }
@@ -196,7 +199,7 @@ impl<T: Clone> OnDiskFile<T> {
                     Ok(Some(v))
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.state = OnDiskFileState::Missing;
+                    // Do not poison a live slot; a later lookup may find the pack restored.
                     Ok(None)
                 }
                 Err(err) => Err(err),
@@ -303,13 +306,6 @@ impl IndexAndPacks {
         }
     }
 
-    pub(crate) fn index_is_missing(&self) -> bool {
-        match self {
-            Self::Index(bundle) => bundle.index.is_missing(),
-            Self::MultiIndex(bundle) => bundle.multi_index.is_missing(),
-        }
-    }
-
     pub(crate) fn is_disposable(&self) -> bool {
         match self {
             Self::Index(bundle) => bundle.index.is_disposable() || bundle.data.is_disposable(),
@@ -326,6 +322,8 @@ impl IndexAndPacks {
     ) -> std::io::Result<()> {
         match self {
             IndexAndPacks::Index(bundle) => bundle.index.load_strict(|path| {
+                crate::fault::check(path, crate::fault::Site::IndexOpen)?;
+                crate::fault::check(path, crate::fault::Site::IndexRead)?;
                 gix_pack::index::File::at(path, object_hash)
                     .map(Arc::new)
                     .map_err(|err| match err {
@@ -335,6 +333,8 @@ impl IndexAndPacks {
             }),
             IndexAndPacks::MultiIndex(bundle) => {
                 bundle.multi_index.load_strict(|path| {
+                    crate::fault::check(path, crate::fault::Site::IndexOpen)?;
+                    crate::fault::check(path, crate::fault::Site::IndexRead)?;
                     gix_pack::multi_index::File::at(path, alloc_limit_bytes)
                         .map(Arc::new)
                         .map_err(|err| match err {

@@ -15,7 +15,7 @@ mod memory {
         compressed_size: usize,
     }
 
-    type Key = (u32, u64);
+    type Key = (u64, u64);
     struct CustomScale;
 
     impl WeightScale<Key, Entry> for CustomScale {
@@ -47,7 +47,7 @@ mod memory {
     }
 
     impl DecodeEntry for MemoryCappedHashmap {
-        fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize) {
+        fn put(&mut self, pack_id: u64, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize) {
             self.debug.put();
             let Some(data) = set_vec_to_slice(self.free_list.pop().unwrap_or_default(), data) else {
                 return;
@@ -67,7 +67,7 @@ mod memory {
             }
         }
 
-        fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+        fn get(&mut self, pack_id: u64, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
             let res = self.inner.get(&(pack_id, offset)).and_then(|e| {
                 set_vec_to_slice(out, &e.data)?;
                 Some((e.kind, e.compressed_size))
@@ -90,7 +90,7 @@ mod _static {
     use super::DecodeEntry;
     use crate::cache::set_vec_to_slice;
     struct Entry {
-        pack_id: u32,
+        pack_id: u64,
         offset: u64,
         data: Vec<u8>,
         kind: gix_object::Kind,
@@ -130,7 +130,7 @@ mod _static {
     }
 
     impl<const SIZE: usize> DecodeEntry for StaticLinkedList<SIZE> {
-        fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize) {
+        fn put(&mut self, pack_id: u64, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize) {
             // We cannot possibly hold this much.
             if data.len() > self.mem_limit {
                 return;
@@ -168,7 +168,7 @@ mod _static {
             }
         }
 
-        fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+        fn get(&mut self, pack_id: u64, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
             let res = self.inner.lookup(|e: &mut Entry| {
                 if e.pack_id == pack_id && e.offset == offset {
                     set_vec_to_slice(&mut *out, &e.data)?;

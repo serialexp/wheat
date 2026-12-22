@@ -4,15 +4,17 @@ use gix_object::Kind;
 
 /// A trait to model putting objects at a given pack `offset` into a cache, and fetching them.
 ///
+/// `pack_id` is the immutable identity of one opened mapping, not its
+/// reusable store location. Keep all 64 bits, including for intermediate bases.
 /// It is used to speed up [pack traversals][crate::index::File::traverse()].
 pub trait DecodeEntry {
     /// Store a fully decoded object at `offset` of `kind` with `compressed_size` and `data` in the cache.
     ///
     /// It is up to the cache implementation whether that actually happens or not.
-    fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize);
+    fn put(&mut self, pack_id: u64, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize);
     /// Attempt to fetch the object at `offset` and store its decoded bytes in `out`, as previously stored with [`DecodeEntry::put()`], and return
     /// its (object `kind`, `decompressed_size`)
-    fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)>;
+    fn get(&mut self, pack_id: u64, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)>;
 }
 
 /// A cache that stores nothing and retrieves nothing, thus it _never_ caches.
@@ -20,18 +22,18 @@ pub trait DecodeEntry {
 pub struct Never;
 
 impl DecodeEntry for Never {
-    fn put(&mut self, _pack_id: u32, _offset: u64, _data: &[u8], _kind: gix_object::Kind, _compressed_size: usize) {}
-    fn get(&mut self, _pack_id: u32, _offset: u64, _out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+    fn put(&mut self, _pack_id: u64, _offset: u64, _data: &[u8], _kind: gix_object::Kind, _compressed_size: usize) {}
+    fn get(&mut self, _pack_id: u64, _offset: u64, _out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
         None
     }
 }
 
 impl<T: DecodeEntry + ?Sized> DecodeEntry for Box<T> {
-    fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
+    fn put(&mut self, pack_id: u64, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
         self.deref_mut().put(pack_id, offset, data, kind, compressed_size);
     }
 
-    fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(Kind, usize)> {
+    fn get(&mut self, pack_id: u64, offset: u64, out: &mut Vec<u8>) -> Option<(Kind, usize)> {
         self.deref_mut().get(pack_id, offset, out)
     }
 }

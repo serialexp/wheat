@@ -113,7 +113,7 @@ impl Store {
                 let num_slots =
                     Store::collect_indices_and_mtime_sorted_by_size(db_paths, None, None, alloc_limit_bytes)
                         .map_err(std::io::Error::other)?
-                        .len();
+                        .0.len();
 
                 let candidate = ((num_slots as f32 * multiplier) as usize).max(minimum);
                 if candidate > crate::store::types::PackId::max_indices() {
@@ -147,8 +147,7 @@ impl Store {
             num_handles_stable: Default::default(),
             num_handles_unstable: Default::default(),
             num_disk_state_consolidation: Default::default(),
-            #[cfg(test)]
-            after_missing_index: Default::default(),
+            read_failures: Default::default(),
         })
     }
 }

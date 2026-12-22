@@ -7,7 +7,7 @@ use crate::store::{handle, load_index};
 pub(crate) mod error {
     use crate::{loose, pack};
 
-    /// Returned when finding an object or checking its existence.
+    /// Returned by [`Handle::try_find()`][gix_pack::Find::try_find()]
     #[derive(thiserror::Error, Debug)]
     #[expect(missing_docs)]
     pub enum Error {
@@ -17,7 +17,7 @@ pub(crate) mod error {
         Pack(#[from] pack::data::decode::Error),
         #[error(transparent)]
         LoadIndex(#[from] crate::store::load_index::Error),
-        #[error("Could not open Git pack: {0}")]
+        #[error("Could not read Git object database: {0}")]
         LoadPack(#[from] std::io::Error),
         #[error(transparent)]
         EntryType(#[from] gix_pack::data::entry::decode::Error),
@@ -110,6 +110,7 @@ where
             }
         }
 
+        let mut retried_pack = false;
         'outer: loop {
             {
                 let marker = snapshot.marker;
@@ -128,20 +129,8 @@ where
                                     possibly_pack.as_deref().expect("just put it in")
                                 }
                                 None => {
-                                    // The pack wasn't available anymore so we are supposed to try another round with a fresh index
-                                    match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
-                                        Some(new_snapshot) => {
-                                            *snapshot = new_snapshot;
-                                            self.clear_cache();
-                                            continue 'outer;
-                                        }
-                                        None => {
-                                            // nothing new in the index, kind of unexpected to not have a pack but to also
-                                            // to have no new index yet. We set the new index before removing any slots, so
-                                            // this should be observable.
-                                            return Ok(None);
-                                        }
-                                    }
+                                    self.refresh_missing_pack(snapshot, &mut retried_pack)?;
+                                    continue 'outer;
                                 }
                             },
                         };
@@ -288,12 +277,23 @@ where
             }
 
             for lodb in snapshot.loose_dbs.iter() {
-                // TODO: remove this double-lookup once the borrow checker allows it.
                 if lodb.try_contains(id)? {
-                    return lodb
-                        .try_find(id, buffer)
-                        .map(|obj| obj.map(|obj| (obj, None)))
-                        .map_err(Into::into);
+                    crate::gothab_seam::fire(id);
+                    // Gothab: the file can be gone by the time it is opened, when a maintenance job
+                    // packed the object or moved it to an alternate in between. That is not a missing
+                    // object: go on to the remaining loose databases and then to a refreshed index.
+                    // Only the kind is taken out of the lookup, so the buffer is free again if it missed.
+                    let kind = lodb.try_find(id, buffer)?.map(|obj| obj.kind);
+                    if let Some(kind) = kind {
+                        return Ok(Some((
+                            gix_object::Data {
+                                kind,
+                                object_hash: id.kind(),
+                                data: buffer.as_slice(),
+                            },
+                            None,
+                        )));
+                    }
                 }
             }
 
@@ -307,13 +307,24 @@ where
         }
     }
 
-    pub(crate) fn clear_cache(&self) {
-        self.packed_object_count.borrow_mut().take();
+    // Never certify a miss after an index matched but its pack disappeared.
+    // Retry the complete search once against a fresh inventory, even in Never mode.
+    pub(crate) fn refresh_missing_pack(&self, snapshot: &mut load_index::Snapshot, retried: &mut bool) -> Result<(), Error> {
+        if std::mem::replace(retried, true) {
+            return Err(std::io::Error::other("indexed pack unavailable after refresh").into());
+        }
+        *snapshot = self.store.consolidate_with_disk_state(false, false, self.loose_compression)?
+            .unwrap_or_else(|| self.store.collect_snapshot());
+        self.clear_cache();
+        Ok(())
     }
-    /// Check whether `id` is present in a loaded or discoverable pack index or as a loose object file.
-    /// Unlike the bool-only upstream traits, this reports I/O errors rather than treating them as absence.
-    /// Object data is not read or validated.
+
+    /// Fallible counterpart to the boolean pack trait. Use for authoritative negatives.
     pub fn try_contains(&self, id: &gix_hash::oid) -> Result<bool, Error> {
+        self.try_contains_inner(id).inspect_err(|_| self.store.record_read_failure())
+    }
+
+    fn try_contains_inner(&self, id: &gix_hash::oid) -> Result<bool, Error> {
         let mut snapshot = self.snapshot.borrow_mut();
         loop {
             for (idx, index) in snapshot.indices.iter().enumerate() {
@@ -340,30 +351,13 @@ where
             }
         }
     }
-}
 
-impl<S> gix_pack::Find for super::Handle<S>
-where
-    S: Deref<Target = super::Store> + Clone,
-{
-    fn contains(&self, id: &gix_hash::oid) -> bool {
-        // The upstream trait cannot report errors; use try_contains when absence matters.
-        self.try_contains(id).unwrap_or(false)
+    /// Like `location_by_oid`, but a failed lookup never looks like an unpacked object.
+    pub fn try_location_by_oid(&self, id: &gix_hash::oid, buf: &mut Vec<u8>) -> Result<Option<gix_pack::data::entry::Location>, Error> {
+        self.try_location_by_oid_inner(id, buf).inspect_err(|_| self.store.record_read_failure())
     }
 
-    fn try_find_cached<'a>(
-        &self,
-        id: &gix_hash::oid,
-        buffer: &'a mut Vec<u8>,
-        pack_cache: &mut dyn DecodeEntry,
-    ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>, gix_object::find::Error> {
-        let mut snapshot = self.snapshot.borrow_mut();
-        let mut inflate = self.inflate.borrow_mut();
-        self.try_find_cached_inner(id, buffer, &mut inflate, pack_cache, &mut snapshot, None)
-            .map_err(|err| Box::new(err) as _)
-    }
-
-    fn location_by_oid(&self, id: &gix_hash::oid, buf: &mut Vec<u8>) -> Option<gix_pack::data::entry::Location> {
+    fn try_location_by_oid_inner(&self, id: &gix_hash::oid, buf: &mut Vec<u8>) -> Result<Option<gix_pack::data::entry::Location>, Error> {
         assert!(
             matches!(self.token.as_ref(), Some(handle::Mode::KeepDeletedPacksAvailable)),
             "BUG: handle must be configured to `prevent_pack_unload()` before using this method"
@@ -376,6 +370,7 @@ where
 
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
+        let mut retried_pack = false;
         'outer: loop {
             {
                 let marker = snapshot.marker;
@@ -388,42 +383,29 @@ where
                     {
                         let pack = match possibly_pack {
                             Some(pack) => pack,
-                            None => match self.store.load_pack(pack_id, marker).ok()? {
+                            None => match self.store.load_pack(pack_id, marker)? {
                                 Some(pack) => {
                                     *possibly_pack = Some(pack);
                                     possibly_pack.as_deref().expect("just put it in")
                                 }
                                 None => {
-                                    // The pack wasn't available anymore so we are supposed to try another round with a fresh index
-                                    match self.store.load_one_index(self.index_ctx(snapshot.marker)).ok()? {
-                                        Some(new_snapshot) => {
-                                            *snapshot = new_snapshot;
-                                            self.clear_cache();
-                                            continue 'outer;
-                                        }
-                                        None => {
-                                            // nothing new in the index, kind of unexpected to not have a pack but to also
-                                            // to have no new index yet. We set the new index before removing any slots, so
-                                            // this should be observable.
-                                            return None;
-                                        }
-                                    }
+                                    self.refresh_missing_pack(&mut snapshot, &mut retried_pack)?;
+                                    continue 'outer;
                                 }
                             },
                         };
-                        let entry = pack.entry(pack_offset).ok()?;
+                        let entry = pack.entry(pack_offset)?;
                         // This allocation is driven by on-disk pack metadata, so keep it aligned with
                         // `gix_pack::data::File::with_alloc_limit_bytes()`.
-                        let size: usize = entry.decompressed_size.try_into().ok()?;
+                        let size: usize = entry.decompressed_size.try_into().map_err(std::io::Error::other)?;
                         if pack.alloc_limit_bytes.is_some_and(|limit| size > limit) {
-                            return None;
+                            return Err(std::io::Error::other("pack entry exceeds allocation limit").into());
                         }
                         buf.resize(size, 0);
                         assert_eq!(pack.id, pack_id.to_intrinsic_pack_id(), "both ids must always match");
 
                         let res = pack
                             .decompress_entry(&entry, &mut inflate, buf)
-                            .ok()
                             .map(|entry_size_past_header| gix_pack::data::entry::Location {
                                 pack_id: pack.id,
                                 pack_offset,
@@ -433,17 +415,49 @@ where
                         if idx != 0 {
                             snapshot.indices.swap(0, idx);
                         }
-                        return res;
+                        return Ok(Some(res?));
                     }
                 }
             }
 
             {
-                let new_snapshot = self.store.load_one_index(self.index_ctx(snapshot.marker)).ok()??;
+                let Some(new_snapshot) = self.store.load_one_index(self.index_ctx(snapshot.marker))? else {
+                    return Ok(None);
+                };
                 *snapshot = new_snapshot;
                 self.clear_cache();
             }
         }
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        self.packed_object_count.borrow_mut().take();
+    }
+}
+
+impl<S> gix_pack::Find for super::Handle<S>
+where
+    S: Deref<Target = super::Store> + Clone,
+{
+    fn contains(&self, id: &gix_hash::oid) -> bool {
+        self.try_contains(id).unwrap_or(false)
+    }
+
+    fn try_find_cached<'a>(
+        &self,
+        id: &gix_hash::oid,
+        buffer: &'a mut Vec<u8>,
+        pack_cache: &mut dyn DecodeEntry,
+    ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>, gix_object::find::Error> {
+        let mut snapshot = self.snapshot.borrow_mut();
+        let mut inflate = self.inflate.borrow_mut();
+        self.try_find_cached_inner(id, buffer, &mut inflate, pack_cache, &mut snapshot, None)
+            .inspect_err(|_| self.store.record_read_failure())
+            .map_err(|err| Box::new(err) as _)
+    }
+
+    fn location_by_oid(&self, id: &gix_hash::oid, buf: &mut Vec<u8>) -> Option<gix_pack::data::entry::Location> {
+        self.try_location_by_oid(id, buf).ok().flatten()
     }
 
     fn pack_offsets_and_oid(&self, pack_id: u32) -> Option<Vec<(u64, gix_hash::ObjectId)>> {
@@ -534,6 +548,7 @@ where
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
         self.try_header_inner(id, &mut inflate, &mut snapshot, None)
+            .inspect_err(|_| self.store.record_read_failure())
             .map(|maybe_header| {
                 maybe_header.map(|hdr| gix_object::Header {
                     kind: hdr.kind(),

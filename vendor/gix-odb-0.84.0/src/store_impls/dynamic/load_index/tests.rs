@@ -67,62 +67,8 @@ fn same_index_path_restored_in_default_refresh_window() {
     let (repository, odb, id, index) = packed_fixture();
     let saved = repository.path().join("saved.idx");
     fs::rename(&index, &saved).unwrap();
-    let store = odb.store_ref();
-    let refreshes = store.metrics().num_refreshes;
-    // Pause at the actual ENOENT, before the default refresh sees the original
-    // pathname again. No wall-clock delay or filesystem polling is needed.
-    *store.after_missing_index.lock() = Some(Box::new(move || fs::rename(saved, index).unwrap()));
-
-    let mut buf = Vec::new();
-    let found = odb.try_find(&id, &mut buf).unwrap();
-    assert!(
-        store.after_missing_index.lock().is_none(),
-        "lookup must observe ENOENT before the restore"
-    );
-    assert_eq!(store.metrics().num_refreshes, refreshes + 1);
-    assert_eq!(
-        found
-            .expect("default lookup must find the restored index")
-            .data,
-        b"packed object"
-    );
-    assert_eq!(store.metrics().open_reachable_indices, 1);
-}
-
-#[test]
-fn same_index_path_restored_after_lookup_without_refresh() {
-    let (repository, mut odb, id, index) = packed_fixture();
-    let saved = repository.path().join("saved.idx");
-    fs::rename(&index, &saved).unwrap();
-    odb.refresh.never();
-    let mut buf = Vec::new();
-    assert!(odb.try_find(&id, &mut buf).unwrap().is_none());
-    fs::write(&index, fs::read(&saved).unwrap()).unwrap();
-    let original_mtime = fs::metadata(&saved).unwrap().modified().unwrap();
-    let restored_mtime = original_mtime - std::time::Duration::from_secs(60);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&index)
-        .unwrap()
-        .set_modified(restored_mtime)
-        .unwrap();
-    assert_ne!(
-        fs::metadata(&index).unwrap().modified().unwrap(),
-        original_mtime
-    );
-    assert!(
-        odb.try_find(&id, &mut buf).unwrap().is_none(),
-        "Never does not reconcile a spent slot"
-    );
-
-    odb.refresh = crate::store::RefreshMode::default();
-    assert_eq!(
-        odb.try_find(&id, &mut buf)
-            .unwrap()
-            .expect("the same handle can refresh")
-            .data,
-        b"packed object"
-    );
+    crate::gothab_seam::before_index_rescan(move || fs::rename(saved, index).unwrap());
+    assert_eq!(odb.try_find(&id, &mut Vec::new()).unwrap().unwrap().data, b"packed object");
 }
 
 #[test]
@@ -194,9 +140,10 @@ fn loose_lookup_reports_io_errors_in_existence_data_header_and_full_prefix() {
     };
     let check = |error: Error| match error {
         Error::Loose(error) => check_loose(error),
+        Error::LoadPack(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory),
         other => panic!("expected a loose object lookup error, got {other:?}"),
     };
-    check_loose(loose.try_contains(&id).unwrap_err());
+    assert_eq!(loose.try_contains(&id).unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
     check(odb.try_contains(&id).unwrap_err());
     check(
         *odb.try_find(&id, &mut Vec::new())

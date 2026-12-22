@@ -26,6 +26,8 @@ impl super::Store {
             object_hash: gix_hash::Kind,
             alloc_limit_bytes: Option<usize>,
         ) -> std::io::Result<Arc<gix_pack::data::File>> {
+            crate::fault::check(path, crate::fault::Site::PackOpen)?;
+            crate::fault::check(path, crate::fault::Site::PackRead)?;
             gix_pack::data::File::at(path, object_hash)
                 .map(|pack| pack.with_alloc_limit_bytes(alloc_limit_bytes))
                 .map(|mut pack| {
@@ -36,6 +38,7 @@ impl super::Store {
                     gix_pack::data::header::decode::Error::Io { source, .. } => source,
                     other => std::io::Error::other(other),
                 })
+                .inspect_err(|err| crate::gothab_errors::report("pack", err))
         }
 
         let slot = &self.files[id.index];
@@ -54,7 +57,12 @@ impl super::Store {
                         match bundle.data.loaded() {
                             Some(pack) => Ok(Some(pack.clone())),
                             None => {
+                                crate::fault::check(&bundle.data.path, crate::fault::Site::BeforePackLock)?;
+                                crate::gothab_seam::count_lock();
                                 let _lock = slot.write.lock();
+                                if slot.generation.load(Ordering::SeqCst) > marker.generation {
+                                    return Ok(None);
+                                }
                                 let mut files = slot.files.load_full();
                                 let files_mut = Arc::make_mut(&mut files);
                                 let pack = match files_mut {
@@ -88,7 +96,12 @@ impl super::Store {
                             Some(on_disk_pack) => match on_disk_pack.loaded() {
                                 Some(pack) => Ok(Some(pack.clone())),
                                 None => {
+                                    crate::fault::check(&on_disk_pack.path, crate::fault::Site::BeforePackLock)?;
+                                    crate::gothab_seam::count_lock();
                                     let _lock = slot.write.lock();
+                                    if slot.generation.load(Ordering::SeqCst) > marker.generation {
+                                        return Ok(None);
+                                    }
                                     let mut files = slot.files.load_full();
                                     let files_mut = Arc::make_mut(&mut files);
                                     let pack = match files_mut {
@@ -96,13 +109,14 @@ impl super::Store {
                                             // something changed between us getting the lock, trigger a complete index refresh.
                                             None
                                         }
-                                        Some(types::IndexAndPacks::MultiIndex(bundle)) => bundle
-                                            .data
-                                            .get_mut(pack_index as usize)
-                                            .expect("BUG: must set this handle to be stable")
-                                            .load_with_recovery(|path| {
+                                        Some(types::IndexAndPacks::MultiIndex(bundle)) => {
+                                            let Some(data) = bundle.data.get_mut(pack_index as usize) else {
+                                                return Ok(None);
+                                            };
+                                            data.load_with_recovery(|path| {
                                                 load_pack(path, id, self.object_hash, self.alloc_limit_bytes)
-                                            })?,
+                                            })?
+                                        }
                                         None => None,
                                     };
                                     slot.files.store(files);

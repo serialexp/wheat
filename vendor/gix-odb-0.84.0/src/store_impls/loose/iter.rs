@@ -3,7 +3,14 @@ use gix_features::fs;
 use crate::store_impls::loose;
 
 /// Returned by [`loose::Store::iter()`]
-pub type Error = gix_features::fs::walkdir::Error;
+#[derive(Debug, thiserror::Error)]
+#[allow(missing_docs)]
+pub enum Error {
+    #[error(transparent)]
+    Walk(#[from] fs::walkdir::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
 
 impl loose::Iter {
     fn path_to_id(
@@ -15,6 +22,9 @@ impl loose::Iter {
         match res {
             Ok(e) => {
                 let p = e.path();
+                if let Err(err) = crate::fault::check(&p, crate::fault::Site::DirectoryEntry) {
+                    return Some(Err(err.into()));
+                }
                 let mut ci = p.components();
                 let (c2, c1) = (ci.next_back(), ci.next_back());
                 if let (Some(Normal(c1)), Some(Normal(c2))) = (c1, c2) {
@@ -27,13 +37,17 @@ impl loose::Iter {
                                 rest.copy_from_slice(c2.as_bytes());
                             }
                             if let Ok(b) = gix_hash::ObjectId::from_hex(&buf[..self.hash_hex_len]) {
-                                return Some(Ok(b));
+                                return Some(match e.file_type() {
+                                    Ok(kind) if kind.is_file() => Ok(b),
+                                    Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-file loose object").into()),
+                                    Err(err) => Err(err.into()),
+                                });
                             }
                         }
                     }
                 }
             }
-            Err(err) => return Some(Err(err)),
+            Err(err) => return Some(Err(err.into())),
         }
         None
     }

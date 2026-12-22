@@ -45,7 +45,19 @@ where
         }
         let (kind, num_objects) =
             data::header::decode(&data[..12].try_into().expect("enough data after previous check"))?;
+        // Allocate once per mapping, never per lookup. Relaxed is sufficient:
+        // uniqueness is the only invariant; publication is the owner's job.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        #[allow(deprecated)] // fetch_update supports the upstream Rust 1.85 minimum.
+        let decode_id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| data::header::decode::Error::Io {
+                source: std::io::Error::other("pack decode identity space exhausted"),
+                path: path.clone(),
+            })?;
         Ok(Self {
+            decode_id,
             data,
             path,
             id,

@@ -19,7 +19,7 @@ released before allocating the next result. This replaces upstream's single
 growing `[source][target][instructions]` vector, whose reallocation could
 transiently retain both the old and new aggregate allocations.
 
-The public decoder, resolver, and cache APIs are unchanged. The patch preserves
+The original allocation patch did not change the decoder, resolver, or cache APIs. The patch preserves
 complete zlib-stream and delta-size validation, allocation limits, application
 order, final-only cache insertion, and outcome accounting. It additionally
 rejects an out-of-pack resolver result whose reported end exceeds the bytes it
@@ -36,3 +36,11 @@ whether upstream has adopted an independent-buffer decoder, and reapply this
 localized `resolve_deltas()` patch only if it remains necessary. Compare against
 C Git's `packfile.c::unpack_entry` and `patch-delta.c::patch_delta`, while
 retaining gix's existing final-only cache semantics.
+## Decode identity (`871fb0ce4`, Gothab)
+
+The reusable u32 pack location token is not a decode cache key. A successful
+mapping gains a checked process-local u64 identity once at open. All `DecodeEntry`
+implementations pass along the full ID, so a retained decode cache cannot return
+old bytes when a pack slot is reused. The warm path does not allocate an ID or
+acquire a lock. This port retains Wheat's final-only cache policy and does not
+import Gothab's unrelated base caching, LRU eviction, or ref-delta output changes.

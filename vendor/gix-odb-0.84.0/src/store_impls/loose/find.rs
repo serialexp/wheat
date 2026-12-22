@@ -2,7 +2,7 @@ use std::{cmp::Ordering, collections::HashSet, io, path::PathBuf};
 
 use crate::store_impls::loose::{HEADER_MAX_SIZE, Store, hash_path};
 
-/// Returned by [`Store::try_find()`], [`Store::try_header()`] and [`Store::try_contains()`].
+/// Returned by [`Store::try_find()`]
 #[derive(thiserror::Error, Debug)]
 #[expect(missing_docs)]
 pub enum Error {
@@ -29,25 +29,25 @@ pub enum Error {
 impl Store {
     const OPEN_OR_MAP_ACTION: &'static str = "open or map";
 
-    /// Check whether `id` has a loose object file, without reading its contents.
-    /// Only a missing path or a non-file at the object path is treated as absence.
-    pub fn try_contains(&self, id: &gix_hash::oid) -> Result<bool, Error> {
-        debug_assert_eq!(self.object_hash, id.kind());
-        let path = hash_path(id, self.path.clone());
-        match path.metadata() {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(Error::Io {
-                source,
-                action: "inspect",
-                path,
-            }),
-        }
-    }
-
-    /// Best-effort existence check. Use [`Self::try_contains()`] to distinguish an I/O error from absence.
+    /// Returns true if the given id is contained in our repository.
     pub fn contains(&self, id: &gix_hash::oid) -> bool {
         self.try_contains(id).unwrap_or(false)
+    }
+
+    /// Like `contains`, but a failed metadata lookup isn't evidence of absence.
+    pub fn try_contains(&self, id: &gix_hash::oid) -> io::Result<bool> {
+        debug_assert_eq!(self.object_hash, id.kind());
+        let path = hash_path(id, self.path.clone());
+        crate::fault::check(&path, crate::fault::Site::LooseStat)?;
+        match std::fs::metadata(path) {
+            Ok(md) if md.is_file() => Ok(true),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "non-file loose object")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => {
+                crate::gothab_errors::report("loose", &e);
+                Err(e)
+            }
+        }
     }
 
     /// Given a `prefix`, find an object that matches it uniquely within this loose object
@@ -65,9 +65,11 @@ impl Store {
         prefix: gix_hash::Prefix,
         mut candidates: Option<&mut HashSet<gix_hash::ObjectId>>,
     ) -> Result<Option<crate::store::prefix::lookup::Outcome>, crate::loose::iter::Error> {
+        let directory = self.path.join(prefix.as_oid().to_hex_with_len(2).to_string());
+        crate::fault::check(&directory, crate::fault::Site::DirectoryOpen)?;
         let single_directory_iter = crate::loose::Iter {
             inner: gix_features::fs::walkdir_new(
-                &self.path.join(prefix.as_oid().to_hex_with_len(2).to_string()),
+                &directory,
                 gix_features::fs::walkdir::Parallelism::Serial,
                 false,
             )
@@ -81,12 +83,10 @@ impl Store {
         for oid in single_directory_iter {
             let oid = match oid {
                 Ok(oid) => oid,
-                Err(err) => {
-                    return match err.io_error() {
-                        Some(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        None | Some(_) => Err(err),
-                    };
-                }
+                Err(crate::loose::iter::Error::Walk(err)) if err.depth() == 0
+                    && err.path() == Some(directory.as_path())
+                    && err.io_error().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(None),
+                Err(err) => return Err(err),
             };
             if prefix.cmp_oid(&oid) == Ordering::Equal {
                 match &mut candidates {
@@ -247,6 +247,7 @@ impl Store {
             Ok(map) => map,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
+                crate::gothab_errors::report("loose", &err);
                 return Err(Error::Io {
                     action: Self::OPEN_OR_MAP_ACTION,
                     source: err,
@@ -270,7 +271,9 @@ mod mmap {
     use std::path::Path;
 
     pub fn read_only(path: &Path) -> std::io::Result<memmap2::Mmap> {
+        crate::fault::check(path, crate::fault::Site::LooseOpen)?;
         let file = std::fs::File::open(path)?;
+        crate::fault::check(path, crate::fault::Site::LooseRead)?;
         // SAFETY: we have to take the risk of somebody changing the file underneath. Git never writes into the same file.
         #[expect(unsafe_code)]
         unsafe {

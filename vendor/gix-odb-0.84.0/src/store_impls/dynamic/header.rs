@@ -36,6 +36,7 @@ where
             }
         }
 
+        let mut retried_pack = false;
         'outer: loop {
             {
                 let marker = snapshot.marker;
@@ -54,20 +55,8 @@ where
                                     possibly_pack.as_deref().expect("just put it in")
                                 }
                                 None => {
-                                    // The pack wasn't available anymore so we are supposed to try another round with a fresh index
-                                    match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
-                                        Some(new_snapshot) => {
-                                            *snapshot = new_snapshot;
-                                            self.clear_cache();
-                                            continue 'outer;
-                                        }
-                                        None => {
-                                            // nothing new in the index, kind of unexpected to not have a pack but to also
-                                            // to have no new index yet. We set the new index before removing any slots, so
-                                            // this should be observable.
-                                            return Ok(None);
-                                        }
-                                    }
+                                    self.refresh_missing_pack(snapshot, &mut retried_pack)?;
+                                    continue 'outer;
                                 }
                             },
                         };
@@ -162,10 +151,13 @@ where
             }
 
             for lodb in snapshot.loose_dbs.iter() {
-                if lodb.try_contains(id)?
-                    && let Some(header) = lodb.try_header(id)?
-                {
-                    return Ok(Some(header.into()));
+                if lodb.try_contains(id)? {
+                    crate::gothab_seam::fire(id);
+                    // Gothab: as in `try_find_cached_inner()`, a file that vanished between the two
+                    // lookups was packed or moved, so the search continues instead of ending here.
+                    if let Some(header) = lodb.try_header(id)? {
+                        return Ok(Some(header.into()));
+                    }
                 }
             }
 
@@ -188,6 +180,7 @@ where
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
         self.try_header_inner(id, &mut inflate, &mut snapshot, None)
+            .inspect_err(|_| self.store.record_read_failure())
             .map_err(|err| Box::new(err) as _)
     }
 }

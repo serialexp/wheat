@@ -65,6 +65,16 @@ pub use store_impls::{dynamic as store, loose};
 
 pub mod alternate;
 
+#[doc(hidden)]
+pub mod gothab_seam;
+
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod fault;
+
+/// Optional process-wide reporting for actual filesystem and decode failures.
+pub mod gothab_errors;
+
 /// A way to access objects along with pre-configured thread-local caches for packed base objects as well as objects themselves.
 ///
 /// By default, no cache will be used.
@@ -126,7 +136,7 @@ use store::types;
 /// ### Features
 ///
 /// - entirely lazy, creating an instance does no disk IO at all if [`Slots::Given`][store::init::Slots::Given] is used.
-/// - lazy-loading of indices and multi-threaded loading of packs
+/// - multi-threaded lazy-loading of indices and packs
 /// - per-thread pack and object caching avoiding cache trashing.
 /// - most-recently-used packs are always first for speedups if objects are stored in the same pack, typical for packs organized by
 ///   commit graph and object age.
@@ -153,7 +163,7 @@ pub struct Store {
     pub(crate) index: ArcSwap<types::SlotMapIndex>,
 
     /// The below state acts like a slot-map with each slot is mutable when the write lock is held, but readable independently of it.
-    /// This allows multiple pack files to be loaded concurrently by different handles.
+    /// This allows multiple file to be loaded concurrently if there is multiple handles requesting to load packs or additional indices.
     /// The map is static and cannot change.
     /// It's read often and changed rarely.
     pub(crate) files: Vec<types::MutableIndexAndPack>,
@@ -165,6 +175,7 @@ pub struct Store {
 
     /// The amount of times we re-read the disk state to consolidate our in-memory representation.
     pub(crate) num_disk_state_consolidation: AtomicUsize,
+    read_failures: std::sync::atomic::AtomicU64,
     /// If true, we are allowed to use multi-pack indices and they must have the `object_hash` or be ignored.
     use_multi_pack_index: bool,
     /// The hash kind to use for some operations
@@ -173,8 +184,6 @@ pub struct Store {
     alloc_limit_bytes: Option<usize>,
     /// The compression level to use when writing loose objects.
     loose_compression: gix_zlib::Compression,
-    #[cfg(test)]
-    after_missing_index: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Create a new cached handle to the object store with support for additional options.

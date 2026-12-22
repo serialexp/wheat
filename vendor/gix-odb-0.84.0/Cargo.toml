@@ -39,6 +39,7 @@ features = [
 ]
 
 [features]
+gothab-test-faults = []
 parallel = ["gix-features/parallel"]
 serde = [
     "dep:serde",

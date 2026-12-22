@@ -79,7 +79,8 @@ impl Store {
         let start = Instant::now();
         let mut progress = progress.add_child_with_id("Validating".into(), integrity::ProgressId::LooseObjects.into());
         progress.init(None, gix_features::progress::count("loose objects"));
-        for id in self.iter().filter_map(Result::ok) {
+        for id in self.iter() {
+            let id = id.map_err(|_| integrity::Error::Retry)?;
             let object = self
                 .try_find(&id, &mut buf)
                 .map_err(|_| integrity::Error::Retry)?
