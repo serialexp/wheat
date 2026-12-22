@@ -153,39 +153,23 @@ impl ConflictIndex {
     /// Opens the index at `path`, creating it when missing. A file this version cannot
     /// read is emptied: the index holds nothing the views do not.
     pub fn open(path: &Path) -> Result<Self, ConflictIndexError> {
-        let connection = match Self::connect(path) {
-            Ok(connection) => connection,
-            Err(ConflictIndexError::Database(_)) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut file = path.as_os_str().to_owned();
-                    file.push(suffix);
-                    match std::fs::remove_file(&file) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+        let connection = crate::disposable_index::open::<ConflictIndexError>(
+            path,
+            BUSY_TIMEOUT,
+            |connection| {
+                let version: i64 =
+                    connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                if version != SCHEMA_VERSION {
+                    connection.execute_batch(DROP)?;
+                    connection.execute_batch(SCHEMA)?;
+                    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 }
-                Self::connect(path)?
-            }
-            Err(error) => return Err(error),
-        };
+                Ok(())
+            },
+        )?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
-    }
-
-    fn connect(path: &Path) -> Result<Connection, ConflictIndexError> {
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "NORMAL")?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != SCHEMA_VERSION {
-            connection.execute_batch(DROP)?;
-            connection.execute_batch(SCHEMA)?;
-            connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        Ok(connection)
     }
 
     /// The connection. A panic mid-statement leaves an open transaction that rolls

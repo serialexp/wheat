@@ -303,6 +303,43 @@ async fn the_index_persists_and_rebuilds_from_a_damaged_file() {
     );
 }
 
+/// Invalid private entries must be refused before SQLite is opened or cache
+/// recovery can remove any of them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn rejects_nonregular_frontier_index_entries() {
+    use std::fs;
+
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        for invalid_kind in ["directory", "hard link", "dangling symlink"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("frontiers.sqlite");
+            let invalid = directory.path().join(format!("frontiers.sqlite{suffix}"));
+            let sentinel = directory.path().join("sentinel");
+            match invalid_kind {
+                "directory" => fs::create_dir(&invalid).unwrap(),
+                "hard link" => {
+                    fs::write(&sentinel, b"sentinel").unwrap();
+                    fs::hard_link(&sentinel, &invalid).unwrap();
+                }
+                "dangling symlink" => std::os::unix::fs::symlink(&sentinel, &invalid).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(FrontierIndex::open(&path), Err(wheat_store::FrontierIndexError::File(ref error)) if error.kind() == std::io::ErrorKind::InvalidData),
+                "invalid frontier index entry {suffix:?} ({invalid_kind}) was not refused at the boundary"
+            );
+            assert!(fs::symlink_metadata(&invalid).is_ok());
+            if invalid_kind == "hard link" {
+                assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+            }
+            if !suffix.is_empty() {
+                assert!(!path.exists(), "SQLite opened before checking {suffix:?}");
+            }
+        }
+    }
+}
+
 /// A label that moves leaves its old view out of the index: new work under the old
 /// view is no longer written for it.
 #[tokio::test]

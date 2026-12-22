@@ -31,22 +31,26 @@ use thiserror::Error;
 use uuid::Uuid;
 use wheat_core::{
     BundleFileRecord, BundleManifestRecord, CHUNKED_CONTENT_THRESHOLD, ContentId, ContentSetId,
-    InventoryRecord, RepositoryStateId, StoreRecordError, VerifiedContent,
-    decode_bundle_content_chunk, decode_bundle_manifest, encode_bundle_content_chunk,
-    encode_bundle_manifest,
+    InventoryRecord, MAX_PUBLISH_RECEIPTS, PUBLISH_RECEIPT_ENCODED_SIZE,
+    REPOSITORY_HEAD_ENCODED_SIZE, RepositoryStateId, StoreRecordError, VerifiedContent,
+    decode_bundle_content_chunk, decode_bundle_manifest, decode_repository_head,
+    encode_bundle_content_chunk, encode_bundle_manifest,
 };
 
 use crate::{
     CollectionError, ContentSetCursor, ContentSetStore, ContentStore, ContentStoreError,
-    LocalPublicationStore, ObjectStoreError, PackedObjectStore, PendingRepository,
-    PublicationError, PublicationStore, RepositoriesDirectory, RepositoryDirectory,
-    RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError, RepositoryReader,
+    ObjectStoreError, PackedObjectStore, PendingRepository, PublicationError,
+    RepositoriesDirectory, RepositoryDirectory, RepositoryDirectoryError, RepositoryHead,
+    RepositoryPublicationError, RepositoryReader,
     directory_fs::Directory,
+    durability::{MAX_STAGE_DIRECTORY_DEPTH, check_stage_depth},
     packed::files::{StoreFile, classify},
+    repositories_directory::{HEAD_FILE, HEADS},
 };
 
 pub(crate) const MANIFEST: &str = "bundle.manifest";
 pub(crate) const STRUCTURE: &str = "structure";
+pub(crate) const STORAGE: &str = "storage";
 pub(crate) const CONTENT_LIST: &str = "content.list";
 pub(crate) const CONTENT: &str = "content";
 pub(crate) const COPY_BUFFER_BYTES: usize = 1 << 20;
@@ -127,19 +131,19 @@ impl RepositoriesDirectory {
             return Err(BundleError::Missing(network));
         }
         let pending = RepositoryDirectory::new(destination).begin_create()?;
-        let structure = pending.verified_directory()?.root().join(STRUCTURE);
+        let structure = create_child(pending.stage_handle(), STRUCTURE)?;
+        let storage = create_child(&structure, STORAGE)?;
         let repositories = directory.repositories()?;
         let mut files = Vec::new();
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
+        let mut parents = PayloadParents::new(&structure, 1).with_storage(&storage);
         for file in directory.files()? {
-            let target = structure.join(&file.path);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let (parent, leaf) = parents.enter(&file.path, true)?;
             let digest = copy_hashed(
                 &directory.root().join(&file.path),
                 file.len,
-                &target,
+                parent,
+                leaf,
                 &mut buffer,
             )?;
             files.push(BundleFileRecord {
@@ -151,6 +155,8 @@ impl RepositoriesDirectory {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(StructureExport {
             pending,
+            structure,
+            storage,
             network,
             repositories,
             files,
@@ -163,6 +169,8 @@ impl RepositoriesDirectory {
 #[derive(Debug)]
 pub struct StructureExport {
     pending: PendingRepository,
+    structure: Directory,
+    storage: Directory,
     network: Uuid,
     repositories: Vec<Uuid>,
     files: Vec<BundleFileRecord>,
@@ -201,27 +209,46 @@ impl StructureExport {
         );
         let Self {
             mut pending,
+            structure,
+            storage,
             network,
             repositories,
             files,
         } = self;
-        let stage = pending.verified_directory()?.root().to_path_buf();
-        let structure = stage.join(STRUCTURE);
-        let listing = copy_content(&stage, &structure, &repositories, content, limits).await?;
+        let stage = pending.verified_directory()?.root();
+        let stage_handle = pending.stage_handle();
+        verify_child(stage_handle, STRUCTURE, &structure)?;
+        verify_child(&structure, STORAGE, &storage)?;
+        let list = create_child(stage_handle, CONTENT_LIST)?;
+        let target = create_child(stage_handle, CONTENT)?;
+        let storage_path = stage.join(STRUCTURE).join(STORAGE);
+        let content_path = stage.join(CONTENT);
+        let listing = copy_content(
+            &storage_path,
+            &content_path,
+            &structure,
+            &list,
+            &repositories,
+            content,
+            limits,
+        )
+        .await?;
 
         pending.verified_directory()?;
-        validate(&stage, &structure, &listing.states).await?;
+        verify_child(stage_handle, STRUCTURE, &structure)?;
+        verify_child(&structure, STORAGE, &storage)?;
+        verify_child(stage_handle, CONTENT, &target)?;
+        validate(&storage_path, &content_path, &listing.states).await?;
 
         // Opening the stores left files only a running store needs; they are not part
         // of the bundle, and what was listed must still be what is there.
-        let stage_handle = pending.stage_handle();
-        let structure_handle = stage_handle.child(OsStr::new(STRUCTURE))?;
-        remove_skipped(&structure_handle.child(OsStr::new("storage"))?, 2)?;
-        remove_skipped(&stage_handle.child(OsStr::new(CONTENT))?, 1)?;
+        remove_skipped(&storage, 2)?;
+        remove_skipped(&target, 1)?;
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
+        let mut parents = PayloadParents::new(&structure, 1).with_storage(&storage);
         for file in &files {
-            let path = structure.join(&file.path);
-            if hash_file(&path, &mut buffer)? != (file.length, file.digest) {
+            let (parent, leaf) = parents.enter(Path::new(&file.path), false)?;
+            if hash_file(parent.read_file(leaf)?, &mut buffer)? != (file.length, file.digest) {
                 return Err(BundleError::Changed(PathBuf::from(&file.path)));
             }
         }
@@ -235,9 +262,13 @@ impl StructureExport {
             content_chunks: listing.chunks,
         };
         pending.verified_directory()?;
+        verify_child(stage_handle, STRUCTURE, &structure)?;
+        verify_child(&structure, STORAGE, &storage)?;
+        verify_child(stage_handle, CONTENT, &target)?;
+        verify_child(stage_handle, CONTENT_LIST, &list)?;
         let encoded = encode_bundle_manifest(&manifest)?;
         check_bundle_record_size(encoded.len(), MAX_MANIFEST_BYTES)?;
-        write_new(&stage.join(MANIFEST), &encoded)?;
+        write_new(stage_handle, OsStr::new(MANIFEST), &encoded)?;
         pending.sync_stage()?;
         pending.install()?;
         pending.sync_parent()?;
@@ -257,28 +288,33 @@ struct Listing {
 /// state lists in `required_content`, once, in ID order.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn copy_content(
-    stage: &Path,
-    structure: &Path,
+    storage_path: &Path,
+    content_path: &Path,
+    structure: &Directory,
+    list: &Directory,
     repositories: &[Uuid],
     source: &ContentStore,
     limits: ExportLimits,
 ) -> Result<Listing, BundleError> {
-    let pool = PackedObjectStore::open(structure.join("storage"))?;
+    let pool = PackedObjectStore::open(storage_path)?;
+    let bundle = PackedObjectStore::open_deferred(content_path)?;
     let pool_content = pool.content_store();
     let reader = RepositoryReader::new(&pool, &pool_content);
     let mut states = BTreeSet::new();
     let mut roots = BTreeSet::new();
-    for repository in repositories {
-        let head = read_head(structure, *repository)?;
-        let state = reader.envelope(head.envelope).await?.state;
-        if states.insert(state) {
-            roots.insert(reader.state(state).await?.required_content);
+    if !repositories.is_empty() {
+        let heads = structure.child(OsStr::new(HEADS))?;
+        let mut head_bytes = Vec::new();
+        for repository in repositories {
+            let head = read_stage_head(&heads, *repository, &mut head_bytes)?;
+            let state = reader.envelope(head.envelope).await?.state;
+            if states.insert(state) {
+                roots.insert(reader.state(state).await?.required_content);
+            }
         }
     }
     let mut merged = Merged::new(&ContentSetStore::new(&pool), &roots).await?;
 
-    fs::create_dir(stage.join(CONTENT_LIST))?;
-    let bundle = PackedObjectStore::open_deferred(stage.join(CONTENT))?;
     let target = bundle.content_store();
     let mut listing = Listing {
         states,
@@ -318,7 +354,7 @@ async fn copy_content(
         if chunk.len() == chunk_entries {
             listing
                 .chunks
-                .push(write_chunk(stage, listing.chunks.len(), &chunk)?);
+                .push(write_chunk(list, listing.chunks.len(), &chunk)?);
             chunk.clear();
         }
     }
@@ -326,7 +362,7 @@ async fn copy_content(
     if !chunk.is_empty() {
         listing
             .chunks
-            .push(write_chunk(stage, listing.chunks.len(), &chunk)?);
+            .push(write_chunk(list, listing.chunks.len(), &chunk)?);
     }
     drop((target, pool_content));
     // Closing a deferred store publishes what it wrote ahead into its segments.
@@ -349,27 +385,24 @@ pub(crate) fn put_batch(
 }
 
 fn write_chunk(
-    stage: &Path,
+    list: &Directory,
     index: usize,
     chunk: &[InventoryRecord],
 ) -> Result<[u8; 32], BundleError> {
     let bytes = encode_bundle_content_chunk(chunk.iter().copied())?;
-    write_new(
-        &stage.join(CONTENT_LIST).join(format!("{index:06}")),
-        &bytes,
-    )?;
+    write_new(list, OsStr::new(&format!("{index:06}")), &bytes)?;
     Ok(*blake3::hash(&bytes).as_bytes())
 }
 
 /// Validates each of `states` against the staged structure and the staged content.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn validate(
-    stage: &Path,
-    structure: &Path,
+    storage_path: &Path,
+    content_path: &Path,
     states: &BTreeSet<RepositoryStateId>,
 ) -> Result<(), BundleError> {
-    let pool = PackedObjectStore::open(structure.join("storage"))?;
-    let content = PackedObjectStore::open(stage.join(CONTENT))?;
+    let pool = PackedObjectStore::open(storage_path)?;
+    let content = PackedObjectStore::open(content_path)?;
     let store = content.content_store();
     let reader = RepositoryReader::new(&pool, &store);
     for state in states {
@@ -381,12 +414,36 @@ async fn validate(
     Ok(())
 }
 
-fn read_head(structure: &Path, repository: Uuid) -> Result<RepositoryHead, BundleError> {
-    let path = structure
-        .join("heads")
-        .join(repository.as_simple().to_string())
-        .join("repository.head");
-    Ok(LocalPublicationStore::new(path).read()?)
+/// An isolated stage has no concurrent publisher, so it needs no head lock.
+pub(crate) fn read_stage_head(
+    heads: &Directory,
+    repository: Uuid,
+    bytes: &mut Vec<u8>,
+) -> Result<RepositoryHead, PublicationError> {
+    let mut name = Uuid::encode_buffer();
+    let opened = heads
+        .child(OsStr::new(repository.simple().encode_lower(&mut name)))
+        .and_then(|directory| directory.read_file(OsStr::new(HEAD_FILE)));
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(PublicationError::Missing);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Bound reads before decoding since an imported head comes from outside the store.
+    const MAX_HEAD_BYTES: u64 =
+        (REPOSITORY_HEAD_ENCODED_SIZE + MAX_PUBLISH_RECEIPTS * PUBLISH_RECEIPT_ENCODED_SIZE) as u64;
+    bytes.clear();
+    file.take(MAX_HEAD_BYTES + 1).read_to_end(bytes)?;
+    if bytes.len() as u64 > MAX_HEAD_BYTES {
+        return Err(PublicationError::CorruptHead);
+    }
+    let head = decode_repository_head(bytes).map_err(|_| PublicationError::CorruptHead)?;
+    Ok(RepositoryHead {
+        generation: head.generation,
+        envelope: head.envelope,
+    })
 }
 
 /// The sorted union of content sets, read through one cursor each.
@@ -546,22 +603,24 @@ fn portable(path: &Path) -> Result<String, BundleError> {
 pub(crate) fn copy_hashed(
     source: &Path,
     len: u64,
-    target: &Path,
+    parent: &Directory,
+    leaf: &OsStr,
     buffer: &mut [u8],
 ) -> Result<[u8; 32], BundleError> {
     let file = File::open(source)?;
-    copy_opened_hashed(file, source, len, target, buffer)
+    copy_opened_hashed(file, source, len, parent, leaf, buffer)
 }
 
 pub(crate) fn copy_opened_hashed(
     file: File,
     source: &Path,
     len: u64,
-    target: &Path,
+    parent: &Directory,
+    leaf: &OsStr,
     buffer: &mut [u8],
 ) -> Result<[u8; 32], BundleError> {
     let mut reader = file.take(len);
-    let mut writer = File::create_new(target)?;
+    let mut writer = parent.create_file(leaf)?;
     let mut hasher = blake3::Hasher::new();
     let mut copied = 0_u64;
     loop {
@@ -583,9 +642,8 @@ pub(crate) fn copy_opened_hashed(
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// The length and digest of the file at `path`.
-fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<(u64, [u8; 32]), BundleError> {
-    let mut file = File::open(path)?;
+/// The length and digest of a file opened relative to the held stage.
+fn hash_file(mut file: File, buffer: &mut [u8]) -> Result<(u64, [u8; 32]), BundleError> {
     let mut hasher = blake3::Hasher::new();
     let mut length = 0_u64;
     loop {
@@ -599,11 +657,131 @@ fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<(u64, [u8; 32]), BundleEr
     Ok((length, *hasher.finalize().as_bytes()))
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
-    let mut file = File::create_new(path)?;
+fn write_new(parent: &Directory, leaf: &OsStr, bytes: &[u8]) -> Result<(), BundleError> {
+    let mut file = parent.create_file(leaf)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Creates a stage directory exclusively. The terminal stage sync persists it.
+pub(crate) fn create_child(parent: &Directory, name: &str) -> io::Result<Directory> {
+    let name = OsStr::new(name);
+    parent.mkdir(name)?;
+    parent.child(name)
+}
+
+/// Checks a held stage child before handing its pathname to a packed backend,
+/// or before publishing the stage. The namespace must remain stable during the
+/// backend handoff; this check does not pin a pathname for that backend.
+pub(crate) fn verify_child(parent: &Directory, name: &str, held: &Directory) -> io::Result<()> {
+    if !parent.matches(OsStr::new(name), held)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stage payload directory was replaced",
+        ));
+    }
+    Ok(())
+}
+
+/// A depth-bounded directory cursor for sorted payload paths. Siblings reuse
+/// their held parent; moving to a new subtree opens only its new suffix. No
+/// descriptor cache grows with the number of directories in the bundle.
+pub(crate) struct PayloadParents<'a> {
+    root: &'a Directory,
+    root_depth: usize,
+    storage: Option<&'a Directory>,
+    under_storage: bool,
+    path: PathBuf,
+    children: Vec<Directory>,
+    prefix_limit: usize,
+    deep_parent: Option<Directory>,
+}
+
+impl<'a> PayloadParents<'a> {
+    pub(crate) fn new(root: &'a Directory, root_depth: usize) -> Self {
+        Self {
+            root,
+            root_depth,
+            storage: None,
+            under_storage: false,
+            path: PathBuf::new(),
+            children: Vec::new(),
+            prefix_limit: MAX_STAGE_DIRECTORY_DEPTH - root_depth,
+            deep_parent: None,
+        }
+    }
+
+    /// Keep a shallow prefix plus the active parent when a copy holds two cursors.
+    pub(crate) fn with_prefix_limit(mut self, limit: usize) -> Self {
+        self.prefix_limit = self.prefix_limit.min(limit);
+        self
+    }
+
+    /// Route copies of storage through the same handle used to authenticate the
+    /// packed backend handoff, without reopening it under the stage pathname.
+    pub(crate) fn with_storage(mut self, storage: &'a Directory) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    pub(crate) fn enter<'p>(
+        &mut self,
+        path: &'p Path,
+        create: bool,
+    ) -> io::Result<(&Directory, &'p OsStr)> {
+        let (root, path, under_storage) = match self.storage.zip(path.strip_prefix(STORAGE).ok()) {
+            Some((storage, relative)) => (storage, relative, true),
+            None => (self.root, path, false),
+        };
+        if self.under_storage != under_storage {
+            self.children.clear();
+            self.deep_parent = None;
+            self.path.clear();
+            self.under_storage = under_storage;
+        }
+        let leaf = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = path.parent().expect("a file with a leaf has a parent path");
+        if parent != self.path {
+            let common = self
+                .path
+                .iter()
+                .zip(parent)
+                .take_while(|(a, b)| a == b)
+                .count();
+            self.children.truncate(common);
+            self.deep_parent = None;
+            let root_depth = self.root_depth + usize::from(under_storage);
+            for (depth, part) in parent.iter().enumerate().skip(self.children.len()) {
+                check_stage_depth(root_depth + depth + 1)?;
+                let directory = self.current(root);
+                let child = match directory.child(part) {
+                    Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                        // This is an isolated stage, with no competing creator and
+                        // one terminal durability barrier instead of one per mkdir.
+                        directory.mkdir(part)?;
+                        directory.child(part)?
+                    }
+                    child => child?,
+                };
+                if depth < self.prefix_limit {
+                    self.children.push(child);
+                } else {
+                    self.deep_parent = Some(child);
+                }
+            }
+            self.path.clear();
+            self.path.push(parent);
+        }
+        Ok((self.current(root), leaf))
+    }
+
+    fn current<'d>(&'d self, root: &'d Directory) -> &'d Directory {
+        self.deep_parent
+            .as_ref()
+            .or_else(|| self.children.last())
+            .unwrap_or(root)
+    }
 }
 
 /// Removes the locks and lookup indexes that only a running store keeps, with
@@ -620,4 +798,47 @@ pub(crate) fn remove_skipped(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_cursor_keeps_only_prefix_and_current_parent_and_reuses_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open(temp.path()).unwrap();
+        let a = Path::new("shared/branch/a/file");
+        let b = Path::new("shared/branch/b/file");
+        let mut writer = PayloadParents::new(&root, 0);
+        for path in [a, b] {
+            let (parent, leaf) = writer.enter(path, true).unwrap();
+            parent.create_file(leaf).unwrap();
+        }
+        drop(writer);
+
+        let mut reader = PayloadParents::new(&root, 0).with_prefix_limit(1);
+        let (parent, leaf) = reader.enter(a, false).unwrap();
+        parent.read_file(leaf).unwrap();
+        assert_eq!(reader.children.len(), 1);
+        assert!(reader.deep_parent.is_some());
+        assert!(reader.enter(b, false).unwrap().0.has_file(leaf).unwrap());
+
+        // Disturb the nominal pathname of the current parent while leaving its
+        // held directory intact. A sibling lookup must not walk ancestors again.
+        let branch = root
+            .child(OsStr::new("shared"))
+            .unwrap()
+            .child(OsStr::new("branch"))
+            .unwrap();
+        branch
+            .replace(OsStr::new("b"), OsStr::new("moved"))
+            .unwrap();
+        let (parent, sibling) = reader
+            .enter(Path::new("shared/branch/b/other"), false)
+            .unwrap();
+        assert_eq!(sibling, OsStr::new("other"));
+        assert!(parent.has_file(leaf).unwrap());
+        assert!(reader.enter(a, false).unwrap().0.has_file(leaf).unwrap());
+    }
 }

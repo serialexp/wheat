@@ -231,16 +231,7 @@ async fn finishing_an_export_refuses_a_redirected_stage_before_writing() {
         .repositories
         .export_network(built.network_id, &bundle)
         .unwrap();
-    let stage = fs::read_dir(fixture.root())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".bundle.wheat-stage-")
-        })
-        .unwrap();
+    let stage = export_stage(fixture.root(), "bundle");
     let moved = fixture.root().join("original-stage");
     fs::rename(&stage, &moved).unwrap();
     let replacement = tempfile::tempdir().unwrap();
@@ -258,4 +249,56 @@ async fn finishing_an_export_refuses_a_redirected_stage_before_writing() {
     assert!(!bundle.exists());
     assert!(stage.is_symlink());
     assert!(moved.is_dir());
+}
+
+#[cfg(unix)]
+fn export_stage(root: &Path, name: &str) -> std::path::PathBuf {
+    let prefix = format!(".{name}.wheat-stage-");
+    fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finishing_an_export_refuses_a_replaced_structure_even_with_identical_bytes() {
+    let built = built().await;
+    let fixture = &built.fixture;
+    let bundle = fixture.root().join("bundle");
+    let other = fixture.root().join("other");
+    let export = fixture
+        .repositories
+        .export_network(built.network_id, &bundle)
+        .unwrap();
+    let replacement = fixture
+        .repositories
+        .export_network(built.network_id, &other)
+        .unwrap();
+    assert_eq!(export.files(), replacement.files());
+
+    let stage = export_stage(fixture.root(), "bundle");
+    let other_stage = export_stage(fixture.root(), "other");
+    let original = fixture.root().join("original-structure");
+    fs::rename(stage.join("structure"), &original).unwrap();
+    fs::rename(other_stage.join("structure"), stage.join("structure")).unwrap();
+
+    let result = export.finish(&fixture.content.content_store()).await;
+    assert!(
+        result.is_err(),
+        "accepted a replacement structure: {result:?}"
+    );
+    assert!(!bundle.exists());
+    assert!(
+        !stage.exists(),
+        "failed export left its private stage behind"
+    );
+    assert!(original.is_dir());
+    drop(replacement);
 }

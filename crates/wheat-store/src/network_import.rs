@@ -22,15 +22,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
 use thiserror::Error;
 use uuid::Uuid;
 use wheat_core::{
-    BundleManifestRecord, CHUNKED_CONTENT_THRESHOLD, ContentId, RepositoryLocationRecord,
-    RepositoryStateId, VerifiedContent,
+    BundleManifestRecord, CHUNKED_CONTENT_THRESHOLD, ContentId, RepositoryEnvelopeId,
+    RepositoryLocationRecord, RepositoryStateId, VerifiedContent,
 };
 
 use crate::directory_fs::{Directory, PrivateFileMultipleLinks};
@@ -39,12 +39,13 @@ use crate::{
     BundleError, CollectionError, ContentSetStore, ContentStore, ContentStoreError,
     NetworkDirectory, ObjectStoreError, PackedObjectStore, PendingRepository, PlacedRepository,
     PublicationError, PublicationStore, RepositoriesDirectory, RepositoriesDirectoryError,
-    RepositoryDirectory, RepositoryDirectoryError, RepositoryHead, RepositoryPublicationError,
-    RepositoryReader, bundle_content_directory, bundle_structure_directory,
+    RepositoryDirectory, RepositoryDirectoryError, RepositoryPublicationError, RepositoryReader,
+    bundle_content_directory, bundle_structure_directory,
     network_bundle::{
-        CONTENT, CONTENT_LIST, COPY_BUFFER_BYTES, MANIFEST, Merged, STRUCTURE, copy_hashed,
-        copy_opened_hashed, put_batch, read_bundle_content_chunk_at, read_bundle_manifest_at,
-        remove_skipped,
+        CONTENT, CONTENT_LIST, COPY_BUFFER_BYTES, MANIFEST, Merged, PayloadParents, STORAGE,
+        STRUCTURE, copy_hashed, copy_opened_hashed, create_child, put_batch,
+        read_bundle_content_chunk_at, read_bundle_manifest_at, read_stage_head, remove_skipped,
+        verify_child,
     },
     packed::bundle_source::BundleSource,
     repositories_directory::{
@@ -244,7 +245,7 @@ impl RepositoriesDirectory {
                 Path::new(HEADS)
                     .join(repository.as_simple().to_string())
                     .join(HEAD_FILE)
-            } else if file.path.starts_with("storage") {
+            } else if file.path.starts_with(STORAGE) {
                 file.path.clone()
             } else {
                 continue;
@@ -280,7 +281,7 @@ impl RepositoriesDirectory {
 
     async fn place(
         &self,
-        incoming: Incoming,
+        mut incoming: Incoming,
         names: &[(Uuid, String)],
         content: &ContentStore,
         limits: ImportLimits,
@@ -323,22 +324,42 @@ impl RepositoriesDirectory {
                 directory.root().to_path_buf(),
                 Some(networks),
             )?;
-            let stage = NetworkDirectory::new(staged.verified_directory()?.root());
+            let stage = NetworkDirectory::new(staged.directory().root());
+            let stage_handle = staged.stage_handle();
+            let storage = create_child(stage_handle, STORAGE)?;
             let structure = match &feed {
                 Feed::Bundle { directory, .. } => Some(directory.child(OsStr::new(STRUCTURE))?),
                 Feed::Directory(_) => None,
             };
-            copy_incoming(&incoming.files, stage.root(), structure.as_ref())?;
+            // A manifest is not required to list files in order. Group siblings
+            // so both copy cursors open each directory only once per pass.
+            incoming.files.sort_unstable_by(|a, b| a.to.cmp(&b.to));
+            copy_incoming(&incoming.files, stage_handle, &storage, structure.as_ref())?;
             drop(structure);
+            let heads = optional_child(stage_handle, OsStr::new(HEADS))?;
+            let mut head_bytes = Vec::new();
+            let mut envelopes = BTreeSet::new();
             for repository in &incoming.repositories {
-                if !network_has_head(staged.stage_handle(), *repository)? {
-                    return Err(BundleError::Mismatch(stage.head(*repository)).into());
-                }
+                let missing = || BundleError::Mismatch(stage.head(*repository));
+                let heads = heads.as_ref().ok_or_else(missing)?;
+                let head =
+                    read_stage_head(heads, *repository, &mut head_bytes).map_err(|error| {
+                        match error {
+                            PublicationError::Missing => ImportError::from(missing()),
+                            error => error.into(),
+                        }
+                    })?;
+                envelopes.insert(head.envelope);
             }
             add_content(content, &feed, limits).await?;
             staged.verified_directory()?;
-            validate_stage(&stage, &incoming.repositories, content).await?;
-            remove_skipped(&staged.stage_handle().child(OsStr::new("storage"))?, 1)?;
+            verify_child(stage_handle, STORAGE, &storage)?;
+            validate_stage(&stage.storage(), envelopes, content).await?;
+            remove_skipped(&storage, 1)?;
+            verify_child(stage_handle, STORAGE, &storage)?;
+            if let Some(heads) = &heads {
+                verify_child(stage_handle, HEADS, heads)?;
+            }
             staged.sync_stage()?;
             (Some(staged), None, None)
         };
@@ -617,41 +638,34 @@ fn network_path(path: &str, heads: &BTreeMap<PathBuf, Uuid>) -> Option<PathBuf> 
         }
     }
     let relative = PathBuf::from(path);
-    let in_store = count > 1 && first == "storage";
+    let in_store = count > 1 && first == STORAGE;
     (in_store || heads.contains_key(&relative)).then_some(relative)
 }
 
 fn copy_incoming(
     files: &[IncomingFile],
-    stage: &Path,
+    stage: &Directory,
+    storage: &Directory,
     structure: Option<&Directory>,
 ) -> Result<(), ImportError> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
+    let mut targets = PayloadParents::new(stage, 0).with_storage(storage);
+    // Leave room for the full destination ancestry and both files. The source
+    // pins the active parent and retains its common shallow prefix across moves.
+    const SOURCE_PREFIX_LIMIT: usize = 8;
+    let mut sources =
+        structure.map(|root| PayloadParents::new(root, 1).with_prefix_limit(SOURCE_PREFIX_LIMIT));
     for file in files {
-        let target = stage.join(&file.to);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let digest = if let Some(structure) = structure {
-            let leaf = file
-                .to
-                .file_name()
-                .expect("bundle structure path has a leaf");
-            let parents = file
-                .to
-                .parent()
-                .expect("bundle structure file has a parent");
-            let mut current = None;
-            for part in parents {
-                current = Some(current.as_ref().unwrap_or(structure).child(part)?);
-            }
-            let opened = current.as_ref().unwrap_or(structure).read_file(leaf)?;
+        let (parent, leaf) = targets.enter(&file.to, true)?;
+        let digest = if let Some(sources) = &mut sources {
+            let (source, source_leaf) = sources.enter(&file.to, false)?;
+            let opened = source.read_file(source_leaf)?;
             if opened.metadata()?.len() != file.length {
                 return Err(BundleError::Mismatch(file.from.clone()).into());
             }
-            copy_opened_hashed(opened, &file.from, file.length, &target, &mut buffer)?
+            copy_opened_hashed(opened, &file.from, file.length, parent, leaf, &mut buffer)?
         } else {
-            copy_hashed(&file.from, file.length, &target, &mut buffer)?
+            copy_hashed(&file.from, file.length, parent, leaf, &mut buffer)?
         };
         if file.digest.is_some_and(|expected| expected != digest) {
             return Err(BundleError::Mismatch(file.from.clone()).into());
@@ -827,16 +841,15 @@ impl<'a> Adder<'a> {
 /// `content`.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn validate_stage(
-    stage: &NetworkDirectory,
-    repositories: &[Uuid],
+    storage: &Path,
+    envelopes: BTreeSet<RepositoryEnvelopeId>,
     content: &ContentStore,
 ) -> Result<(), ImportError> {
-    let pool = PackedObjectStore::open(stage.storage())?;
+    let pool = PackedObjectStore::open(storage)?;
     let reader = RepositoryReader::new(&pool, content);
     let mut states = BTreeSet::<RepositoryStateId>::new();
-    for repository in repositories {
-        let head: RepositoryHead = stage.publications(*repository).read()?;
-        states.insert(reader.envelope(head.envelope).await?.state);
+    for envelope in envelopes {
+        states.insert(reader.envelope(envelope).await?.state);
     }
     for state in states {
         reader.validate_complete(state).await?;

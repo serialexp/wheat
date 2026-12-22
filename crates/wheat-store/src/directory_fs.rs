@@ -826,6 +826,50 @@ impl PrivateDirectory {
         }
     }
 
+    pub(crate) fn provision_child(&self, name: &OsStr, durable: bool) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let directory = match self.directory.child(name) {
+                Ok(child) => child,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match self.directory.mkdir(name) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(error) => return Err(error),
+                    }
+                    self.directory.child(name)?
+                }
+                Err(error) => return Err(error),
+            };
+            if durable {
+                self.sync()?;
+            }
+            Ok(Self { directory })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let path = self.path.join(name);
+            std::fs::create_dir_all(&path)?;
+            if durable {
+                self.sync()?;
+            }
+            Ok(Self { path })
+        }
+    }
+
+    pub(crate) fn install(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.directory.install(from, &self.directory, to)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let from = self.path.join(from);
+            std::fs::hard_link(&from, self.path.join(to))?;
+            std::fs::remove_file(from)
+        }
+    }
+
     pub(crate) fn create_directory(&self, name: &OsStr) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {

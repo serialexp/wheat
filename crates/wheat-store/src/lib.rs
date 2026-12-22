@@ -37,6 +37,7 @@ mod content_io;
 mod delta;
 mod directory_chunks;
 mod directory_fs;
+mod disposable_index;
 mod durability;
 mod frontier_index;
 pub use frontier_index::{FrontierIndex, FrontierIndexError};

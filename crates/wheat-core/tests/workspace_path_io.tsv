@@ -468,9 +468,6 @@ wheat-server/src/main.rs	main	exchange_dir.is_dir()
 wheat-server/src/main.rs	main	repos_dir.is_dir()
 # Dispatch to the network repository opener using a repository name; storage owns path handling.
 wheat-server/src/registry.rs	Registry::get	opener.open(name)
-# Trusted auxiliary SQLite conflict index: configured path and its engine-owned sidecars, not a repository namespace publication.
-wheat-store/src/conflict_index.rs	ConflictIndex::open	std::fs::remove_file(&file)
-wheat-store/src/conflict_index.rs	ConflictIndex::connect	Connection::open(path)
 # Trusted content GC mark database: configured mark/scratch path and its SQLite durability, not a repository namespace publication.
 wheat-store/src/content_gc.rs	ContentMarks::create	path.exists()
 wheat-store/src/content_gc.rs	ContentMarks::create	Connection::open(path)
@@ -482,30 +479,19 @@ wheat-store/src/content_generation.rs	read_content_generation_index	std::fs::rea
 wheat-store/src/content_generation.rs	read_content_generation	std::fs::read(path)
 wheat-store/src/content_generation.rs	read_content_generation	std::fs::read(content_generation_shard_manifest_path( generations, authority.generation, shard, ))
 # Local content object payload and same-shard temporaries under the configured, store-owned content root.
-wheat-store/src/content_store.rs	ContentStore::write_local_envelope	fs::create_dir_all(parent)
-wheat-store/src/content_store.rs	ContentStore::write_local_envelope	path.exists()
-wheat-store/src/content_store.rs	ContentStore::write_local_envelope	fs::OpenOptions::new() .write(true) .create_new(true) .open(&temporary)
-wheat-store/src/content_store.rs	ContentStore::write_local_envelope	fs::rename(&temporary, &path)
-wheat-store/src/content_store.rs	ContentStore::write_local_envelope	fs::remove_file(&temporary)
-wheat-store/src/content_store.rs	ContentStore::put_whole	fs::create_dir_all(parent)
-wheat-store/src/content_store.rs	ContentStore::put_whole	path.exists()
-wheat-store/src/content_store.rs	ContentStore::put_whole	OpenOptions::new() .write(true) .create_new(true) .open(&temporary)
-wheat-store/src/content_store.rs	ContentStore::put_whole	fs::rename(&temporary, &path)
-wheat-store/src/content_store.rs	ContentStore::put_whole	fs::remove_file(&temporary)
 wheat-store/src/content_store.rs	ContentStore::read_local_raw_envelope	fs::File::open(path)
 # Metadata on an already-open handle or reader; does not resolve a path.
-wheat-store/src/content_store.rs	ContentStore::read_local_raw_envelope	file.metadata()
+wheat-store/src/content_store.rs	read_envelope	file.metadata()
 # Local content object payload and same-shard temporaries under the configured, store-owned content root.
 wheat-store/src/content_store.rs	ContentStore::read_local_logical_length	fs::File::open(self.path(id))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/content_store.rs	ContentStore::read_local_logical_length	file.metadata()
 # Local content object payload and same-shard temporaries under the configured, store-owned content root.
 wheat-store/src/content_store.rs	ContentStore::contains	self.path(id).is_file()
+# SQLite VFS handoff for the three rebuildable indexes after exact entry and parent checks.
+wheat-store/src/disposable_index.rs	open	Connection::open_with_flags(parent.join(name), flags)
 # Legacy packed-store durability API for explicitly supplied trusted payload directories; staged namespace publication uses held handles instead.
 wheat-store/src/durability.rs	sync_directory	File::open(path)
-# Trusted auxiliary SQLite frontier index: configured path and its engine-owned sidecars, not a repository namespace publication.
-wheat-store/src/frontier_index.rs	FrontierIndex::open	std::fs::remove_file(&file)
-wheat-store/src/frontier_index.rs	FrontierIndex::connect	Connection::open(path)
 # Read-only loose segment payload opened by the caller-selected packed-segment reader, not namespace publication.
 wheat-store/src/lib.rs	packed_segment_reader::read_loose_envelope	File::open(path)
 # Metadata on an already-open handle or reader; does not resolve a path.
@@ -539,9 +525,7 @@ wheat-store/src/loose.rs	LooseObjectStore::put_if_absent	fs::remove_file(&tempor
 # Read-only early existence test of the selected, quiesced source network; not filesystem mutation.
 wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	directory.root().is_dir()
 # Creates payload parents only inside the owned output stage; the namespace backend separately owns the stage and final rename.
-wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	fs::create_dir_all(parent)
 # Creates the content listing directory only inside the owned private output stage.
-wheat-store/src/network_bundle.rs	copy_content	fs::create_dir(stage.join(CONTENT_LIST))
 # Standalone read-only bundle inspection; the manifest is decoded after reading. Import uses held descriptors instead.
 wheat-store/src/network_bundle.rs	read_bundle_manifest	fs::read(bundle.join(MANIFEST))
 # Standalone read-only bundle inspection; the chunk digest is verified. Import uses held descriptors instead.
@@ -551,13 +535,9 @@ wheat-store/src/network_bundle.rs	read_bundle_record	file.metadata()
 # Read-only payload read from a quiesced repository; bundle import instead passes an already-open descriptor.
 wheat-store/src/network_bundle.rs	copy_hashed	File::open(source)
 # Payload create only inside the owned output or import stage; it cannot replace an existing file.
-wheat-store/src/network_bundle.rs	copy_opened_hashed	File::create_new(target)
 # Rehashes payload inside the owned stage after validation and before install.
-wheat-store/src/network_bundle.rs	hash_file	File::open(path)
 # Writes payload metadata only inside the owned stage; it cannot replace an existing file.
-wheat-store/src/network_bundle.rs	write_new	File::create_new(path)
 # Creates payload parents only inside the owned import stage, from already depth-checked relative paths.
-wheat-store/src/network_import.rs	copy_incoming	fs::create_dir_all(parent)
 # Metadata on an already-open, no-follow structure file descriptor; does not resolve a path.
 wheat-store/src/network_import.rs	copy_incoming	opened.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
@@ -725,9 +705,6 @@ wheat-store/src/packed/store.rs	retire_repacked_content	fs::remove_file(entry.pa
 # Retired packed payload cleanup within the packed store lifecycle, not public repository namespace cleanup.
 wheat-store/src/packed/sweep.rs	remove_retired	fs::remove_dir_all(root.join(RETIRED_DIRECTORY))
 wheat-store/src/packed/sweep.rs	PackedObjectStore::sweep	fs::create_dir_all(&directory)
-# Trusted auxiliary SQLite path-history index: configured path and its engine-owned sidecars, not a repository namespace publication.
-wheat-store/src/path_history_index.rs	PathHistoryIndex::open	std::fs::remove_file(&file)
-wheat-store/src/path_history_index.rs	PathHistoryIndex::connect	Connection::open(path)
 # Prepares a private UUID head payload directory inside a held stage for the path-based publication API.
 wheat-store/src/repositories_directory.rs	RepositoriesDirectory::create_empty	fs::create_dir_all(stage.head_directory(location.repository))
 # Read-only existence or payload enumeration of the caller-selected repository/network, under quiesce when used for copying; not namespace publication.

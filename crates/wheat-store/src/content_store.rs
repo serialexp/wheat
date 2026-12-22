@@ -1,7 +1,8 @@
 //! Content retention facade and loose reference backend.
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    ffi::OsStr,
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -11,7 +12,7 @@ use std::{
 use thiserror::Error;
 use wheat_core::{ContentChunkManifestRecord, ContentId, ContentMismatch, VerifiedContent};
 
-use crate::{Durability, codec};
+use crate::{Durability, codec, directory_fs::PrivateDirectory};
 
 /// Content to store, with the content it is likely a small change of.
 #[derive(Clone, Copy, Debug)]
@@ -485,8 +486,9 @@ impl ContentStore {
         if let Some(backend) = &self.backend {
             return backend.put_many(&deduplicated.into_values().collect::<Vec<_>>());
         }
+        let root = self.open_write_root()?;
         in_parallel(deduplicated.into_values(), concurrency, |content| {
-            self.put_verified(content)
+            self.put_whole_in(&root, content)
         })
     }
 
@@ -600,8 +602,11 @@ impl ContentStore {
         if let Some(backend) = &self.backend {
             return backend.put_raw_envelopes(envelopes);
         }
+        let root = self.open_write_root()?;
         in_parallel(envelopes, concurrency, |(id, envelope)| {
-            self.write_local_envelope(*id, envelope)
+            self.write_loose(&root, *id, None, || {
+                Ok(std::borrow::Cow::Borrowed(envelope))
+            })
         })
     }
 
@@ -623,53 +628,68 @@ impl ContentStore {
         id: ContentId,
         envelope: &[u8],
     ) -> Result<(), ContentStoreError> {
-        let path = self.path(id);
-        let parent = path.parent().expect("content path has parent");
-        fs::create_dir_all(parent)?;
-        self.sync_root_entries()?;
-
-        if path.exists() {
-            // Already stored (possibly by a concurrent writer).
-            return Ok(());
-        }
-
-        let temporary = parent.join(format!(".{}.{}.tmp", id, std::process::id()));
-        let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(envelope)?;
-            self.durability.sync_file(&file)?;
-            match fs::rename(&temporary, &path) {
-                Ok(()) => {
-                    self.durability.sync_directory(parent)?;
-                    Ok(())
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    self.durability.sync_directory(parent)?;
-                    Ok(())
-                }
-                Err(error) => Err(ContentStoreError::Io(error)),
-            }
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        let root = self.open_write_root()?;
+        self.write_loose(&root, id, None, || Ok(std::borrow::Cow::Borrowed(envelope)))
     }
 
-    /// Persists the directory entries that reach a shard directory: the shard's entry in the
-    /// root and the root's entry in its parent. Do this even when the directories already
-    /// exist: they may be leftovers from a previous attempt whose directory sync failed, and
-    /// must not become an implicitly acknowledged success on retry. Directories above the
-    /// root belong to whoever created the store, so every put costs two syncs here rather
-    /// than one per ancestor up to the filesystem root.
-    fn sync_root_entries(&self) -> Result<(), ContentStoreError> {
-        let root = nonempty_path(&self.root);
-        self.durability.sync_directory(root)?;
-        if let Some(parent) = nonempty_parent(root) {
-            self.durability.sync_directory(parent)?;
+    fn open_write_root(&self) -> io::Result<PrivateDirectory> {
+        let path = nonempty_path(&self.root);
+        if let (Some(parent), Some(name)) = (nonempty_parent(path), path.file_name()) {
+            let parent = PrivateDirectory::open(parent, true)?;
+            parent.provision_child(name, self.durability == Durability::Durable)
+        } else {
+            PrivateDirectory::open(path, false)
+        }
+    }
+
+    fn write_loose<'a>(
+        &self,
+        root: &PrivateDirectory,
+        id: ContentId,
+        expected: Option<&[u8]>,
+        encode: impl FnOnce() -> Result<std::borrow::Cow<'a, [u8]>, ContentStoreError>,
+    ) -> Result<(), ContentStoreError> {
+        let mut hex = [0; 64];
+        hex::encode_to_slice(id.as_bytes(), &mut hex).expect("digest has fixed size");
+        let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
+        let leaf = OsStr::new(&hex[2..]);
+        let durable = self.durability == Durability::Durable;
+        // Resync the root even on retries: a previous writer may have created
+        // the shard but failed its directory barrier before acknowledging it.
+        let shard = root.provision_child(OsStr::new(&hex[..2]), durable)?;
+        let verify = |file| {
+            if let Some(expected) = expected {
+                self.verify_existing(id, expected, file)?;
+            }
+            if durable {
+                shard.sync()?;
+            }
+            Ok(())
+        };
+        match shard.read_file(leaf) {
+            Ok(file) => return verify(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        let encoded = encode()?;
+        let name = format!(".{hex}.{}.tmp", uuid::Uuid::new_v4().simple());
+        let temporary = OsStr::new(&name);
+        let mut file = shard.create_file(temporary)?;
+        let published = (|| -> io::Result<()> {
+            file.write_all(&encoded)?;
+            self.durability.sync_file(&file)?;
+            shard.install(temporary, leaf)
+        })();
+        if let Err(error) = published {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                shard.unlink(temporary)?;
+                return verify(shard.read_file(leaf)?);
+            }
+            let _ = shard.unlink(temporary);
+            return Err(error.into());
+        }
+        if durable {
+            shard.sync()?;
         }
         Ok(())
     }
@@ -708,47 +728,21 @@ impl ContentStore {
         if let Some(backend) = &self.backend {
             return backend.put_many(&[content]);
         }
+        let root = self.open_write_root()?;
+        self.put_whole_in(&root, content)
+    }
+
+    fn put_whole_in(
+        &self,
+        root: &PrivateDirectory,
+        content: VerifiedContent<&[u8]>,
+    ) -> Result<(), ContentStoreError> {
         let (id, bytes) = (content.id(), content.into_inner());
-        let path = self.path(id);
-        let parent = path.parent().expect("content path has parent");
-        fs::create_dir_all(parent)?;
-        self.sync_root_entries()?;
-
-        if path.exists() {
-            self.verify_existing(id, bytes)?;
-            // The file may have been renamed by an attempt that subsequently
-            // failed its parent-directory sync.
-            self.durability.sync_directory(parent)?;
-            return Ok(());
-        }
-
-        let encoded =
-            codec::encode_envelope(bytes).map_err(|error| codec_error(id, usize::MAX, error))?;
-        let temporary = parent.join(format!(".{}.{}.tmp", id, std::process::id()));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&encoded)?;
-            self.durability.sync_file(&file)?;
-            match fs::rename(&temporary, &path) {
-                Ok(()) => {
-                    self.durability.sync_directory(parent)?;
-                    Ok(())
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    self.verify_existing(id, bytes)?;
-                    self.durability.sync_directory(parent)?;
-                    Ok(())
-                }
-                Err(error) => Err(ContentStoreError::Io(error)),
-            }
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        self.write_loose(root, id, Some(bytes), || {
+            codec::encode_envelope(bytes)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|error| codec_error(id, usize::MAX, error))
+        })
     }
 
     #[tracing::instrument(name = "content_get", level = "debug", skip_all)]
@@ -780,16 +774,14 @@ impl ContentStore {
         id: ContentId,
     ) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
         let path = self.path(id);
-        let mut file = match fs::File::open(path) {
+        let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ContentStoreError::Missing(id));
             }
             Err(error) => return Err(ContentStoreError::Io(error)),
         };
-        let physical_length = file.metadata()?.len();
-        codec::read_envelope_file_raw(&mut file, physical_length)
-            .map_err(|error| envelope_file_error(id, error))
+        read_envelope(file, id)
     }
 
     /// The byte length of `id`'s content, from stored metadata alone. No payload is read
@@ -906,8 +898,19 @@ impl ContentStore {
         &self,
         id: ContentId,
         expected_bytes: &[u8],
+        file: fs::File,
     ) -> Result<(), ContentStoreError> {
-        let actual_bytes = self.get(id)?;
+        let (header, payload) = read_envelope(file, id)?;
+        let initial = std::cell::RefCell::new(Some(StoredContent::Envelope(header, payload)));
+        let actual_bytes = resolve_delta_chain(id, usize::MAX, |current| {
+            if current == id
+                && let Some(record) = initial.borrow_mut().take()
+            {
+                return Ok(record);
+            }
+            self.stored(current)
+        })?
+        .into_inner();
         if actual_bytes != expected_bytes {
             return Err(ContentStoreError::Corrupt {
                 expected: id,
@@ -916,6 +919,15 @@ impl ContentStore {
         }
         Ok(())
     }
+}
+
+fn read_envelope(
+    mut file: fs::File,
+    id: ContentId,
+) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
+    let physical_length = file.metadata()?.len();
+    codec::read_envelope_file_raw(&mut file, physical_length)
+        .map_err(|error| envelope_file_error(id, error))
 }
 
 /// Whether content `length` bytes long is stored as chunks.
@@ -969,6 +981,30 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn loose_content_writers_refuse_an_invalid_shard_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("content");
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let store = ContentStore::with_durability(root, Durability::Deferred);
+        let content = VerifiedContent::new(b"loose content".as_slice());
+        let id = content.id();
+        symlink(&outside, store.path(id).parent().unwrap()).unwrap();
+        let whole = store.put_whole(content);
+        let envelope =
+            store.write_local_envelope(id, &codec::encode_envelope(b"loose content").unwrap());
+        assert!(
+            whole.is_err() && envelope.is_err(),
+            "whole: {whole:?}; envelope: {envelope:?}"
+        );
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
 
     fn raw_envelope(bytes: &[u8]) -> (codec::EnvelopeHeader, Vec<u8>) {
         (

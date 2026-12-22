@@ -353,11 +353,7 @@ impl PackedEngine {
                 LooseKind::Content,
                 &ids,
                 |error| content_catalog_error(first, error),
-                || {
-                    loose
-                        .iter()
-                        .try_for_each(|content| self.content.put_many(&[*content], 1))
-                },
+                || self.content.put_many(&loose, 1),
             )?;
         }
         added.extend(self.put_loose_envelopes(&manifests)?);

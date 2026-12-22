@@ -1049,7 +1049,7 @@ async fn import_rejects_an_overdeep_bundle_path_before_copying() {
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn deep_export_and_import_fit_under_a_low_descriptor_limit() {
+async fn deep_wide_export_and_import_fit_under_a_low_descriptor_limit() {
     let source = Fixture::new();
     let first = source
         .repositories
@@ -1063,8 +1063,25 @@ async fn deep_export_and_import_fit_under_a_low_descriptor_limit() {
         .join("d/".repeat(14))
         .join("extra");
     let extra = source_network.root().join(&relative);
-    fs::create_dir_all(extra.parent().unwrap()).unwrap();
+    let deepest = extra.parent().unwrap();
+    fs::create_dir_all(deepest).unwrap();
     fs::write(&extra, b"unknown store state survives").unwrap();
+    // Deep siblings exercise parent reuse, and many shallow directories ensure
+    // the cursor cannot retain one descriptor for every directory it has visited.
+    const SIBLINGS: usize = 512;
+    const SUBTREES: usize = 96;
+    for index in 0..SIBLINGS {
+        fs::write(
+            deepest.join(format!("extra-{index:03}")),
+            index.to_le_bytes(),
+        )
+        .unwrap();
+    }
+    for index in 0..SUBTREES {
+        let subtree = source_network.storage().join(format!("subtree-{index:03}"));
+        fs::create_dir(&subtree).unwrap();
+        fs::write(subtree.join("value"), index.to_le_bytes()).unwrap();
+    }
     let bundle = source.root().join("bundle");
     let target = Fixture::new();
     let names = [(first.location.repository, "target/root".to_owned())];
@@ -1090,11 +1107,22 @@ async fn deep_export_and_import_fit_under_a_low_descriptor_limit() {
     // SAFETY: `low` is valid and preserves the hard limit.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
     let result = async {
-        source
+        let mut manifest = source
             .repositories
             .export_network(first.location.network, &bundle)?
             .finish(&source.content.content_store())
             .await?;
+        // Import must still accept an unordered manifest. Alternate entries
+        // from opposite ends of the sorted export to interleave subtrees.
+        let mut ordered = std::mem::take(&mut manifest.files).into_iter();
+        while let Some(first) = ordered.next() {
+            manifest.files.push(first);
+            manifest.files.extend(ordered.next_back());
+        }
+        fs::write(
+            bundle.join("bundle.manifest"),
+            encode_bundle_manifest(&manifest).unwrap(),
+        )?;
         target
             .repositories
             .import_network(&bundle, &names, &target.content.content_store())
@@ -1108,15 +1136,19 @@ async fn deep_export_and_import_fit_under_a_low_descriptor_limit() {
         0
     );
     result.expect("export, staged sync and import under 64 descriptors");
-    assert_eq!(
-        fs::read(
-            target
-                .repositories
-                .network(first.location.network)
-                .root()
-                .join(relative)
-        )
-        .unwrap(),
-        b"unknown store state survives"
-    );
+    let imported = target.repositories.network(first.location.network);
+    let extra = imported.root().join(relative);
+    assert_eq!(fs::read(&extra).unwrap(), b"unknown store state survives");
+    for index in 0..SIBLINGS {
+        assert_eq!(
+            fs::read(extra.parent().unwrap().join(format!("extra-{index:03}"))).unwrap(),
+            index.to_le_bytes(),
+        );
+    }
+    for index in 0..SUBTREES {
+        assert_eq!(
+            fs::read(imported.storage().join(format!("subtree-{index:03}/value"))).unwrap(),
+            index.to_le_bytes(),
+        );
+    }
 }
