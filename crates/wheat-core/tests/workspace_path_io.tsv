@@ -558,8 +558,6 @@ wheat-store/src/packed/bundle_source.rs	BundleSource::loose_header	file.metadata
 wheat-store/src/packed/bundle_source.rs	open_segment	file.metadata()
 wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	directory.try_exists()
-wheat-store/src/packed/catalog.rs	PackedCatalog::open_with_target	fs::create_dir_all(directory)
 wheat-store/src/packed/catalog.rs	PackedCatalog::publish_finalized_bulk	fs::rename(&finalized.path, &segment_path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(self.root.join(&source.path))
 # Metadata on an already-open handle or reader; does not resolve a path.

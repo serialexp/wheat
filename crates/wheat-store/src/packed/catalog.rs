@@ -390,6 +390,31 @@ mod session_tests {
         assert_eq!(active.state().generation, 1);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn catalog_open_refuses_redirected_storage_before_provisioning() {
+        use std::os::unix::fs::symlink;
+
+        for name in ["packed", SEGMENTS_DIRECTORY, CATALOGS_DIRECTORY] {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path().join("packed");
+            let unrelated = scratch.path().join("unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            if name == "packed" {
+                symlink(&unrelated, &root).unwrap();
+            } else {
+                fs::create_dir(&root).unwrap();
+                symlink(&unrelated, root.join(name)).unwrap();
+            }
+            let opened = PackedCatalog::open(&root, Durability::Deferred);
+            assert!(
+                fs::read_dir(&unrelated).unwrap().next().is_none(),
+                "wrote through {name}"
+            );
+            assert!(opened.is_err(), "accepted a redirected {name}");
+        }
+    }
+
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
@@ -749,15 +774,12 @@ impl PackedCatalog {
         let root = root.as_ref().to_path_buf();
         let segments = root.join(SEGMENTS_DIRECTORY);
         let catalogs = root.join(CATALOGS_DIRECTORY);
-        let mut created = false;
-        for directory in [&segments, &catalogs] {
-            created |= !directory.try_exists()?;
-            fs::create_dir_all(directory)?;
-        }
-
-        let directory = PrivateDirectory::open(&root, false)?;
+        let directory = PrivateDirectory::provision_without_sync(&root)?;
         let lock = directory.write_file(OsStr::new(CATALOG_LOCK_FILE), true)?;
         try_lock_exclusive(&lock)?;
+        let (_, segments_created) = directory.ensure_child(OsStr::new(SEGMENTS_DIRECTORY))?;
+        let (_, catalogs_created) = directory.ensure_child(OsStr::new(CATALOGS_DIRECTORY))?;
+        let created = segments_created || catalogs_created;
         let (unclean, session) = Session::begin(directory)?;
         // A new store's directories are synced at once. After a crash, recovery below
         // may write, and an open that created the directories may have crashed before

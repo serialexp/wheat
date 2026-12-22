@@ -124,15 +124,20 @@ mod platform {
         /// macOS exposes its system directories at both `/private` and fixed aliases;
         /// walk the real components for those aliases, not arbitrary symlink targets.
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
-            Self::open_path(path, false)
+            Self::open_path(path, None)
         }
 
         /// Provision any missing components, without writing through a symlink.
         pub(crate) fn provision(path: &Path) -> io::Result<Self> {
-            Self::open_path(path, true)
+            Self::open_path(path, Some(true))
         }
 
-        fn open_path(path: &Path, create: bool) -> io::Result<Self> {
+        /// The caller provides a later durability barrier for the new path.
+        pub(super) fn provision_without_sync(path: &Path) -> io::Result<Self> {
+            Self::open_path(path, Some(false))
+        }
+
+        fn open_path(path: &Path, provision_and_sync: Option<bool>) -> io::Result<Self> {
             let base = if path.is_absolute() { "/" } else { "." };
             let mut directory = Self(fs::open(base, DIR_FLAGS, Mode::empty())?.into());
             #[cfg(target_os = "macos")]
@@ -145,10 +150,10 @@ mod platform {
                     Component::RootDir | Component::CurDir => continue,
                     _ => return Err(io::ErrorKind::InvalidInput.into()),
                 };
-                directory = if create {
-                    directory.provision_child(name)?
-                } else {
-                    directory.child(name)?
+                directory = match provision_and_sync {
+                    Some(true) => directory.provision_child(name)?,
+                    Some(false) => directory.ensure_child(name)?.0,
+                    None => directory.child(name)?,
                 };
             }
             Ok(directory)
@@ -161,17 +166,25 @@ mod platform {
         }
 
         pub(crate) fn provision_child(&self, name: &OsStr) -> io::Result<Self> {
+            let (child, created) = self.ensure_child(name)?;
+            if created {
+                self.sync()?;
+            }
+            Ok(child)
+        }
+
+        pub(super) fn ensure_child(&self, name: &OsStr) -> io::Result<(Self, bool)> {
             match self.child(name) {
-                Ok(child) => return Ok(child),
+                Ok(child) => return Ok((child, false)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            match self.mkdir(name) {
-                Ok(()) => self.sync()?,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            let created = match self.mkdir(name) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
                 Err(error) => return Err(error),
-            }
-            self.child(name)
+            };
+            Ok((self.child(name)?, created))
         }
 
         pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
@@ -740,6 +753,38 @@ impl PrivateDirectory {
             Ok(Self {
                 path: path.to_owned(),
             })
+        }
+    }
+
+    pub(crate) fn provision_without_sync(path: &Path) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Ok(Self {
+                directory: Directory::provision_without_sync(path)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Self::open(path, true)
+    }
+
+    /// Ensure a catalog child exists, without syncing before the caller's barrier.
+    pub(crate) fn ensure_child(&self, name: &OsStr) -> io::Result<(Self, bool)> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let (directory, created) = self.directory.ensure_child(name)?;
+            Ok((Self { directory }, created))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let path = self.path.join(name);
+            let created = match std::fs::create_dir(&path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
+                    false
+                }
+                Err(error) => return Err(error),
+            };
+            Ok((Self { path }, created))
         }
     }
 
