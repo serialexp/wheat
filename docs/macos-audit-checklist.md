@@ -119,48 +119,56 @@ reset or unlink. Leave D7 and the publication gate open.
   preserve `SQLITE_SYNC_DATAONLY` where SQLite requested it). Then perform a
   checked directory sync for the tracked parent when a dependent name was
   created (conservatively retry on uncertain state) and `F_FULLFSYNC` through
-  the held regular witness. Do not rely on the base VFS's optional directory
+  the separate held regular witness, validated to share the actual file and
+  parent's device. Do not rely on the base VFS's optional directory
   sync or fall back from a failed full flush. Apple's [XNU `fcntl(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
   says this drains the device queue and covers earlier data fsynced on the same
   device, not dirty host buffers for unrelated fds. Return the corresponding
   SQLite extended I/O status (`IOERR_FSYNC`, `IOERR_DIR_FSYNC`, or the base
   result). Check authority-bearing rollback-journal `xDelete` during first WAL
-  transition: use its tracked parent, propagate delete and directory errors,
+  transition even if SQLite passes `syncDir=0`: use its tracked parent,
+  propagate delete and directory errors,
   and preserve base `IOERR_DELETE_NOENT` semantics (never reinterpret a sync
   error as absence). After a checked checkpoint, SQLite's WAL/SHM cleanup is
   repeatable; no manual removal on error. Where a pathname deletion is used
   as an authority boundary, finish the held-parent/device barrier before
   acknowledgement and retain failure in the shared latch if SQLite ignores its
   status. Verify `PRAGMA journal_mode=WAL` actually returns `wal`.
-- [ ] **Checked checkpoint and close.** The bundled 3.46.0 automatic WAL hook
-  ignores checkpoint status; pager last close drops `sqlite3WalClose` status
-  and WAL close ignores delete status. Recheck these call paths in the pinned
-  upgrade. Disable autocheckpoint and close checkpoint on *every* strict handle
-  (`wal_autocheckpoint=0`, `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, checked), and
-  preserve WAL at close. Use explicit checked checkpoints at bounded frame
-  thresholds under the DB's write/checkpoint guard: count partial `PASSIVE`
-  results, retry at a reader gap, and at the high-water budget use a bounded
-  blocking `FULL` checkpoint or refuse more writes if still busy. Bound an
-  individual transaction separately; no unbounded busy loop. SQLite must not
-  see successful database `xSync` before the full barrier, before WAL frames
-  can be reset/reused. Latch first error **database-wide** across both locator
-  handles and `AppendJob`, including any error SQLite suppresses. Consult the
-  latch before publishing any commit, exact receipt or checkpoint result.
-  `BUSY` without I/O failure is backpressure, not corruption. A poisoned DB
-  refuses durable work and receipt claims; roll back if still in a transaction,
-  close with the parent, witness and WAL retained, reopen and authenticate the
-  observed commit/pending/rollover state. A possibly committed intent is never
-  treated as absent just because its API reported an error.
+- [ ] **Checked checkpoint and close.** In the chosen bundled SQLite 3.55.0
+  amalgamation (`libsqlite3-sys` 0.41.0), the default WAL hook drops the
+  checkpoint return code (`sqlite3.c:195126–195129`); pager close drops the
+  `sqlite3WalClose` result (`:64554–64560`); WAL close ignores the `xDelete`
+  result (`:70876–70881`). The original three suppression paths still exist.
+  Keep SQLite's bounded-by-policy auto-checkpoint scheduling, but latch the
+  first strict I/O failure **database-wide** across both locator connections
+  and `AppendJob`, including any error discarded by SQLite. Check the latch
+  after every apparently successful SQL call before publishing any result;
+  use one checked wrapper at all call sites, not a selected list of commits.
+  SQLite still must not see successful database `xSync` before the full barrier;
+  WAL frames can then be reset/reused under its own protocol. Observe partial
+  and busy checkpoints, checkpoint at a reader gap when lag persists, and
+  enforce a high-water write budget if readers prevent progress. `BUSY` without
+  a sync failure is backpressure, not corruption. A poisoned DB refuses durable
+  work and receipt claims. Roll back if still transactional; set and check
+  `NO_CKPT_ON_CLOSE` on already-poisoned peers to preserve WAL, and never unlink
+  ambiguous evidence. Explicit close checks the latch again *after* delegated
+  close for errors first raised there. `Drop` cannot report an error; it retains
+  the shared witness/holder through both peer closes, sets the failure state
+  on any suppressed error, and leaves evidence for reopen rather than reporting
+  a clean or acknowledged shutdown. After an error, reopened visible evidence
+  must be authenticated and adopted under a fresh checked barrier. An ambiguous
+  commit is never promoted to absence.
 - [ ] **Policy and reconstruction.** Import journal durable WAL connections
   use the shim; schedule/prepare/promotion/rollover already operate in bounded
   transactions. Prepared hints and discovery can be reconstructed from pinned
   inputs, but acknowledged mappings, rollover identity and pruning cannot be
   classified as disposable without changing the resume contract. Keep
-  `synchronous=FULL` at authoritative commits; `fullfsync` and
-  `checkpoint_fullfsync` influence requested flags/timing, not the guarantee.
-  Use strict sync on required checkpoint database/WAL syncs regardless of
-  whether the stock callback would select fullfsync. Deeply deferred private
-  imports remain stock/OFF. Packed locator rows can generally be rebuilt from
+  `synchronous=FULL` at authoritative import and pending-intent commits; NORMAL
+  is allowed for derived commits and checkpointing peers, never OFF on a shared
+  WAL. Pin `fullfsync=OFF` and `checkpoint_fullfsync=OFF` where supported so the
+  shim is the only full flush. Those pragmas cannot add `xSync` calls omitted by
+  the synchronous policy. Use strict barriers on required checkpoint DB/WAL
+  syncs regardless of the stock flag. Isolated deferred imports stay stock/OFF. Packed locator rows can generally be rebuilt from
   authenticated segments and loose files, but current shard reconciliation
   enumerates only explicit pending IDs after a normal open; loss of a pending
   row can hide an unrecorded admission/deletion. Until a tested reconstruction
@@ -184,7 +192,10 @@ reset or unlink. Leave D7 and the publication gate open.
   require strict VFS on the unsynced mark loop.
 - [ ] **Cost and evidence.** Internal APFS calibration is about 3.12 ms for a
   full flush of newly dirtied data; budget by VFS syncs per authoritative
-  transaction or checkpoint, not SQL rows. Measure real frame and xSync counts
+  transaction or checkpoint, not SQL rows: expect about one for a nonempty
+  FULL transaction plus the WAL header on creation/reuse, and about two for a
+  work-performing complete checkpoint (WAL then database). Measure real frame
+  and xSync counts
   and before/after native cost on both APFS layouts. Count current durable
   blob-content autocommits (`tree_diff.rs`, `journal.rs`); batch reconstructible
   hints with their enclosing prepare/discovery transaction or justify the
