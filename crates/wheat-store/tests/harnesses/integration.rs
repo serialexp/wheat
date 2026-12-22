@@ -142,6 +142,8 @@ mod state_scan;
 mod structural_delta;
 #[path = "../structure_gc.rs"]
 mod structure_gc;
+#[path = "../structure_gc_validation.rs"]
+mod structure_gc_validation;
 #[path = "../transition_validation.rs"]
 mod transition_validation;
 #[path = "../two_phase_mutation_publication.rs"]
