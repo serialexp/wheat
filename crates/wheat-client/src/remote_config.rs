@@ -159,7 +159,8 @@ impl RemoteConfig {
     }
 
     pub(crate) fn write_in(&self, directory: &File) -> Result<()> {
-        self.prepare(directory)?.publish(Rename::Replace)?;
+        self.prepare(directory)?
+            .publish(Rename::Replace, "client.remote-metadata.replace")?;
         Ok(())
     }
 
@@ -305,7 +306,11 @@ mod tests {
         fs::write(store.join(&temporary_name), b"unrelated temporary").unwrap();
         fs::write(remote_config_path(&store), b"unrelated binding").unwrap();
 
-        assert!(prepared.publish(Rename::Replace).is_err());
+        assert!(
+            prepared
+                .publish(Rename::Replace, "client.remote-metadata.replace")
+                .is_err()
+        );
         assert!(!moved.join(&temporary_name).exists());
         assert!(remote_config_path(&moved).is_dir());
         assert_eq!(
@@ -334,7 +339,8 @@ mod tests {
         let baseline = setup();
         let (result, sites) = capture(None, || next.write(baseline.path()));
         result.unwrap();
-        assert_eq!(sites.len(), 4, "{sites:?}");
+        assert_eq!(sites.len(), 5, "{sites:?}");
+        assert_eq!(sites[4], "durability.device-flush");
         for (ordinal, site) in sites.iter().enumerate() {
             let root = setup();
             let (result, reached) = capture(Some(ordinal), || next.write(root.path()));

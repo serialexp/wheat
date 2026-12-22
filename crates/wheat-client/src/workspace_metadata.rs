@@ -14,7 +14,7 @@ use wheat_core::{
     StoreMetadataRecord, TreeId, ViewId, WorkspaceMetadataRecord, decode_store_metadata,
     decode_workspace_metadata, encode_store_metadata, encode_workspace_metadata,
 };
-use wheat_store::RepositoryHead;
+use wheat_store::{PublicationBarrier, RepositoryHead};
 
 use crate::sys::{self, Creation, EntryKind, OpenFile, Rename};
 
@@ -111,7 +111,7 @@ struct TemporaryMetadata {
 pub enum WorkspaceMetadataPublishError {
     #[error("metadata was not published")]
     BeforePublish(#[source] io::Error),
-    #[error("metadata was published but its directory sync failed")]
+    #[error("metadata was published but its durability barrier failed")]
     PublishedButUnsynced(#[source] io::Error),
 }
 
@@ -194,7 +194,7 @@ impl StoreMetadata {
             &bytes,
             0o666,
         )?
-        .publish(Rename::NoReplace)?;
+        .publish(Rename::NoReplace, "client.store-metadata.create")?;
         Ok(metadata)
     }
 
@@ -379,10 +379,11 @@ impl WorkspaceMetadata {
                 control.display()
             );
         }
-        PreparedMetadata::new(directory, WORKSPACE_METADATA_FILE, &bytes)?
-            .publish(Rename::NoReplace)?;
-        // Persist the link to the control directory through its already-open parent.
-        sys::sync_directory(&root)?;
+        PreparedMetadata::new(directory, WORKSPACE_METADATA_FILE, &bytes)?.publish_with_parent(
+            Rename::NoReplace,
+            "client.workspace-metadata.initialize",
+            Some(&root),
+        )?;
         Ok(())
     }
 
@@ -410,7 +411,8 @@ impl PreparedWorkspaceMetadata {
     }
 
     pub fn publish(self) -> Result<(), WorkspaceMetadataPublishError> {
-        self.0.publish(Rename::Replace)
+        self.0
+            .publish(Rename::Replace, "client.workspace-metadata.replace")
     }
 }
 
@@ -460,19 +462,55 @@ impl PreparedMetadata {
         Ok(prepared)
     }
 
-    pub(crate) fn publish(mut self, how: Rename) -> Result<(), WorkspaceMetadataPublishError> {
-        self.rename(how)
-            .map_err(WorkspaceMetadataPublishError::BeforePublish)?;
-        self.temporary = None;
-        sys::sync_directory(&self.directory)
-            .map_err(WorkspaceMetadataPublishError::PublishedButUnsynced)
+    pub(crate) fn publish(
+        self,
+        how: Rename,
+        site: &'static str,
+    ) -> Result<(), WorkspaceMetadataPublishError> {
+        self.publish_with_parent(how, site, None)
     }
 
-    fn rename(&self, how: Rename) -> io::Result<()> {
+    fn publish_with_parent(
+        mut self,
+        how: Rename,
+        site: &'static str,
+        enclosing_parent: Option<&File>,
+    ) -> Result<(), WorkspaceMetadataPublishError> {
+        // Transfer cleanup ownership only after rename, but retain the same inode
+        // as the witness for both the leaf and (on first install) its parent link.
         let temporary = self
             .temporary
-            .as_ref()
-            .expect("unpublished metadata has a temporary file");
+            .take()
+            .expect("unpublished metadata has a temp file");
+        let publish = || {
+            let barrier = PublicationBarrier::new(site, &temporary.file)?;
+            barrier.check_directory(&self.directory)?;
+            if let Some(parent) = enclosing_parent {
+                barrier.check_directory(parent)?;
+            }
+            self.rename(&temporary, how)?;
+            Ok(barrier)
+        };
+        let barrier = match publish() {
+            Ok(barrier) => barrier,
+            Err(error) => {
+                self.temporary = Some(temporary);
+                return Err(WorkspaceMetadataPublishError::BeforePublish(error));
+            }
+        };
+        barrier.mutated();
+        let finish = || {
+            barrier.sync_directory(&self.directory)?;
+            if let Some(parent) = enclosing_parent {
+                barrier.sync_directory(parent)?;
+            }
+            barrier.finish()?.acknowledge();
+            Ok(())
+        };
+        finish().map_err(WorkspaceMetadataPublishError::PublishedButUnsynced)
+    }
+
+    fn rename(&self, temporary: &TemporaryMetadata, how: Rename) -> io::Result<()> {
         if !temporary.is_current(&self.directory)? {
             return Err(io::Error::other("metadata temporary file changed"));
         }
@@ -587,7 +625,8 @@ mod tests {
         let baseline = setup();
         let (result, sites) = capture(None, || StoreMetadata::create(baseline.path()));
         result.unwrap();
-        assert_eq!(sites.len(), 4, "{sites:?}");
+        assert_eq!(sites.len(), 5, "{sites:?}");
+        assert_eq!(sites[4], "durability.device-flush");
         for (ordinal, site) in sites.iter().enumerate() {
             let root = setup();
             let (result, reached) = capture(Some(ordinal), || StoreMetadata::create(root.path()));
@@ -725,6 +764,47 @@ mod tests {
             .publish()
             .unwrap();
         assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), replacement);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn initial_workspace_metadata_syncs_control_and_root_before_device_flush() {
+        use wheat_store::publication_fault::capture;
+
+        let directory_sync = if cfg!(target_os = "macos") {
+            "durability.fsync"
+        } else {
+            "durability.directory-sync"
+        };
+
+        let run = |cut| {
+            let root = tempfile::tempdir().unwrap();
+            let metadata = example_workspace();
+            let (result, sites) = capture(cut, || metadata.initialize(root.path()));
+            assert_eq!(WorkspaceMetadata::read(root.path()).unwrap(), metadata);
+            (result, sites)
+        };
+        let (result, sites) = run(None);
+        result.unwrap();
+        assert_eq!(
+            &sites[2..],
+            [
+                "client.prepared-metadata.rename",
+                directory_sync,
+                directory_sync,
+                "durability.device-flush",
+            ]
+        );
+        for cut in 3..sites.len() {
+            let (result, reached) = run(Some(cut));
+            assert_eq!(reached, sites[..=cut]);
+            assert!(matches!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<WorkspaceMetadataPublishError>(),
+                Some(WorkspaceMetadataPublishError::PublishedButUnsynced(_))
+            ));
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
