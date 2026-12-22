@@ -12,9 +12,7 @@ use wheat_core::{ChangeMapId, LabelAnnotation, ProjectedCommitSetId, ViewId};
 use wheat_store::{ContentStore, ImmutableObjectStore, PrivateDirectory};
 
 use crate::{
-    export::{
-        ExportAnchor, ExportError, ExportOptions, ExportResult, export_revision_history, write_tag,
-    },
+    export::{ExportAnchor, ExportError, ExportOptions, ExportResult, export_held, write_tag_held},
     push::{
         PushError, PushMode, PushReport, RemoteOid, RemoteState, cache_observed_ref,
         count_commits_not_in, fetch_remote_heads, is_ancestor, observe_remote_ref,
@@ -128,45 +126,46 @@ pub async fn prepare_push<O: ImmutableObjectStore>(
         options.anchor = ExportAnchor::Commit(oid.object_id()?);
     }
 
-    let (export, new_commits) =
-        match export_revision_history(objects, content, selected, base, changes, &git, &options)
-            .await
-        {
-            // Everything after the anchor, the remote's tip, is new to it; with no
-            // remote branch, everything is.
-            Ok(export) => {
-                let new_commits = export
-                    .projected
-                    .iter()
-                    .filter(|application| !application.reused_anchor)
-                    .count();
-                (export, new_commits)
+    let (export, new_commits) = match export_held(
+        objects, content, selected, base, changes, &git, &options, &held,
+    )
+    .await
+    {
+        // Everything after the anchor, the remote's tip, is new to it; with no
+        // remote branch, everything is.
+        Ok(export) => {
+            let new_commits = export
+                .projected
+                .iter()
+                .filter(|application| !application.reused_anchor)
+                .count();
+            (export, new_commits)
+        }
+        Err(ExportError::UnmatchedAnchor(_)) | Err(ExportError::MissingAnchor(_)) => {
+            options.anchor = ExportAnchor::None;
+            let complete = export_held(
+                objects, content, selected, base, changes, &git, &options, &held,
+            )
+            .await?;
+            let tip = complete.tip.ok_or(BridgeError::EmptyProjection)?;
+            let RemoteState::Present(oid) = &remote_state else {
+                unreachable!("an unmatched anchor requires a present remote ref")
+            };
+            verify_projection(projection_path, &held)?;
+            if !force_with_lease && !is_ancestor(projection_path, oid, tip)? {
+                return Err(BridgeError::UnknownRemoteTip {
+                    destination: destination.into(),
+                    oid: oid.as_str().into(),
+                });
             }
-            Err(ExportError::UnmatchedAnchor(_)) | Err(ExportError::MissingAnchor(_)) => {
-                options.anchor = ExportAnchor::None;
-                let complete = export_revision_history(
-                    objects, content, selected, base, changes, &git, &options,
-                )
-                .await?;
-                let tip = complete.tip.ok_or(BridgeError::EmptyProjection)?;
-                let RemoteState::Present(oid) = &remote_state else {
-                    unreachable!("an unmatched anchor requires a present remote ref")
-                };
-                verify_projection(projection_path, &held)?;
-                if !force_with_lease && !is_ancestor(projection_path, oid, tip)? {
-                    return Err(BridgeError::UnknownRemoteTip {
-                        destination: destination.into(),
-                        oid: oid.as_str().into(),
-                    });
-                }
-                // The whole chain was projected again, but the remote may already have
-                // much of it: imported commits, and native ones below a rewrite.
-                verify_projection(projection_path, &held)?;
-                let new_commits = count_commits_not_in(projection_path, tip, oid)?;
-                (complete, new_commits)
-            }
-            Err(error) => return Err(error.into()),
-        };
+            // The whole chain was projected again, but the remote may already have
+            // much of it: imported commits, and native ones below a rewrite.
+            verify_projection(projection_path, &held)?;
+            let new_commits = count_commits_not_in(projection_path, tip, oid)?;
+            (complete, new_commits)
+        }
+        Err(error) => return Err(error.into()),
+    };
     let tip = export.tip.ok_or(BridgeError::EmptyProjection)?;
     write_source_ref(&held, PROJECTION_REF, tip)
         .map_err(|error| initialization_error(projection_path, error))?;
@@ -223,21 +222,22 @@ pub async fn prepare_tag_push<O: ImmutableObjectStore>(
         tag: tag_ref.clone(),
         commit: commit.to_string(),
     };
-    let export =
-        match export_revision_history(objects, content, selected, base, changes, &git, &options)
-            .await
-        {
-            Ok(export) => export,
-            // The imported commit is on no fetched branch, or it would be here.
-            Err(ExportError::MissingAnchor(commit)) => return Err(not_on_branch(commit)),
-            Err(error) => return Err(error.into()),
-        };
+    let export = match export_held(
+        objects, content, selected, base, changes, &git, &options, &held,
+    )
+    .await
+    {
+        Ok(export) => export,
+        // The imported commit is on no fetched branch, or it would be here.
+        Err(ExportError::MissingAnchor(commit)) => return Err(not_on_branch(commit)),
+        Err(error) => return Err(error.into()),
+    };
     let commit = export.tip.ok_or(BridgeError::EmptyProjection)?;
     verify_projection(projection_path, &held)?;
     if !remote_heads_contain(projection_path, commit)? {
         return Err(not_on_branch(commit));
     }
-    let tag_object = write_tag(&git, commit, name, annotation)?;
+    let tag_object = write_tag_held(&git, commit, name, annotation, &held)?;
     let (up_to_date, replaces) = match remote_state {
         RemoteState::Absent => (false, None),
         RemoteState::Present(remote) if remote.object_id()? == tag_object => (true, None),

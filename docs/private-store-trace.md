@@ -78,3 +78,24 @@ On the fifth-review replay, Git's clone, HTTP helper and detached checkout
 accounted for all 206 checkout-stage operands (109, 69 and 28 respectively).
 Wheat's stage creation, exchange and cleanup generated no flagged stage
 operands. The total remained 409 before projection and SQLite review.
+## Fifth-review replay
+
+All eleven fixtures completed. The 361 raw operands matched these reviewed
+handoffs; there were no remaining projection writes or unclassified operands.
+The audit prints every reviewed operand and fails on anything unclassified or
+on a fixture error. The observed counts are evidence, not fixed budgets.
+
+| Handoff | Operands | Reason |
+| --- | ---: | --- |
+| Git clone, HTTP helper and detached checkout | 206 | Git owns its files beneath the live held checkout, as above. |
+| `catalog-locator.sqlite3` and exact sidecars | 113 | SQLite maintains the derived locator and its transactions in packed structure/content directories, including the authenticated bundle stages. Wheat's recovery mutations use held directories. |
+| `frontiers.sqlite` and exact sidecars | 35 | SQLite maintains the derived frontier index. Wheat validates the main file and exact sidecars before handoff and resets corrupt caches using the held directory. |
+| `.wheat/stat.sqlite` and exact sidecars | 7 | SQLite manages the workspace cache's transactions and shared memory; Wheat's own main-file setup and reset are descriptor-relative. |
+
+For the SQLite rows, `strace -k` must show the corresponding VFS function on
+that syscall (not just a SQLite-looking pathname). The checker distinguishes
+main/journal/WAL opens, shared-memory opens and deletes, and journal/WAL deletes.
+Opens must use `O_NOFOLLOW` and the kernel-reported destination must match the
+reviewed fixture path. Run with a debug build and stack-unwinding support in
+strace; missing VFS frames leave the call unclassified. These exceptions depend
+on a cooperative private namespace for the lifetime of the connection.

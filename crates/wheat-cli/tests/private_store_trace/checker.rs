@@ -8,6 +8,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[path = "sqlite.rs"]
+mod sqlite;
 #[path = "submodule.rs"]
 mod submodule;
 pub(crate) use submodule::Tools as GitTools;
@@ -15,6 +17,7 @@ pub(crate) use submodule::Tools as GitTools;
 pub(crate) struct Report {
     pub(crate) findings: Vec<String>,
     pub(crate) checkout_handoffs: Vec<String>,
+    pub(crate) sqlite_handoffs: Vec<String>,
 }
 
 #[cfg(test)]
@@ -37,10 +40,16 @@ pub(crate) fn audit_with_checkout(
     let mut checkout =
         checkout.map(|(wheat, control, tools)| submodule::Checkout::new(wheat, control, tools));
     let mut checkout_handoffs = Vec::new();
+    let mut sqlite_handoffs = Vec::new();
     let mut unfinished = HashMap::new();
     let mut directories: HashMap<String, PathBuf> = HashMap::new();
     let mut findings = Vec::new();
-    for line in trace.lines() {
+    let mut lines = trace.lines().peekable();
+    while let Some(line) = lines.next() {
+        // Signals can also carry an unwind; those frames are not syscall evidence.
+        if line.starts_with(" > ") {
+            continue;
+        }
         let Some((pid, text)) = line.split_once(char::is_whitespace) else {
             continue;
         };
@@ -90,6 +99,10 @@ pub(crate) fn audit_with_checkout(
             .trim_start()
             .strip_prefix("= ")
             .ok_or_else(|| text.to_owned())?;
+        // strace prints the completed syscall's frames immediately underneath it,
+        // without a task ID. Never carry frames forward to the next syscall.
+        let frames = std::iter::from_fn(|| lines.next_if(|line| line.starts_with(" > ")));
+        let vfs = sqlite::provenance(call, frames);
         let cwd = directories.get(pid).map_or(initial_cwd, PathBuf::as_path);
         if let Some(checkout) = &mut checkout {
             checkout.observe(pid, call, arguments, result)?;
@@ -192,13 +205,25 @@ pub(crate) fn audit_with_checkout(
                 call != "fchmodat"
             };
             if !(leaf && anchored && no_follow) {
-                mutations[operand] = Some(actual.filter(|path| private(path)).unwrap_or(resolved));
+                let reviewed = vfs.is_some_and(|vfs| {
+                    sqlite::reviewed(operation, initial_cwd, &resolved, vfs)
+                        && actual.as_deref().is_none_or(|path| path == resolved)
+                        && (call != "openat"
+                            || (actual.is_some()
+                                && flags.is_some_and(|f| f.contains("O_NOFOLLOW"))))
+                });
+                mutations[operand] = Some((
+                    actual.filter(|path| private(path)).unwrap_or(resolved),
+                    reviewed,
+                ));
             }
         }
-        for path in mutations.into_iter().flatten() {
+        for (path, reviewed) in mutations.into_iter().flatten() {
             let finding = format!("{operation}: {call} {}: [pid {pid}] {text}", path.display());
             if within_stage {
                 checkout_handoffs.push(finding);
+            } else if reviewed {
+                sqlite_handoffs.push(finding);
             } else {
                 findings.push(finding);
             }
@@ -210,6 +235,7 @@ pub(crate) fn audit_with_checkout(
     Ok(Report {
         findings,
         checkout_handoffs,
+        sqlite_handoffs,
     })
 }
 
@@ -456,4 +482,21 @@ fn private_store_trace_attributes_only_git_writers_inside_the_live_held_stage() 
     );
     assert!(report.checkout_handoffs[0].contains("[pid 2]"));
     assert_eq!(report.findings.len(), 6, "{:?}", report.findings);
+}
+#[test]
+fn private_store_trace_requires_vfs_provenance_and_exact_database_operands() {
+    let trace = r#"1 unlink("/fixture/workspace/.wheat/stat.sqlite-wal") = 0
+ > /bin/wheat(unixDelete+0x1) [0x12]
+1 --- SIGCHLD {} ---
+ > /bin/wheat(unixDelete+0x1) [0x12]
+1 unlink("/fixture/workspace/.wheat/stat.sqlite-wal") = 0
+1 unlink("/fixture/workspace/.wheat/stat.sqlite") = 0
+ > /bin/wheat(unixDelete+0x1) [0x12]
+1 unlink("/fixture/other/.wheat/stat.sqlite-wal") = 0
+ > /bin/wheat(unixDelete+0x1) [0x12]
+1 openat(AT_FDCWD, "/fixture/workspace/.wheat/stat.sqlite", O_RDWR|O_NOFOLLOW) = 9</other/alias>
+ > /bin/wheat(unixOpen+0x1) [0x12]"#;
+    let report = audit_with_checkout(trace, &[], "status", Path::new("/fixture"), None).unwrap();
+    assert_eq!(report.sqlite_handoffs.len(), 1);
+    assert_eq!(report.findings.len(), 4);
 }

@@ -1,0 +1,32 @@
+# wheat-bench results v1
+# profile	wheat-quick
+# stamp	20261222-013311
+# cores	24
+# cpu	AMD Ryzen 9 9900X 12-Core Processor
+# dirty	true
+# git_export_notes	{"changes":50,"checkpoints_per_change":40,"samples":3}
+# large_file_git	{"file_mib":1024}
+# release	true
+# rev	8f437489a954
+# scale	full
+# scratch_fs	ext4
+measurement	value	unit
+large_file_git.total.wall	107.457934255	s
+large_file_git.total.peak_rss	1078493184	bytes
+large_file_git.push.wall	38.322699855	s
+large_file_git.push.peak_rss	1078190080	bytes
+large_file_git.push.git_bytes	1074095708	bytes
+large_file_git.edit_push.wall	36.656976534	s
+large_file_git.edit_push.peak_rss	1078493184	bytes
+large_file_git.edit_push.git_bytes	1074068510	bytes
+large_file_git.import.wall	8.083318603	s
+large_file_git.import.peak_rss	1077297152	bytes
+large_file_git.import.bytes_stored	1076522730	bytes
+git_export_notes.total.wall	2.901969217	s
+git_export_notes.total.peak_rss	50868224	bytes
+git_export_notes.build.wall	2.710276127	s
+git_export_notes.export.wall	0.034157531	s
+run.total_time	110.370337114	s
+process.peak_rss	1078493184	bytes
+suite.cases	2	count
+suite.case_failures	0	count

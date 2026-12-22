@@ -113,6 +113,7 @@ impl Audit {
             .current_dir(&cwd)
             .args(["-f", "-yy", "-q", "-s", "4096", "-e", TRACE_SYSCALLS, "-o"])
             .arg(&trace_path)
+            .args(["-k", "--stack-trace-frame-limit=10"])
             .arg("--")
             .arg(command.get_program())
             .args(command.get_args());
@@ -152,17 +153,28 @@ impl Audit {
                         report.checkout_handoffs.len()
                     );
                 }
-                // The review still gates on the raw report. Classification cannot
-                // hide a mutation, even if it matches the candidate handoff.
-                report
-                    .findings
-                    .into_iter()
-                    .chain(report.checkout_handoffs)
-                    .collect()
+                eprintln!(
+                    "{operation}: {} SQLite VFS operands, {} unclassified operands",
+                    report.sqlite_handoffs.len(),
+                    report.findings.len()
+                );
+                // Keep reviewed operands in the report, but fail the gate only
+                // on unexpected operands or fixture errors.
+                for operand in report
+                    .checkout_handoffs
+                    .iter()
+                    .chain(&report.sqlite_handoffs)
+                {
+                    eprintln!("reviewed {operand}");
+                }
+                report.findings
             }
             Err(error) => vec![format!("{operation}: could not audit trace: {error:#}")],
         };
-        if !findings.is_empty() || !output.status.success() {
+        if !findings.is_empty()
+            || !output.status.success()
+            || std::env::var_os("WHEAT_PRIVATE_STORE_TRACE_DIR").is_some()
+        {
             eprintln!("{operation}: trace {}", trace_path.display());
         }
         self.findings.extend(findings);

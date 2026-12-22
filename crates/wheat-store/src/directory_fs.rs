@@ -873,7 +873,8 @@ impl PrivateDirectory {
         self.write_file(name, true)
     }
 
-    pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<File> {
+    /// Open a singly linked regular leaf for reading.
+    pub fn read_file(&self, name: &OsStr) -> io::Result<File> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory
@@ -998,12 +999,8 @@ impl PrivateDirectory {
         self.install_into(from, self, to)
     }
 
-    pub(crate) fn install_into(
-        &self,
-        from: &OsStr,
-        destination: &Self,
-        to: &OsStr,
-    ) -> io::Result<()> {
+    /// Install a completed leaf without replacing an existing destination.
+    pub fn install_into(&self, from: &OsStr, destination: &Self, to: &OsStr) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.directory.install(from, &destination.directory, to)

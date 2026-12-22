@@ -6227,6 +6227,7 @@ name = "wheat-git"
 version = "0.3.16"
 dependencies = [
  "async-trait",
+ "flate2",
  "gix",
  "hex",
  "libc",

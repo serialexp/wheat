@@ -2,6 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "loose_writer.rs"]
+mod loose_writer;
+use loose_writer::LooseWriter;
+
 use gix::bstr::BString;
 use thiserror::Error;
 use wheat_core::{
@@ -13,8 +17,8 @@ use wheat_core::{
 use wheat_store::{
     ApplicationMapDelta, ApplicationMapDeltaLimits, ApplicationMapError, ApplicationMapStore,
     ChangeMapError, ChangeMapStore, ConflictSetStore, ContentStore, ContentStoreError,
-    ImmutableObjectStore, MerkleTreeError, MerkleTreeStore, ProjectedCommitSetStore,
-    RepositoryPublicationError, RepositoryReader,
+    ImmutableObjectStore, MerkleTreeError, MerkleTreeStore, PrivateDirectory,
+    ProjectedCommitSetStore, RepositoryPublicationError, RepositoryReader,
 };
 
 /// Hard bounds for an export. Exceeding one fails before a partial history is reported.
@@ -204,7 +208,7 @@ struct ChainEntry {
 /// Neither view is discovered from mutable repository state: both are pinned
 /// content IDs supplied by the caller, as is `changes`, the repository state's
 /// logical-change map used for each commit's message. The destination must be a
-/// bare Git repository. Objects are written directly through gix; refs are left
+/// bare Git repository. Objects are published through its held object directory; refs are left
 /// to the caller so publication can use its own compare-and-swap policy.
 ///
 /// One commit is written per projected change application. Its message is
@@ -220,11 +224,30 @@ pub async fn export_revision_history<O: ImmutableObjectStore>(
     git: &gix::Repository,
     options: &ExportOptions,
 ) -> Result<ExportResult, ExportError> {
+    let held = PrivateDirectory::open(git.git_dir(), false).map_err(git_error)?;
+    export_held(
+        objects, content, selected, base, changes, git, options, &held,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_held<O: ImmutableObjectStore>(
+    objects: &O,
+    content: &ContentStore,
+    selected: ViewId,
+    base: ViewId,
+    changes: ChangeMapId,
+    git: &gix::Repository,
+    options: &ExportOptions,
+    held: &PrivateDirectory,
+) -> Result<ExportResult, ExportError> {
     if !git.is_bare() {
         return Err(ExportError::Git(
             "destination repository is not bare".into(),
         ));
     }
+    let mut writer = LooseWriter::in_repository(held).map_err(git_error)?;
     let reader = RepositoryReader::new(objects, content);
     ensure_clean(&reader, objects, selected).await?;
     ensure_clean(&reader, objects, base).await?;
@@ -322,6 +345,7 @@ pub async fn export_revision_history<O: ImmutableObjectStore>(
                 seed,
                 options.limits,
                 &mut object_cache,
+                &mut writer,
                 0,
             )
             .await?;
@@ -334,6 +358,7 @@ pub async fn export_revision_history<O: ImmutableObjectStore>(
                 .await?;
             write_commit(
                 git,
+                &mut writer,
                 tree,
                 parent,
                 &entry.revision,
@@ -603,6 +628,7 @@ fn write_tree<'a, O: ImmutableObjectStore>(
     seed: Option<TreeSeed>,
     limits: ExportLimits,
     cache: &'a mut ObjectCache,
+    writer: &'a mut LooseWriter,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<gix::ObjectId, ExportError>> + 'a>> {
     Box::pin(async move {
@@ -652,8 +678,18 @@ fn write_tree<'a, O: ImmutableObjectStore>(
                     };
                     (
                         gix::objs::tree::EntryKind::Tree.into(),
-                        write_tree(objects, content, git, child, seed, limits, cache, depth + 1)
-                            .await?,
+                        write_tree(
+                            objects,
+                            content,
+                            git,
+                            child,
+                            seed,
+                            limits,
+                            cache,
+                            writer,
+                            depth + 1,
+                        )
+                        .await?,
                     )
                 }
                 DirectoryEntry::File(file) if file.kind == FileKind::GitSubmodule => (
@@ -688,7 +724,7 @@ fn write_tree<'a, O: ImmutableObjectStore>(
                                 maximum: limits.max_content_bytes,
                             });
                         }
-                        let oid = write_blob(content, git, file.content, length)?;
+                        let oid = write_blob(content, git, writer, file.content, length)?;
                         cache.contents.insert(file.content, oid);
                         oid
                     };
@@ -702,7 +738,7 @@ fn write_tree<'a, O: ImmutableObjectStore>(
             });
         }
         entries.sort();
-        let oid = write_git_object(git, gix::objs::Tree { entries })?;
+        let oid = write_git_object(git, writer, gix::objs::Tree { entries })?;
         cache.trees.insert(tree_id, oid);
         Ok(oid)
     })
@@ -815,6 +851,7 @@ impl<'a, O: ImmutableObjectStore> MessageBuilder<'a, O> {
 
 fn write_commit(
     git: &gix::Repository,
+    writer: &mut LooseWriter,
     tree: gix::ObjectId,
     parent: Option<gix::ObjectId>,
     revision: &wheat_core::RevisionRecord,
@@ -853,6 +890,7 @@ fn write_commit(
     };
     write_git_object(
         git,
+        writer,
         gix::objs::Commit {
             tree,
             parents: parent.into_iter().collect(),
@@ -876,12 +914,25 @@ pub fn write_tag(
     name: &str,
     annotation: &wheat_core::LabelAnnotation,
 ) -> Result<gix::ObjectId, ExportError> {
+    let held = PrivateDirectory::open(git.git_dir(), false).map_err(git_error)?;
+    write_tag_held(git, commit, name, annotation, &held)
+}
+
+pub(crate) fn write_tag_held(
+    git: &gix::Repository,
+    commit: gix::ObjectId,
+    name: &str,
+    annotation: &wheat_core::LabelAnnotation,
+    held: &PrivateDirectory,
+) -> Result<gix::ObjectId, ExportError> {
+    let mut writer = LooseWriter::in_repository(held).map_err(git_error)?;
     let mut message = annotation.message.clone();
     if !message.ends_with('\n') {
         message.push('\n');
     }
     write_git_object(
         git,
+        &mut writer,
         gix::objs::Tag {
             target: commit,
             target_kind: gix::objs::Kind::Commit,
@@ -907,26 +958,32 @@ fn signature(actor: &Actor, timestamp: Timestamp) -> gix::actor::Signature {
 /// Match gix's write-side deduplication without its bool-only ODB existence check.
 fn write_git_object(
     git: &gix::Repository,
+    writer: &mut LooseWriter,
     object: impl gix::objs::WriteTo,
 ) -> Result<gix::ObjectId, ExportError> {
     let mut buf = git.empty_reusable_buffer();
     object.write_to(&mut *buf).map_err(git_error)?;
-    write_git_object_bytes(git, object.kind(), &buf)
+    write_git_object_bytes(git, writer, object.kind(), &buf)
 }
 
 fn write_git_object_bytes(
     git: &gix::Repository,
+    writer: &mut LooseWriter,
     kind: gix::objs::Kind,
     bytes: &[u8],
 ) -> Result<gix::ObjectId, ExportError> {
-    use gix::objs::Write;
-
     let id = gix::objs::compute_hash(git.object_hash(), kind, bytes).map_err(git_error)?;
     if git.objects.try_contains(&id).map_err(git_error)? {
         return Ok(id);
     }
-    git.objects
-        .write_buf_with_known_id(kind, bytes, id)
+    writer
+        .write(
+            git.object_hash(),
+            kind,
+            bytes.len() as u64,
+            &mut &*bytes,
+            Some(id),
+        )
         .map_err(git_error)
 }
 
@@ -936,15 +993,23 @@ fn write_git_object_bytes(
 fn write_blob(
     content: &ContentStore,
     git: &gix::Repository,
+    writer: &mut LooseWriter,
     id: ContentId,
     length: u64,
 ) -> Result<gix::ObjectId, ExportError> {
     if length <= CHUNKED_CONTENT_THRESHOLD {
         let bytes = content.get(id)?;
-        return write_git_object_bytes(git, gix::objs::Kind::Blob, &bytes);
+        return write_git_object_bytes(git, writer, gix::objs::Kind::Blob, &bytes);
     }
     let mut reader = content.reader(id)?;
-    gix::objs::Write::write_stream(&git.objects, gix::objs::Kind::Blob, length, &mut reader)
+    writer
+        .write(
+            git.object_hash(),
+            gix::objs::Kind::Blob,
+            length,
+            &mut reader,
+            None,
+        )
         .map_err(git_error)
 }
 
