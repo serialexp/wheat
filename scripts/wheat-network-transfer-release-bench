@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Matched historical 10k transfer comparison; never builds Wheat."""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BASELINE = "1635356936fb64a6bc334efd789e7c384d95b01d"
+DIAGNOSTIC_KEYS = ("payload_reads", "payload_bytes", "wal_writes", "wal_bytes", "wal_peak_bytes",
+                   "sqlite_temp_writes", "sqlite_temp_bytes", "sqlite_temp_peak_bytes")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as src:
+        sha = hashlib.sha256()
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            sha.update(block)
+        return sha.hexdigest()
+
+
+def hex_string(value, length):
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def check_manifest(provenance, programs):
+    require(provenance["platform"] == sys.platform, "host mismatch")
+    require(provenance["comparison"] == "historical-end-to-end", "not an equal-policy comparison")
+    require(provenance["baseline"]["product_revision"] == BASELINE, "wrong historical baseline")
+    require(provenance["candidate"]["product_revision"] != BASELINE, "candidate is not a distinct product")
+    require(hex_string(provenance["overlay_sha256"], 64), "missing shared benchmark overlay digest")
+    require(bool(provenance["toolchain"].strip()), "missing shared toolchain/build identity")
+    require(bool(provenance["volume"].strip()), "missing tested volume identity")
+    for label, program in programs.items():
+        spec = provenance[label]
+        require(hex_string(spec["product_revision"], 40), f"missing {label} product SHA")
+        require(spec["profile"] == "release", f"{label} must be optimized")
+        require(bool(spec["sqlite_policy"].strip()), f"missing {label} SQLite policy")
+        require(digest(program) == spec["binary_sha256"], f"{label} binary digest mismatch")
+    require(programs["baseline"] != programs["candidate"], "binary paths must differ")
+    require(provenance["baseline"]["binary_sha256"] != provenance["candidate"]["binary_sha256"],
+            "baseline and candidate binaries are identical")
+
+
+def native_library(output):
+    source = Path(__file__).with_name("wheat-network-transfer-release-bench-native.c")
+    mac = sys.platform == "darwin"
+    library = output / ("collector.dylib" if mac else "collector.so")
+    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+                    "-dynamiclib" if mac else "-shared", str(source), "-o", str(library),
+                    *([] if mac else ["-ldl"])], check=True)
+    return library
+
+
+def fd_counter():
+    if sys.platform == "linux":
+        return lambda pid: len(os.listdir(f"/proc/{pid}/fd"))
+    # libproc returns the bytes occupied by struct proc_fdinfo (int32 fd,
+    # uint32 type) for PROC_PIDLISTFDS. No tracing privilege or polling lsof.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = libproc.proc_pidinfo
+    info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    info.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(8 * 256)
+
+    def count(pid):
+        nonlocal buffer
+        while True:
+            size = info(pid, 1, 0, buffer, len(buffer))
+            if size <= 0:
+                error = ctypes.get_errno()
+                if error in (0, 3):  # child exited between poll and proc_pidinfo
+                    raise ProcessLookupError(pid)
+                raise OSError(error, os.strerror(error))
+            if size < len(buffer):
+                require(size % 8 == 0, "unexpected Darwin proc_fdinfo size")
+                return size // 8
+            buffer = ctypes.create_string_buffer(len(buffer) * 2)
+
+    return count
+
+
+def tree_sizes(root):
+    logical = allocated = 0
+    pending = [root]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        metadata = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue  # concurrently renamed/unlinked by transfer
+                    if stat.S_ISDIR(metadata.st_mode):
+                        pending.append(entry.path)
+                    elif stat.S_ISREG(metadata.st_mode):
+                        logical += metadata.st_size
+                        allocated += metadata.st_blocks * 512
+        except FileNotFoundError:
+            continue
+    return logical, allocated
+
+
+def sample(child, log, transfer_root, action):
+    counts = {"fd_samples": 0, "space_samples": 0, "peak_open_fds": 0,
+              "peak_stage_logical_bytes": 0, "peak_stage_allocated_bytes": 0,
+              "peak_work_logical_bytes": 0, "peak_work_allocated_bytes": 0}
+    count_fds = fd_counter()
+
+    def stage_paths():
+        if action == "export":
+            return transfer_root.glob("*.wheat-stage-*")
+        return (transfer_root / "output/imports").glob("*/*.wheat-stage-*")
+
+    next_tree = 0
+    with log.open("rb") as event:
+        while child.poll() is None:
+            line = event.readline()
+            if line:
+                require(line == b"begin\n", "unexpected diagnostic start")
+                break
+            time.sleep(0.005)
+        while child.poll() is None:
+            if event.read(1):
+                break  # counters are written after transfer ends
+            try:
+                counts["peak_open_fds"] = max(counts["peak_open_fds"], count_fds(child.pid) - 1)
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            counts["fd_samples"] += 1
+            now = time.monotonic()
+            if now >= next_tree:
+                stage_logical = stage_allocated = 0
+                for path in stage_paths():
+                    logical, allocated = tree_sizes(path)
+                    stage_logical += logical
+                    stage_allocated += allocated
+                stage = (stage_logical, stage_allocated)
+                # Export's output is the stage renamed into place. Do not sum
+                # the two sequential walks across that rename.
+                out = tree_sizes(transfer_root / "output")
+                if event.read(1) or child.poll() is not None:
+                    break
+                counts["space_samples"] += 1
+                for i, kind in enumerate(("logical", "allocated")):
+                    work = out[i] if action == "import" else max(stage[i], out[i])
+                    for scope, bytes_ in (("stage", stage[i]), ("work", work)):
+                        key = f"peak_{scope}_{kind}_bytes"
+                        counts[key] = max(counts[key], bytes_)
+                next_tree = time.monotonic() + 0.1
+            time.sleep(0.005)
+    return counts
+
+
+def parse_native(log):
+    begin, *rows, end = log.read_text().splitlines()
+    require(begin == "begin" and end == "end" and len(rows) == 3, "incomplete native collector")
+    values = {}
+    for row in rows:
+        scope, *numbers = row.split("\t")
+        require(len(numbers) == len(DIAGNOSTIC_KEYS), "invalid collector row")
+        values[scope] = dict(zip(DIAGNOSTIC_KEYS, map(int, numbers)))
+    require(set(values) == {"stage", "input", "output"}, "invalid collector scopes")
+    return values
+
+
+def environment(transfer_root):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("WHEAT_", "DYLD_", "LD_")) and k != "RUST_LOG"}
+    env.update(LC_ALL="C", TMPDIR=str(transfer_root), SQLITE_TMPDIR=str(transfer_root))
+    return env
+
+
+def execute(program, action, changes, work, output, library=None):
+    argv = [str(program), action, "--input", str(work / "input"), "--changes", str(changes)]
+    if action != "seed":
+        argv += ["--output", str(work / "output")]
+    env = environment(work)
+    log = output / "io.tsv"
+    with (output / "stdout.json").open("wb") as stdout, (output / "stderr.log").open("wb") as stderr:
+        if library is None:
+            subprocess.run(argv, env=env, stdout=stdout, stderr=stderr, check=True)
+        else:
+            with log.open("wb", buffering=0) as handle:
+                inherited = handle.fileno()
+                preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+                env.update({preload: str(library), "WHEAT_TRANSFER_DIAGNOSTICS": "1",
+                            "WHEAT_TRANSFER_SCRATCH": str(work), "WHEAT_TRANSFER_REPORT_FD": str(inherited)})
+                with subprocess.Popen(argv, env=env, pass_fds=(inherited,), stdout=stdout, stderr=stderr) as child:
+                    try:
+                        resource = sample(child, log, work, action)
+                    except BaseException:
+                        child.kill()
+                        raise
+                    require(child.wait() == 0, f"{action} diagnostics failed; see {output}")
+    if action == "seed":
+        return None
+    result = json.loads((output / "stdout.json").read_text())
+    require(result["changes"] == result["content_count"] == changes, "transfer fixture count changed")
+    if changes == 10_000:
+        require(result["content_bytes"] == 168_890, "10k fixture logical content changed")
+    if library is not None:
+        require(resource["fd_samples"] and resource["space_samples"], "no in-interval resource samples")
+        if changes == 10_000:
+            require(resource["peak_stage_logical_bytes"] > 0, "no nonempty private stage observed")
+        native = parse_native(log)
+        require(native["stage"]["payload_bytes"] > 0 and native["input"]["payload_bytes"] > 0,
+                "no input or copied structure reads; check collector/platform symbols")
+        # Keep diagnostics and timing separate, including raw retained reports.
+        for key in ("elapsed_ns", "copy_ns", "peak_rss_bytes"):
+            result.pop(key, None)
+        (output / "stdout.json").write_text(json.dumps(result) + "\n")
+        files = []
+        for path in sorted((work / "output").rglob("catalog-locator.sqlite3*")):
+            if path.is_file():
+                info = path.stat()
+                files.append({"path": str(path.relative_to(work / "output")),
+                              "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512})
+        result.update(native=native, sampled=resource, retained_locator_files=files)
+    return result
+
+
+def run(args):
+    require(sys.platform in ("linux", "darwin"), "Linux or macOS required")
+    programs = {"baseline": args.baseline.resolve(strict=True)}
+    if not args.smoke:
+        require(args.candidate and args.provenance, "candidate and provenance required")
+        programs["candidate"] = args.candidate.resolve(strict=True)
+        provenance = json.loads(args.provenance.read_text())
+        check_manifest(provenance, programs)
+    else:
+        require(not args.candidate and not args.provenance, "smoke is not a paired comparison")
+        provenance = None
+    hashes = {label: digest(path) for label, path in programs.items()}
+    root = args.scratch_parent.resolve(strict=True)
+    out = args.output.resolve()
+    out.mkdir()
+    changes = 30 if args.smoke else 10_000
+    report_path = out / "report.json"
+    report = {"status": "incomplete", "platform": sys.platform, "host": list(os.uname()),
+              "scratch_parent": str(root), "changes": changes, "provenance": provenance,
+              "binary_sha256": hashes, "samples": []}
+
+    def save():
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+
+    save()
+    library = native_library(out)
+    report["collector_sha256"] = digest(library)
+    report["collector_source_sha256"] = digest(Path(__file__).with_name("wheat-network-transfer-release-bench-native.c"))
+    report["runner_sha256"] = digest(Path(__file__))
+    if not args.smoke:
+        filesystem = (["/usr/sbin/diskutil", "info", str(root)] if sys.platform == "darwin" else
+                      ["findmnt", "-n", "-o", "SOURCE,FSTYPE,TARGET,OPTIONS", "-T", str(root)])
+        if sys.platform == "darwin":
+            filesystem[2] = subprocess.check_output(["df", "-P", str(root)], text=True).splitlines()[-1].split()[0]
+        description = subprocess.check_output(filesystem, text=True)
+        (out / "filesystem.txt").write_text(description)
+        if sys.platform == "darwin":
+            require("APFS" in description and "Disk Image" not in description, "physical APFS required")
+            require(any(line.split(":", 1)[-1].strip() == "Internal" for line in description.splitlines()
+                        if "Device Location:" in line), "internal APFS required")
+        report["filesystem"] = "filesystem.txt"
+        save()
+    with tempfile.TemporaryDirectory(prefix="wheat-network-transfer-", dir=root) as scratch:
+        scratch = Path(scratch)
+        seed = scratch / "seed"
+        seed.mkdir()
+        for action in ("seed", "export"):
+            artifacts = out / ("prepare-" + action)
+            artifacts.mkdir()
+            execute(programs["baseline"], action, changes, seed, artifacts)
+
+        input_manifest = seed / "output/bundle.manifest"
+        if not args.smoke:
+            report["shared_import_manifest_sha256"] = digest(input_manifest)
+        fixture = None
+        runs = 1 if args.smoke else 3
+        for mode, repetitions in (("timing", runs), ("diagnostic", 1)):
+            for action in ("export", "import"):
+                for repetition in range(repetitions):
+                    labels = list(programs)
+                    if (repetition + (action == "import") + (mode == "diagnostic")) % 2:
+                        labels.reverse()
+                    for label in labels:
+                        title = f"{mode}-{action}-{repetition + 1}-{label}"
+                        artifacts = out / title
+                        artifacts.mkdir()
+                        with tempfile.TemporaryDirectory(prefix=title + "-", dir=scratch) as work:
+                            work = Path(work)
+                            shutil.copytree(seed / ("input" if action == "export" else "output"), work / "input")
+                            result = execute(programs[label], action, changes, work, artifacts,
+                                             library if mode == "diagnostic" else None)
+                        signature = tuple(result[k] for k in ("changes", "content_count", "content_bytes", "structure_files"))
+                        if fixture is None:
+                            fixture = signature
+                        require(signature == fixture, "fixture signatures differ")
+                        report["samples"].append({"run": title, "mode": mode, "action": action,
+                                                  "binary": label, **result})
+                        save()
+    require(all(digest(programs[key]) == value for key, value in hashes.items()), "binary changed during measurement")
+    if not args.smoke:
+        from statistics import median
+        report["timing_medians"] = {
+            action: {
+                label: {field: median(sample[field] for sample in report["samples"]
+                                      if sample["mode"] == "timing" and sample["action"] == action
+                                      and sample["binary"] == label)
+                        for field in ("elapsed_ns", "peak_rss_bytes")}
+                for label in programs
+            }
+            for action in ("export", "import")
+        }
+    report["status"] = "complete"
+    save()
+    print(report_path)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--provenance", type=Path)
+    parser.add_argument("--scratch-parent", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true")
+    run(parser.parse_args())

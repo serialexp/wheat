@@ -11,16 +11,13 @@
 use std::{path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
-use wheat_core::{Repository, RepositoryLocationRecord, Tree};
-use wheat_store::{
-    Durability, LocalPublicationStore, PackedObjectStore, RepositoriesDirectory,
-    read_bundle_manifest,
-};
+use wheat_store::{PackedObjectStore, read_bundle_manifest};
 
-use super::{
-    CaseContext, CaseOutput, Recorder,
-    history::{Layout, Scratch, create_at},
-};
+use super::{CaseContext, CaseOutput, Recorder, history};
+
+#[path = "../network_transfer_fixture.rs"]
+mod fixture;
+pub(super) use fixture::{Built, build_network};
 
 pub(crate) const NAME: &str = "network_export";
 /// The history size the budgets are checked at.
@@ -46,57 +43,6 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
 
     recorder.at_most("finish.wall", FINISH_BUDGET_SECONDS, "s");
     Ok(recorder.finish())
-}
-
-/// A network of one repository of `changes` changes and a fork of it, in `root`.
-pub(super) struct Built {
-    pub(super) repositories: RepositoriesDirectory,
-    pub(super) location: RepositoryLocationRecord,
-}
-
-/// Builds the network the cases export, with the changes' content in the network's own
-/// store.
-pub(super) async fn build_network(root: &Path, changes: usize) -> Result<Built> {
-    let repositories = RepositoriesDirectory::new(root);
-    let placed = repositories.create_empty("owner/repo", "main").await?;
-    let network = repositories.network(placed.location.network);
-    let base = Repository::new(Tree::new()).base_view().id;
-    let mut head = placed.head;
-    let mut effective = base;
-
-    let objects = PackedObjectStore::open_deferred(network.storage())?;
-    let scratch = Scratch {
-        content: objects.content_store(),
-        objects,
-        heads: LocalPublicationStore::with_durability(
-            network.head(placed.location.repository),
-            Durability::Deferred,
-        ),
-    };
-    let mutator = scratch.mutator();
-    for index in 0..changes {
-        (head, effective) = create_at(
-            &mutator,
-            &scratch.content,
-            head,
-            base,
-            effective,
-            index,
-            Layout::Spread,
-        )
-        .await?;
-    }
-    // Closing a deferred store publishes what it wrote ahead into its segments.
-    let Scratch {
-        objects, content, ..
-    } = scratch;
-    drop(content);
-    objects.close()?;
-    repositories.fork("owner/repo", "fork/repo")?;
-    Ok(Built {
-        repositories,
-        location: placed.location,
-    })
 }
 
 async fn measure_export(root: &Path, changes: usize, recorder: &mut Recorder) -> Result<()> {

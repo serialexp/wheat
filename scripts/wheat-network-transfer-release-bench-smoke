@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Check the runner and native collector without compiling Wheat."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: wheat-network-transfer-release-bench-smoke SCRATCH_PARENT [PREBUILT_EXAMPLE]")
+    here = Path(__file__).resolve().parent
+    runner = here / "wheat-network-transfer-release-bench"
+    scratch = Path(sys.argv[1]).resolve(strict=True)
+    mac = sys.platform == "darwin"
+    synthetic = len(sys.argv) == 2
+    with tempfile.TemporaryDirectory(prefix="wheat-transfer-runner-smoke-", dir=scratch) as temp:
+        temp = Path(temp)
+        if synthetic:
+            command = temp / "transfer-probe"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DTRANSFER_PROBE",
+                            str(here / "wheat-network-transfer-release-bench-native.c"), "-o", str(command),
+                            *([] if mac else ["-ldl"])], check=True)
+        else:
+            command = Path(sys.argv[2]).resolve(strict=True)
+        out = temp / "report"
+        subprocess.run([sys.executable, str(runner), "--smoke", "--baseline", str(command),
+                        "--scratch-parent", str(temp), "--output", str(out)], check=True)
+        report = json.loads((out / "report.json").read_text())
+        assert report["status"] == "complete" and report["changes"] == 30
+        assert {(s["mode"], s["action"]) for s in report["samples"]} == {
+            ("timing", "export"), ("timing", "import"), ("diagnostic", "export"), ("diagnostic", "import")}
+        for sample in report["samples"]:
+            assert sample["content_count"] == 30
+            if sample["mode"] == "timing":
+                assert "elapsed_ns" in sample and "peak_rss_bytes" in sample and "native" not in sample
+                continue
+            assert "elapsed_ns" not in sample and "peak_rss_bytes" not in sample
+            assert sample["sampled"]["peak_open_fds"] > 0
+            if synthetic:
+                assert sample["sampled"]["peak_stage_logical_bytes"] == 40, sample
+                assert sample["native"]["stage"] == {
+                    "payload_reads": 1, "payload_bytes": 8, "wal_writes": 2,
+                    "wal_bytes": 6, "wal_peak_bytes": 20, "sqlite_temp_writes": 1,
+                    "sqlite_temp_bytes": 3, "sqlite_temp_peak_bytes": 12}, sample
+                assert sample["native"]["input"]["payload_reads"] == 1, sample
+                assert sample["native"]["input"]["payload_bytes"] == 8, sample
+        print("synthetic collector smoke passed" if synthetic else "native Wheat fixture smoke passed")
+
+
+if __name__ == "__main__":
+    main()
