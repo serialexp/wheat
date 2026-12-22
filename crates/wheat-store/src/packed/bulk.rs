@@ -10,9 +10,8 @@
 
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
 };
 
 use wheat_core::{SEGMENT_PREFIX_ENCODED_SIZE, SegmentIndexEntry, encode_segment_prefix};
@@ -35,7 +34,6 @@ struct PendingBulkBlockRecord {
 }
 
 pub(crate) struct BulkSegment {
-    path: PathBuf,
     file: File,
     entries: Vec<SegmentIndexEntry>,
     entries_by_key: HashMap<(u8, [u8; 32]), usize>,
@@ -51,7 +49,6 @@ pub(crate) struct BulkSegment {
 }
 
 pub(crate) struct FinalizedBulk {
-    pub path: PathBuf,
     pub id: wheat_core::SegmentId,
     pub metadata: SegmentMetadata,
     /// The entries of records stored in compressed blocks, whose locations
@@ -60,16 +57,9 @@ pub(crate) struct FinalizedBulk {
 }
 
 impl BulkSegment {
-    pub(crate) fn create(path: impl AsRef<Path>) -> Result<Self, SegmentError> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+    pub(crate) fn create(mut file: File) -> Result<Self, SegmentError> {
         file.write_all(&encode_segment_prefix()?)?;
         Ok(Self {
-            path,
             file,
             entries: Vec::new(),
             entries_by_key: HashMap::new(),
@@ -333,7 +323,6 @@ impl BulkSegment {
             .filter(|entry| entry.codec == Codec::ZstdBlock.to_byte())
             .collect();
         Ok(FinalizedBulk {
-            path: self.path,
             id: footer.segment_id(),
             metadata: super::segment::metadata(&footer),
             block_entries,

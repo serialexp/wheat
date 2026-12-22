@@ -549,7 +549,6 @@ wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	File::open(path)
 wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	file.metadata()
 # Active-segment payload owned by the packed store; operations run inside its store directory and segment writer lifecycle.
 # Private bulk-segment temporary under the configured packed-store root.
-wheat-store/src/packed/bulk.rs	BulkSegment::create	OpenOptions::new() .read(true) .write(true) .create_new(true) .open(&path)
 # One operation-private scratch SQLite file with a generated name outside the source bundle.
 wheat-store/src/packed/bundle_source.rs	Scratch::new	Connection::open(file.path())
 # Metadata on already-open, authenticated readers or no-follow file descriptors; does not resolve a path.
@@ -558,7 +557,6 @@ wheat-store/src/packed/bundle_source.rs	BundleSource::loose_header	file.metadata
 wheat-store/src/packed/bundle_source.rs	open_segment	file.metadata()
 wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
 # Packed catalog payloads and SQLite locator inside an exclusively opened store root; this is the catalog lifecycle, not external repository/name publication.
-wheat-store/src/packed/catalog.rs	PackedCatalog::publish_finalized_bulk	fs::rename(&finalized.path, &segment_path)
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	File::open(self.root.join(&source.path))
 # Metadata on an already-open handle or reader; does not resolve a path.
 wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	file.metadata()

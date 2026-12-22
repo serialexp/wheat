@@ -285,6 +285,7 @@ pub(crate) struct PackedCatalog {
     segments: PathBuf,
     catalogs: PathBuf,
     held_catalogs: PrivateDirectory,
+    held_segments: PrivateDirectory,
     index: Connection,
     /// A second connection to the locator, for appends: an [`AppendJob`] takes it
     /// and writes its rows while `index` serves reads.
@@ -496,6 +497,26 @@ mod session_tests {
         ));
         assert_eq!(fs::read(path).unwrap(), b"catalog snapshot trailing byte");
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn deferred_bulk_creation_and_publication_use_the_held_segments_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut catalog = PackedCatalog::open(scratch.path(), Durability::Deferred).unwrap();
+        let segments = scratch.path().join(SEGMENTS_DIRECTORY);
+        let displaced = scratch.path().join("original");
+        fs::rename(&segments, &displaced).unwrap();
+        fs::create_dir(&segments).unwrap();
+        let payload = wheat_core::VerifiedContent::new(b"deferred payload".as_slice());
+        catalog
+            .put_records(&[super::super::segment::CheckedRecord::content(payload)])
+            .unwrap();
+        assert!(displaced.join("bulk-0.segment").exists());
+        catalog.finalize_bulk().unwrap();
+        assert!(!displaced.join("bulk-0.segment").exists());
+        assert_eq!(fs::read_dir(&displaced).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&segments).unwrap().count(), 0);
     }
 
     #[test]
@@ -915,6 +936,7 @@ impl PackedCatalog {
             segments,
             catalogs,
             held_catalogs,
+            held_segments,
             _lock: lock,
             index,
             append_index: Some(append_index),
@@ -1406,10 +1428,11 @@ impl PackedCatalog {
             .generation
             .map_or(Some(0), |value| value.checked_add(1))
             .ok_or(CatalogError::Corrupt("generation overflow"))?;
-        let source = format!("segments/{BULK_FILE_PREFIX}{generation}.segment");
+        let name = format!("{BULK_FILE_PREFIX}{generation}.segment");
+        let file = self.held_segments.create_read_write(OsStr::new(&name))?;
         self.bulk = Some(DeferredBulk {
-            segment: BulkSegment::create(self.root.join(&source))?,
-            source,
+            segment: BulkSegment::create(file)?,
+            source: format!("segments/{name}"),
         });
         Ok(())
     }
@@ -1445,8 +1468,11 @@ impl PackedCatalog {
             .map_or(Some(0), |value| value.checked_add(1))
             .ok_or(CatalogError::Corrupt("generation overflow"))?;
         let segment_name = sealed_segment_name(generation, 0, &finalized.id.0);
-        let segment_path = self.segments.join(&segment_name);
-        fs::rename(&finalized.path, &segment_path)?;
+        let bulk_name = old_source
+            .strip_prefix("segments/")
+            .expect("bulk source in segments");
+        self.held_segments
+            .replace(OsStr::new(bulk_name), OsStr::new(&segment_name))?;
         let superseded = self.generation.zip(self.head);
         let digest = self.publish_appended_authority(
             generation,
@@ -2560,6 +2586,7 @@ impl PackedCatalog {
             segments,
             catalogs,
             held_catalogs: _,
+            held_segments: _,
             _lock,
             index,
             append_index,
