@@ -1006,7 +1006,10 @@ impl PackedCatalog {
         let (held_catalogs, catalogs_created) =
             directory.ensure_child(OsStr::new(CATALOGS_DIRECTORY))?;
         let created = segments_created || catalogs_created;
-        let (unclean, session) = Session::begin(directory)?;
+        let (unclean, mut session) = Session::begin(directory)?;
+        // A failed open may have left recovery half completed, just as if the
+        // process exited there. Do not let error unwinding erase this evidence.
+        session.clean = false;
         // A new store's directories are synced at once. After a crash, recovery below
         // may write, and an open that created the directories may have crashed before
         // syncing them. Otherwise nothing is written yet, and a read-only command
@@ -1121,6 +1124,7 @@ impl PackedCatalog {
                 catalog.rebuild_index()?;
             }
         }
+        catalog.session.clean = true;
         Ok(catalog)
     }
 

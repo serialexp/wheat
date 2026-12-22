@@ -1997,3 +1997,23 @@ fn a_collection_is_refused_when_the_catalog_changed_after_it_began() {
         "no temporary file is left: {names:?}"
     );
 }
+
+#[test]
+fn a_failed_recovery_open_leaves_the_session_marker_for_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let durable = crate::Durability::Durable;
+    PackedCatalog::open(root.path(), durable)
+        .unwrap()
+        .close()
+        .unwrap();
+    let intent = root.path().join("repack.intent");
+    fs::write(&intent, b"damaged intent").unwrap();
+    assert!(PackedCatalog::open(root.path(), durable).is_err());
+    assert!(root.path().join(SESSION_FILE).is_file());
+    fs::remove_file(intent).unwrap();
+    PackedCatalog::open(root.path(), durable)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert!(!root.path().join(SESSION_FILE).exists());
+}
