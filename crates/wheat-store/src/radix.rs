@@ -1572,79 +1572,77 @@ impl<S: ImmutableObjectStore, C: Collection> ContextWalk<'_, S, C> {
                 announced: true,
             });
         }
-        loop {
-            let Some(frame) = self.stack.last_mut() else {
-                return Ok(None);
-            };
-            let end = frame.position + frame.node.prefix.len();
-            self.key[frame.position..end].copy_from_slice(&frame.node.prefix);
-            self.prefix_len = end;
+        let Some(frame) = self.stack.last_mut() else {
+            return Ok(None);
+        };
+        let end = frame.position + frame.node.prefix.len();
+        self.key[frame.position..end].copy_from_slice(&frame.node.prefix);
+        self.prefix_len = end;
 
-            if !frame.announced {
-                frame.announced = true;
+        if !frame.announced {
+            frame.announced = true;
+            self.prefix_len = frame.position;
+            return Ok(Some(ContextWalkStep::Node { id: frame.id }));
+        }
+        if !frame.yielded_value {
+            frame.yielded_value = true;
+            if let Some(value) = frame.node.value.clone() {
+                return Ok(Some(ContextWalkStep::Entry {
+                    key: C::Key::from_bytes(&self.key),
+                    value,
+                }));
+            }
+        }
+        // Merge-iterate children and entries by discriminating byte.
+        let next_child = frame.node.children.get(frame.child_index).map(|&(e, _)| e);
+        let next_entry = frame
+            .node
+            .entries
+            .get(frame.entry_index)
+            .and_then(|(s, _)| s.first().copied());
+        match (next_child, next_entry) {
+            (Some(ce), Some(ee)) if ce < ee => {
+                let id = frame.node.children[frame.child_index].1;
+                frame.child_index += 1;
+                self.key[end] = ce;
+                self.prefix_len = end + 1;
+                self.pending = Some((id, self.prefix_len));
+                Ok(Some(ContextWalkStep::Node { id }))
+            }
+            (Some(_), Some(_)) => {
+                // Entry first — its discriminating byte < child edge.
+                let (suffix, value) = &frame.node.entries[frame.entry_index];
+                self.key[end..end + suffix.len()].copy_from_slice(suffix);
+                let value = value.clone();
+                frame.entry_index += 1;
+                Ok(Some(ContextWalkStep::Entry {
+                    key: C::Key::from_bytes(&self.key),
+                    value,
+                }))
+            }
+            (Some(ce), None) => {
+                let id = frame.node.children[frame.child_index].1;
+                frame.child_index += 1;
+                self.key[end] = ce;
+                self.prefix_len = end + 1;
+                self.pending = Some((id, self.prefix_len));
+                Ok(Some(ContextWalkStep::Node { id }))
+            }
+            (None, Some(_)) => {
+                let (suffix, value) = &frame.node.entries[frame.entry_index];
+                self.key[end..end + suffix.len()].copy_from_slice(suffix);
+                let value = value.clone();
+                frame.entry_index += 1;
+                Ok(Some(ContextWalkStep::Entry {
+                    key: C::Key::from_bytes(&self.key),
+                    value,
+                }))
+            }
+            (None, None) => {
+                let id = frame.id;
                 self.prefix_len = frame.position;
-                return Ok(Some(ContextWalkStep::Node { id: frame.id }));
-            }
-            if !frame.yielded_value {
-                frame.yielded_value = true;
-                if let Some(value) = frame.node.value.clone() {
-                    return Ok(Some(ContextWalkStep::Entry {
-                        key: C::Key::from_bytes(&self.key),
-                        value,
-                    }));
-                }
-            }
-            // Merge-iterate children and entries by discriminating byte.
-            let next_child = frame.node.children.get(frame.child_index).map(|&(e, _)| e);
-            let next_entry = frame
-                .node
-                .entries
-                .get(frame.entry_index)
-                .and_then(|(s, _)| s.first().copied());
-            match (next_child, next_entry) {
-                (Some(ce), Some(ee)) if ce < ee => {
-                    let id = frame.node.children[frame.child_index].1;
-                    frame.child_index += 1;
-                    self.key[end] = ce;
-                    self.prefix_len = end + 1;
-                    self.pending = Some((id, self.prefix_len));
-                    return Ok(Some(ContextWalkStep::Node { id }));
-                }
-                (Some(_), Some(_)) => {
-                    // Entry first — its discriminating byte < child edge.
-                    let (suffix, value) = &frame.node.entries[frame.entry_index];
-                    self.key[end..end + suffix.len()].copy_from_slice(suffix);
-                    let value = value.clone();
-                    frame.entry_index += 1;
-                    return Ok(Some(ContextWalkStep::Entry {
-                        key: C::Key::from_bytes(&self.key),
-                        value,
-                    }));
-                }
-                (Some(ce), None) => {
-                    let id = frame.node.children[frame.child_index].1;
-                    frame.child_index += 1;
-                    self.key[end] = ce;
-                    self.prefix_len = end + 1;
-                    self.pending = Some((id, self.prefix_len));
-                    return Ok(Some(ContextWalkStep::Node { id }));
-                }
-                (None, Some(_)) => {
-                    let (suffix, value) = &frame.node.entries[frame.entry_index];
-                    self.key[end..end + suffix.len()].copy_from_slice(suffix);
-                    let value = value.clone();
-                    frame.entry_index += 1;
-                    return Ok(Some(ContextWalkStep::Entry {
-                        key: C::Key::from_bytes(&self.key),
-                        value,
-                    }));
-                }
-                (None, None) => {
-                    let id = frame.id;
-                    self.prefix_len = frame.position;
-                    self.stack.pop();
-                    return Ok(Some(ContextWalkStep::Complete { id }));
-                }
+                self.stack.pop();
+                Ok(Some(ContextWalkStep::Complete { id }))
             }
         }
     }

@@ -329,10 +329,10 @@ fn probe_spelling<'a>(
         seen = exact;
         Ok(())
     })?;
-    if let Some(name) = seen.filter(|_| !unexpected) {
-        if sys::entry_details_at(probe, name)?.is_some_and(|details| kind.matches(details)) {
-            return Ok(Some(name));
-        }
+    if let Some(name) = seen.filter(|_| !unexpected)
+        && sys::entry_details_at(probe, name)?.is_some_and(|details| kind.matches(details))
+    {
+        return Ok(Some(name));
     }
     Ok(None)
 }

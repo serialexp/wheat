@@ -153,7 +153,7 @@ impl Descriptors {
                 // Avoid parsing potentially large data buffers. The descriptor
                 // annotation can itself contain commas (a valid pathname).
                 let end = arguments.find(", ");
-                let fd = if let Some(end) = end
+                if let Some(end) = end
                     && arguments[..end].contains('<')
                 {
                     arguments.match_indices('>').find_map(|(i, _)| {
@@ -164,8 +164,7 @@ impl Descriptors {
                     })
                 } else {
                     end.map(|i| &arguments[..i])
-                };
-                fd
+                }
             }
             "mmap" | "mmap2" => {
                 let args = split_args(arguments)?;

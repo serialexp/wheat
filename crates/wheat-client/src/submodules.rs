@@ -83,7 +83,7 @@ struct Planned {
 enum Action {
     Clone {
         url: String,
-        destination: Destination,
+        destination: Box<Destination>,
     },
     Report(SubmoduleOutcome),
 }
@@ -185,7 +185,7 @@ pub fn update(
                     &lock,
                     &metadata,
                     &path,
-                    destination,
+                    *destination,
                     &url,
                     commit,
                 )
@@ -249,10 +249,10 @@ fn plan(
         .map_err(|error| refuse(&error.to_string()))?;
     Ok(Action::Clone {
         url,
-        destination: Destination {
+        destination: Box::new(Destination {
             parent: parent.metadata()?,
             empty,
-        },
+        }),
     })
 }
 

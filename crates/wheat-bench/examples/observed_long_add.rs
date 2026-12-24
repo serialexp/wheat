@@ -309,11 +309,11 @@ mod native {
         // budget at 1 GiB. The rest of the reusable buffer stays zero.
         let mut state = index as u64 + 1;
         block[..8].copy_from_slice(&state.to_le_bytes());
-        for word in block[8..PREFIX].chunks_exact_mut(8) {
+        for word in block[8..PREFIX].as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            word.copy_from_slice(&state.to_le_bytes());
+            *word = state.to_le_bytes();
         }
     }
 
