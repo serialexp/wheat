@@ -74,6 +74,7 @@ check. Five classes are documentable limits and one is not applicable.
 | D1, D2, D5, D6, D8 | Loose-content leaf and successful packed batch settlement (A28/N18 and part of A45) | Red `3fa97198aab1`; 36/36 in Linux `0fb091112b53` and each APFS layout `5b06a86af069`. Failed terminal seal leaves pending rows; same-boot adoption flushes once, and reopen reconciles them. EEXIST race, manifest dependencies, failed/removal settlement volume proof and D7 remain open. |
 | D2, D5, D6, D8 | Packed loose reconciliation and retirement (A46/N48/N49) | Wrong-volume regression red on APFS; green 9/9 per APFS layout and Linux `f486b9ce53e2`. Root, kind root and every visited shard must match the held lock witness before pending rows are settled. This is the post-namespace boundary, not D7’s pre-mutation SQLite commit. |
 | D1, D2, D5, D8 | Local and global config replacement (A12/A13/N04) | The CLI promises durable atomic replacement in both scopes, including same-volume enclosing links at the global path. Post-rename sync errors can leave the new bytes visible; direct editor writes are outside the guarantee. Linux `ae73e97f2363` regression passes; APFS `c325548b8d2b` passed 7/7 on each layout. |
+| D1, D2, D5, D7, D8 | Seal and adopt completed content-GC marks (A51/N56) | Red `0702095b39a0`; exact Linux `8b393fcab575` and both APFS layouts `47316f2cc342` passed 4/4. Sync the owned mark DB payload before its finished marker, then the held DB and enclosing namespace before acknowledging. Merge validates the attached snapshot it uses. Unfinished files remain disposable. |
 | D1–D6, D8, N4 | Journalled submodule checkout (A23/N15) | Red `a4d8c0e3245f`; 71/71 on Linux `b1fa0587bc79` and both APFS layouts `736c2e3d4d7b`, then final narrow APFS `80cbea320816` 14/14 each with return/error cuts, process exit, native checked order and byte preservation. `Current` without an intent inspects Git HEAD only, not worktree bytes or durability. A real foreign mount and aggregate replay remain open. |
 
 The optimized [submodule staging probe](../bench/results/submodule-stage/20261222-ruth.tsv)
@@ -214,6 +215,48 @@ reset or unlink. Leave D7 and the publication gate open.
   a trace of a requested pragma or a successful `fcntl` is not a hardware
   power-cut test. Keep reconstruction/source-guard and bounded-work regressions
   for ordinary paths. Review this proposal before implementing the adapter.
+
+### Approved extension: reconstruct locators only in unpublished copies
+
+Steering approved this extension on 2026-12-22. This is part of the D7
+implementation and review, not permission to repair an ordinary lost locator.
+Repository and network copies and wire bundles deliberately omit SQLite locator
+files. A fresh copy has new payload inodes and has never performed a loose
+mutation; that fact, not missing database rows, proves there are no destination
+intents to recover. It says nothing about pending intents in the source.
+
+- [ ] **Stage ownership and retry.** Grant reconstruction only through a
+  crate-private capability issued by the copy operation for a newly created
+  held, unpublished stage. Bind the checked transfer inventory and exact
+  storage/packed directories to that capability, verify the held chain before
+  database handoff and installation, and close the checked database before
+  installing. A generic open of an established store, or an install resume
+  that already has a visible network, cannot obtain that capability. A crash
+  during reconstruction can leave a private marked stage; retry may discard
+  that owned stage and make a fresh one or refuse, never adopt a partial index
+  as established authority. Never remove or reinterpret evidence in the source.
+- [ ] **Authenticate and rebuild boundedly.** Check copied authority, selected
+  catalog and segments, active log including its exact authenticated end,
+  and the typed loose inventory against the staged bytes before install. Do
+  not synthesize a missing required authority file, recover a copied repack
+  intent as if it belonged to this writer, or admit locator/WAL/SHM/rollback
+  journal payload from an untrusted bundle. Keep the source's existing
+  quiescence and held-directory contract. Build rows using bounded batches or
+  a private SQLite work table with prepared statements; do not hold one fd or
+  decoded index per sealed segment, scan each shard per page, or add a full
+  flush per row. Complete a checked WAL checkpoint/close and the stage's
+  namespace/device barriers before its final rename and before publishing
+  names. Validate every admitted bundle closure against the actual staged
+  data, reusing the existing disk-backed verifier rather than repeating a
+  full traversal per reference.
+- [ ] **Cover both copy and wire boundaries.** Repository/network copies and
+  installed bundle/adopt destinations retain their checked locator. Exported
+  wire bundles still omit locator/sidecars and are read through the verified
+  bundle reader; never make an exported bundle generally writable to bootstrap
+  it. Keep ordinary opens, SQLite mode checks, and the existing 64-descriptor
+  fixture contract. Run red-first copy, bundle install, crash during rebuild,
+  and ordinary missing established-locator refusal, then native Linux and both
+  APFS layouts with held identity, mutation/order, and bounded-work evidence.
 
 ## Evidence required to close the gate
 

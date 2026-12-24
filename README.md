@@ -120,6 +120,10 @@ directory on `tmpfs`, such as `/dev/shm`. Run the cases that copy, publish or im
 on a real disk. Never compare a time measured on `tmpfs` with one from a disk, or
 with a budget set on one.
 
+For the `wheat-quick` cases that write, don't compare times from before `be7b3d2`
+(2026-12-24) with later ones. Production has always synced its packed stores, but until
+then these cases deferred those syncs, so their older times are too low.
+
 On Gothab, `gt profile wheat-quick` (or `wheat-gothab-workflow`) runs the profile on
 a pinned runner and uploads it. Results show under the repository's performance page.
 `.gothab/profiles.yml` names the workflows.
