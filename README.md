@@ -60,8 +60,8 @@ wheat-server init-content --repos-dir ./repos
 wheat-server --repos-dir ./repos
 ```
 
-`init-content` is available on macOS and Linux. It creates only the shared
-`content/` store and exits. It refuses to replace an existing store or initialize
+`init-content` is not in v0.3.16; it needs a build from `main`. It is available on
+macOS and Linux. It creates only the shared `content/` store and exits. It refuses to replace an existing store or initialize
 a directory with existing repository state; it is not a repair command. On Linux,
 ordinary `--repos-dir` startup still creates the content store automatically when
 missing.
