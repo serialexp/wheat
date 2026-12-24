@@ -3,6 +3,28 @@
 Open work. When an item is done, move it to `TODO_DONE.md` under the same heading, in
 the same commit.
 
+## Before the next release (2026-12-24)
+
+Also due before it, with their own entries below: the three "Before a release" entries
+under D7, `install.sh` on macOS, and the 20 history cases under "Benchmarks".
+
+- [ ] **Two `wheat-client` tests are expected to fail on macOS.**
+  `materialization::tests::staging_a_chunked_file_holds_one_chunk_at_a_time` and
+  `batches_of_large_files_hold_at_most_the_batch_bound` call `PackedObjectStore::open` on a
+  store that doesn't exist, which macOS refuses since D7 (`be7b3d2`). The fix is
+  `PackedObjectStore::create`. It sits in the uncommitted checkout batching work, in
+  `crates/wheat-client/src/materialization.rs`, and lands with it (`CURRENT_TASK.md`,
+  "Checkout batching on APFS").
+- [ ] **Decide whether the release ships the macOS CLI.** `docs/macos-audit-checklist.md`
+  says to hold it, but `ad32f21` enabled it in the source, so the next release would ship
+  it. The checklist's statuses were assessed at `2cb2647`, before D7, and rows of
+  `docs/macos-publication-inventory.tsv` still say "not dispositioned". Assess the gate
+  rows again at the current commit first, then decide.
+- [ ] **Measure network export and import of 10,000 changes on macOS with the final D7
+  code.** Only an earlier candidate was measured: export went from 16.8 to 17.7 s and
+  import from 15.4 to 16.1 s (medians, internal APFS). Repeat it with
+  `scripts/wheat-network-transfer-release-bench`.
+
 ## Found while reviewing packed publication, D7 (2026-12-24)
 
 Each is its own unit, after D7 lands. Paths are in `crates/wheat-store/src/`. The first
@@ -32,7 +54,7 @@ three come first, in this order, and must land before any Wheat release.
   client, CLI and server callers take all three from one opened repository. Replace them
   with one opened-repository value that owns objects, content and heads. Pairing an S3
   store with a local head, as an operator can configure the server, must stay possible but
-  be explicit. Write a short design first and send it to @wild-whale.
+  be explicit. Write a short design first and get it approved before any code.
 - [ ] **A leftover head temporary blocks the repository after a crash.** Medium.
   `write_unlocked` (`publication.rs:317-326`) names its temporary
   `head.{pid}.{generation}.tmp` and creates it exclusively. A crash before the rename
@@ -403,8 +425,14 @@ Performance, most serious first:
   (60,000 `content_get`s, twice). Bench `add_scale` adds its second round to a new
   change, so it doesn't measure this. Since 2026-10-20 (01013f1) `apply_edits` no
   longer re-hashes what it resolves, but it still reads every blob; not re-measured.
-- `[ ]` **Content hashed twice where hash-once didn't reach (2026-10-20).** Left over
-  from the hash-once work (`CURRENT_TASK.md`):
+- `[ ]` **Content hashed twice where hash-once didn't reach (2026-10-20).** A blob
+  published to a server used to be hashed five or six times before it was durable. Now
+  content is hashed once, where its bytes come in (a server upload, a client fetch, a
+  local capture), and a `VerifiedContent` (`wheat-core/src/verified_content.rs`) carries
+  that check through staging, validation and the store, which don't hash it again. Bytes
+  read back from disk or S3 are still hashed by the reader, because nothing else checks
+  them. `a_published_blob_is_hashed_once` (`wheat-server/tests/publish_test.rs`) guards
+  this. These places still hash twice:
   - the packed catalog's duplicate-put check re-reads and re-hashes the record
     already stored;
   - remote_packed seal validates objects (not content) twice: at `put_if_absent` and
@@ -496,10 +524,6 @@ budget passes, but by only about 0.7 s.
   one without a word. In a workspace that is also a git checkout that could put
   git's own files into the repository by accident. Decide whether capture should
   ask the same way.
-- `[ ]` **The release-gate memory note lives under the gothab project.**
-  `wheat-local-cli.md`'s release gate refers to
-  `~/.claude/projects/-home-bart-Projects-gothab/memory/feedback_no_format_version_bumps.md`;
-  agents working in this repo don't load it (the rule is in `CLAUDE.md` here anyway).
 - `[ ]` **`status` lists an untracked directory and every file in it (2026-10-09).**
   A new `newdir/a` shows as `untracked newdir/` and `untracked newdir/a`, and the
   header counts both as "untracked files: 2". Options: collapse to the directory
@@ -596,10 +620,9 @@ operation; repack is independently useful and may run without either squash or G
   - Both aws-sdk-js-v3 and TypeScript have commits over the old 4,096 edits
     per revision (`TooManyEdits`): aws has 55 of 13,760 commits on main (the
     largest touches 137,525 files), and TypeScript has 25 of 31,611 (largest
-    194,543). @warm-badger's change (2026-09-24) makes that limit per file,
-    with a revision-wide default of 250,000 (`DEFAULT_MAX_REVISION_EDITS`),
-    which covers both. Retry the imports once it lands.
-  - Bare clones are in `/tmp/wheat-bigrepos/`.
+    194,543). `02b6445` (2026-09-24) made that limit per file, with a
+    revision-wide default of 250,000 (`DEFAULT_MAX_REVISION_EDITS`), which
+    covers both. Retry the imports, from new bare clones.
 - `[ ]` **Remote packed store runs on a different catalog format than local
   stores.** The remote store (`crates/wheat-store/src/remote_packed/catalog.rs`)
   still runs on the `SegmentCatalogRecordV1` chain, while local stores now use only
