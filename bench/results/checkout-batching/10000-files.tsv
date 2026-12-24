@@ -1,0 +1,33 @@
+platform	workload	kind	trial	role	elapsed_ns	peak_rss_bytes	full_flush_regular	fsync_regular	fsync_directory	fdatasync_regular	syncfs
+macos-apfs	create	timing	1	baseline	36484491042	47431680					
+macos-apfs	create	timing	1	candidate	5280573625	47792128					
+macos-apfs	create	timing	2	candidate	5290596792	47972352					
+macos-apfs	create	timing	2	baseline	35647984917	47464448					
+macos-apfs	create	timing	3	baseline	29597012458	47431680					
+macos-apfs	create	timing	3	candidate	5280617041	47906816					
+macos-apfs	replace	timing	1	baseline	33236735958	52330496					
+macos-apfs	replace	timing	1	candidate	7614287833	55099392					
+macos-apfs	replace	timing	2	candidate	7568841292	52477952					
+macos-apfs	replace	timing	2	baseline	32355676500	52346880					
+macos-apfs	replace	timing	3	baseline	37560181917	52232192					
+macos-apfs	replace	timing	3	candidate	7503780208	52461568					
+macos-apfs	create	native	1	baseline			10094	3	20138	0	0
+macos-apfs	create	native	1	candidate			133	10003	10178	0	0
+macos-apfs	replace	native	1	baseline			10094	3	10138	0	0
+macos-apfs	replace	native	1	candidate			133	10003	10178	0	0
+linux-ext4	create	timing	1	baseline	51361866324	66039808					
+linux-ext4	create	timing	1	candidate	4075258046	68661248					
+linux-ext4	create	timing	2	candidate	2928821725	71450624					
+linux-ext4	create	timing	2	baseline	54378693830	69984256					
+linux-ext4	create	timing	3	baseline	61030083936	65032192					
+linux-ext4	create	timing	3	candidate	2818134038	69865472					
+linux-ext4	replace	timing	1	baseline	3408791036	74706944					
+linux-ext4	replace	timing	1	candidate	3382299872	74010624					
+linux-ext4	replace	timing	2	candidate	3556512246	73502720					
+linux-ext4	replace	timing	2	baseline	3124998482	74645504					
+linux-ext4	replace	timing	3	baseline	3278348163	74317824					
+linux-ext4	replace	timing	3	candidate	3398263625	72884224					
+linux-ext4	create	native	1	baseline			0	7	20097	42	40
+linux-ext4	create	native	1	candidate			0	7	10177	41	40
+linux-ext4	replace	native	1	baseline			0	7	10097	42	40
+linux-ext4	replace	native	1	candidate			0	7	10177	41	40

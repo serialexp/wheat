@@ -74,6 +74,8 @@ mod labels;
 mod local_workflow;
 #[path = "../log_path.rs"]
 mod log_path;
+#[path = "../materialization_apfs_batching.rs"]
+mod materialization_apfs_batching;
 #[path = "../materialization_recovery.rs"]
 mod materialization_recovery;
 #[path = "../phase1_acceptance.rs"]

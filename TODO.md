@@ -8,13 +8,6 @@ the same commit.
 Also due before it, with their own entries below: the three "Before a release" entries
 under D7, `install.sh` on macOS, and the 20 history cases under "Benchmarks".
 
-- [ ] **Two `wheat-client` tests are expected to fail on macOS.**
-  `materialization::tests::staging_a_chunked_file_holds_one_chunk_at_a_time` and
-  `batches_of_large_files_hold_at_most_the_batch_bound` call `PackedObjectStore::open` on a
-  store that doesn't exist, which macOS refuses since D7 (`be7b3d2`). The fix is
-  `PackedObjectStore::create`. It sits in the uncommitted checkout batching work, in
-  `crates/wheat-client/src/materialization.rs`, and lands with it (`CURRENT_TASK.md`,
-  "Checkout batching on APFS").
 - [ ] **Decide whether the release ships the macOS CLI.** `docs/macos-audit-checklist.md`
   says to hold it, but `ad32f21` enabled it in the source, so the next release would ship
   it. The checklist's statuses were assessed at `2cb2647`, before D7, and rows of
@@ -24,6 +17,15 @@ under D7, `install.sh` on macOS, and the 20 history cases under "Benchmarks".
   code.** Only an earlier candidate was measured: export went from 16.8 to 17.7 s and
   import from 15.4 to 16.1 s (medians, internal APFS). Repeat it with
   `scripts/wheat-network-transfer-release-bench`.
+
+## Found while measuring checkout batching (2026-12-24)
+
+- [ ] **Switching 10,000 files away may be slow.** One paired run of
+  `scripts/wheat-checkout-release-bench` takes 30 to 40 minutes on Linux, of which the
+  timed commands are 4. The rest is mostly setting up fixtures, and `add` accounts for
+  seconds of it. That leaves the `switch` back to an empty tree, which removes the files
+  and their directories one by one. It was not timed on its own: profile it first
+  (`WHEAT_TRACE_SUMMARY=1`). On macOS the whole run takes 15 minutes.
 
 ## Found while reviewing packed publication, D7 (2026-12-24)
 

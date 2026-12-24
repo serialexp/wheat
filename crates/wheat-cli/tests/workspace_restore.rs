@@ -729,52 +729,62 @@ fn edit_after_replacement_staging_aborts_and_consumes_unintended_artifact() {
 }
 
 #[test]
-fn abort_cleanup_refuses_tampered_unintended_staged_artifact() {
-    let (_root, workspace, stores) = fixture();
-    fs::write(workspace.join("other"), b"discard other\n").unwrap();
-    let interrupted = wheat_failing_at(
-        &stores,
-        &[
-            "--workspace",
-            workspace.to_str().unwrap(),
-            "restore",
-            "other",
-        ],
-        "staged",
-    );
-    assert!(!interrupted.status.success());
-    let transaction = transaction_directory(&workspace);
-    fs::write(
-        transaction.join("leaf-00000000"),
-        b"tampered transaction data\n",
-    )
-    .unwrap();
-    fs::write(workspace.join("other"), b"concurrent other\n").unwrap();
+fn abort_cleanup_discards_only_single_link_torn_private_artifacts() {
+    for hard_linked in [false, true] {
+        let (_root, workspace, stores) = fixture();
+        fs::write(workspace.join("other"), b"discard other\n").unwrap();
+        let interrupted = wheat_failing_at(
+            &stores,
+            &[
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "restore",
+                "other",
+            ],
+            "staged",
+        );
+        assert!(!interrupted.status.success());
+        let transaction = transaction_directory(&workspace);
+        let leaf = transaction.join("leaf-00000000");
+        fs::write(&leaf, b"torn transaction data\n").unwrap();
+        let outside = workspace.join("outside-hardlink");
+        if hard_linked {
+            fs::hard_link(&leaf, &outside).unwrap();
+        }
+        fs::write(workspace.join("other"), b"concurrent other\n").unwrap();
 
-    let recovery = wheat(
-        &stores,
-        &["--workspace", workspace.to_str().unwrap(), "status"],
-    );
-    assert!(!recovery.status.success());
-    assert!(
-        String::from_utf8_lossy(&recovery.stderr)
-            .contains("refusing to remove unauthenticated aborted restore debris")
-    );
-    assert_eq!(
-        fs::read(workspace.join("other")).unwrap(),
-        b"concurrent other\n"
-    );
-    assert_eq!(
-        fs::read(transaction.join("leaf-00000000")).unwrap(),
-        b"tampered transaction data\n"
-    );
-    assert!(workspace.join(".wheat/materialization.json").exists());
+        let recovery = wheat(
+            &stores,
+            &["--workspace", workspace.to_str().unwrap(), "status"],
+        );
+        assert!(!recovery.status.success());
+        assert_eq!(
+            fs::read(workspace.join("other")).unwrap(),
+            b"concurrent other\n"
+        );
+        if hard_linked {
+            assert!(
+                String::from_utf8_lossy(&recovery.stderr)
+                    .contains("unexpected type, owner or link count"),
+                "{recovery:?}"
+            );
+            assert_eq!(fs::read(leaf).unwrap(), b"torn transaction data\n");
+            assert_eq!(fs::read(outside).unwrap(), b"torn transaction data\n");
+            assert!(workspace.join(".wheat/materialization.json").exists());
+        } else {
+            assert!(!transaction.exists());
+            assert!(!workspace.join(".wheat/materialization.json").exists());
+        }
+    }
 }
 
 #[test]
 fn abort_cleanup_does_not_treat_unprepared_later_operation_as_debris() {
     let (_root, workspace, stores) = fixture();
-    fs::write(workspace.join("dir/a"), b"discard a\n").unwrap();
+    // An empty-directory replacement is a singleton, so leaf 1 is not
+    // authorized by this staging batch even though it is named by the plan.
+    fs::remove_file(workspace.join("dir/a")).unwrap();
+    fs::create_dir(workspace.join("dir/a")).unwrap();
     fs::write(workspace.join("dir/b"), b"discard b\n").unwrap();
     let interrupted = wheat_failing_at(
         &stores,
@@ -789,7 +799,13 @@ fn abort_cleanup_does_not_treat_unprepared_later_operation_as_debris() {
     );
     assert!(!interrupted.status.success());
     let transaction = transaction_directory(&workspace);
-    fs::write(transaction.join("leaf-00000001"), b"unowned later data\n").unwrap();
+    assert_eq!(fs::read(transaction.join("leaf-00000000")).unwrap(), b"a\n");
+    let unowned = transaction.join("leaf-00000001");
+    assert!(!unowned.exists(), "second operation unexpectedly staged");
+    // Even a regular single-link entry with the exact target bytes is not
+    // authorized for cleanup if the slot is beyond the next stage boundary.
+    fs::write(&unowned, b"b\n").unwrap();
+    fs::remove_dir(workspace.join("dir/a")).unwrap();
     fs::write(workspace.join("dir/a"), b"concurrent a\n").unwrap();
 
     let recovery = wheat(
@@ -797,14 +813,16 @@ fn abort_cleanup_does_not_treat_unprepared_later_operation_as_debris() {
         &["--workspace", workspace.to_str().unwrap(), "status"],
     );
     assert!(!recovery.status.success());
+    assert!(
+        String::from_utf8_lossy(&recovery.stderr).contains("unexpected debris"),
+        "{recovery:?}"
+    );
     assert_eq!(
         fs::read(workspace.join("dir/a")).unwrap(),
         b"concurrent a\n"
     );
-    assert_eq!(
-        fs::read(transaction.join("leaf-00000001")).unwrap(),
-        b"unowned later data\n"
-    );
+    assert_eq!(fs::read(workspace.join("dir/b")).unwrap(), b"discard b\n");
+    assert_eq!(fs::read(unowned).unwrap(), b"b\n");
     assert!(workspace.join(".wheat/materialization.json").exists());
 }
 

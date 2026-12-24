@@ -2,6 +2,15 @@
 
 Finished items, moved here from `TODO.md` under the same headings.
 
+## Before the next release (2026-12-24)
+
+- `[x]` **Two `wheat-client` tests are expected to fail on macOS.**
+  `materialization::tests::staging_a_chunked_file_holds_one_chunk_at_a_time` and
+  `batches_of_large_files_hold_at_most_the_batch_bound` called `PackedObjectStore::open`
+  on a store that doesn't exist, which macOS refuses since D7 (`be7b3d2`). They call
+  `create` now. Both failed on the default and the case-sensitive APFS layout before the
+  change and pass on both after it.
+
 ## Found while reviewing packed publication, D7 (2026-12-24)
 
 - `[x]` **The next release's macOS jobs will fail.** The "Smoke test" step of

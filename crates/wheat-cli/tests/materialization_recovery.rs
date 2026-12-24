@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-fn git(root: &Path, args: &[&str]) {
+pub(super) fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -48,12 +48,17 @@ fn test_config(stores: &Path) -> std::path::PathBuf {
     home
 }
 
-fn wheat(stores: &Path, args: &[&str], checkpoint: Option<&str>) -> Output {
+pub(super) fn wheat_command(stores: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_wheat"));
     command
         .args(adjusted_args(args))
         .env("WHEAT_STORE_HOME", stores)
         .env("XDG_CONFIG_HOME", test_config(stores));
+    command
+}
+
+pub(super) fn wheat(stores: &Path, args: &[&str], checkpoint: Option<&str>) -> Output {
+    let mut command = wheat_command(stores, args);
     if let Some(checkpoint) = checkpoint {
         command
             .env("WHEAT_TEST_MATERIALIZATION_FAIL_AFTER", checkpoint)
@@ -151,7 +156,7 @@ fn source_with_files(root: &Path, count: usize) -> std::path::PathBuf {
     source
 }
 
-fn source_with_delta(root: &Path) -> std::path::PathBuf {
+pub(super) fn source_with_delta(root: &Path) -> std::path::PathBuf {
     let source = root.join("source");
     git(root, &["init", "-b", "main", source.to_str().unwrap()]);
     std::fs::write(source.join("same"), b"same\n").unwrap();
@@ -1420,6 +1425,8 @@ fn abrupt_transaction_creation_windows_are_cleaned_on_recovery() {
 
 #[test]
 fn recovery_removes_only_authenticated_empty_orphan_transactions() {
+    use std::os::unix::fs::PermissionsExt;
+
     let root = tempfile::tempdir().unwrap();
     let stores = root.path().join("stores");
     let source = source(root.path());
@@ -1441,8 +1448,10 @@ fn recovery_removes_only_authenticated_empty_orphan_transactions() {
     std::fs::create_dir_all(&transactions).unwrap();
     let empty = transactions.join("018f47d2-24ab-7b30-b764-5c9259b7f209");
     std::fs::create_dir(&empty).unwrap();
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
     let removable = transactions.join("018f47d2-24ab-7b30-b764-5c9259b7f20a");
     std::fs::create_dir(&removable).unwrap();
+    std::fs::set_permissions(&removable, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(removable.join("progress.log"), b"").unwrap();
     let status = wheat(
         &stores,
@@ -1457,8 +1466,24 @@ fn recovery_removes_only_authenticated_empty_orphan_transactions() {
     assert!(!empty.exists());
     assert!(!removable.exists());
 
+    let public = transactions.join("018f47d2-24ab-7b30-b764-5c9259b7f20c");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let blocked = wheat(
+        &stores,
+        &["--workspace", workspace.to_str().unwrap(), "status"],
+        None,
+    );
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("transaction directory is not private")
+    );
+    assert!(public.is_dir());
+    std::fs::remove_dir(public).unwrap();
+
     let preserved = transactions.join("018f47d2-24ab-7b30-b764-5c9259b7f20b");
     std::fs::create_dir(&preserved).unwrap();
+    std::fs::set_permissions(&preserved, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(preserved.join("progress.log"), b"").unwrap();
     std::fs::write(preserved.join("unknown"), b"private?\n").unwrap();
     let blocked = wheat(

@@ -35,6 +35,18 @@ pub(crate) fn held_inode_number(file: &File) -> io::Result<u64> {
     inode_number(&file.metadata()?)
 }
 
+pub(crate) type FileIdentity = (u64, u64);
+
+/// A named entry's identity and type from a single no-follow stat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EntryIdentity {
+    pub id: FileIdentity,
+    pub kind: EntryKind,
+    pub executable: bool,
+    pub single_link: bool,
+    pub owned: bool,
+}
+
 /// What a directory entry is, without following a symlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
@@ -138,14 +150,6 @@ pub fn finish_directory_barrier(witness: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// Makes an intent or terminal progress record durable before dependent changes.
-pub fn sync_transaction_progress(progress: &std::fs::File) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    return posix::full_sync(progress);
-    #[cfg(not(target_os = "macos"))]
-    progress.sync_data()
-}
-
 /// Whether `error` says a directory could not be removed because it has entries.
 pub fn is_directory_not_empty(error: &io::Error) -> bool {
     matches!(
@@ -195,8 +199,102 @@ mod posix {
     };
 
     use super::{
-        Creation, EntryKind, NameLookup, NamePolicy, OpenFile, Rename, unverified_name_policy,
+        Creation, EntryIdentity, EntryKind, FileIdentity, NameLookup, NamePolicy, OpenFile, Rename,
+        unverified_name_policy,
     };
+
+    /// Bind mounts must not masquerade as a reachable workspace directory.
+    pub(crate) fn workspace_mount(file: &File) -> io::Result<u64> {
+        #[cfg(target_os = "linux")]
+        return mount_id(file);
+        #[cfg(target_os = "macos")]
+        Ok(file.metadata()?.dev())
+    }
+
+    pub(crate) fn fd_length(file: &File) -> io::Result<u64> {
+        Ok(file.metadata()?.len())
+    }
+
+    pub(crate) fn directory_identity(directory: &File) -> io::Result<FileIdentity> {
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a directory",
+            ));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    pub(crate) fn held_entry_identity(file: &File) -> io::Result<EntryIdentity> {
+        let metadata = file.metadata()?;
+        Ok(EntryIdentity {
+            id: (metadata.dev(), metadata.ino()),
+            kind: kind_from_mode(metadata.mode() as libc::mode_t),
+            executable: metadata.mode() & 0o111 != 0,
+            single_link: metadata.nlink() == 1,
+            owned: metadata.uid() == unsafe { libc::geteuid() },
+        })
+    }
+
+    pub(crate) fn named_entry_identity(
+        directory: &File,
+        name: &str,
+    ) -> io::Result<Option<EntryIdentity>> {
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
+        match stat_probe_name(directory, &name) {
+            Ok(stat) => Ok(Some(EntryIdentity {
+                id: (stat.st_dev as _, stat.st_ino as _),
+                kind: kind_from_mode(stat.st_mode),
+                executable: stat.st_mode & 0o111 != 0,
+                single_link: stat.st_nlink == 1,
+                owned: stat.st_uid == unsafe { libc::geteuid() },
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_symlink_at(
+        directory: &File,
+        name: &str,
+        out: &mut [u8],
+    ) -> io::Result<usize> {
+        let mut scratch = [0; 256];
+        let name = component_c_string(name, &mut scratch)?;
+        // SAFETY: the fd and name are live and the buffer contains out.len() writable bytes.
+        let size = unsafe {
+            libc::readlinkat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+            )
+        };
+        usize::try_from(size).map_err(|_| io::Error::last_os_error())
+    }
+
+    /// Measure once at batch admission, when no phase-specific handles are open.
+    pub(crate) fn available_descriptors() -> io::Result<usize> {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes the pointed-to structure on success.
+        check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) })?;
+        let limit = unsafe { limit.assume_init() };
+        #[cfg(target_os = "linux")]
+        let fd_directory = "/proc/self/fd";
+        #[cfg(target_os = "macos")]
+        let fd_directory = "/dev/fd";
+        let mut held = 0usize;
+        // Count the enumeration's own fd too, leaving its permit as an extra margin.
+        for entry in std::fs::read_dir(fd_directory)? {
+            let _ = entry?;
+            held += 1;
+        }
+        Ok(usize::try_from(limit.rlim_cur)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(held))
+    }
 
     #[cfg(target_os = "linux")]
     const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
@@ -650,13 +748,16 @@ mod posix {
             };
         }
         let mode = unsafe { stat.assume_init() }.st_mode;
-        let kind = match mode & libc::S_IFMT {
+        Ok(Some((kind_from_mode(mode), mode & 0o111 != 0)))
+    }
+
+    fn kind_from_mode(mode: libc::mode_t) -> EntryKind {
+        match mode & libc::S_IFMT {
             libc::S_IFDIR => EntryKind::Directory,
             libc::S_IFREG => EntryKind::Regular,
             libc::S_IFLNK => EntryKind::Symlink,
             _ => EntryKind::Other,
-        };
-        Ok(Some((kind, mode & 0o111 != 0)))
+        }
     }
 
     pub fn rename_at(
@@ -862,8 +963,36 @@ mod posix {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
-    use super::{NamePolicy, unverified_name_policy};
+    use super::{EntryIdentity, FileIdentity, NamePolicy, unverified_name_policy};
     use std::ffi::OsStr;
+
+    pub(crate) fn workspace_mount(_: &File) -> io::Result<u64> {
+        unsupported()
+    }
+
+    pub(crate) fn fd_length(_: &File) -> io::Result<u64> {
+        unsupported()
+    }
+
+    pub(crate) fn directory_identity(_: &File) -> io::Result<FileIdentity> {
+        unsupported()
+    }
+
+    pub(crate) fn named_entry_identity(_: &File, _: &str) -> io::Result<Option<EntryIdentity>> {
+        unsupported()
+    }
+
+    pub(crate) fn held_entry_identity(_: &File) -> io::Result<EntryIdentity> {
+        unsupported()
+    }
+
+    pub(crate) fn read_symlink_at(_: &File, _: &str, _: &mut [u8]) -> io::Result<usize> {
+        unsupported()
+    }
+
+    pub(crate) fn available_descriptors() -> io::Result<usize> {
+        unsupported()
+    }
 
     pub(crate) fn directory_name_policy(_: &File) -> io::Result<NamePolicy> {
         Err(unverified_name_policy())

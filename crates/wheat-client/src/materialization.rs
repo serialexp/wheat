@@ -47,8 +47,15 @@ use crate::{
     workspace_names,
 };
 
+mod batch;
 mod namespace;
+mod private_leaf;
+use batch::{
+    BatchSyncs, DescriptorBudget, InstallPhase, PROGRESS_APPEND, PROGRESS_RESYNC, STAGE_SEAL,
+    Volume,
+};
 use namespace::{apply_respellings, authenticate_adoptions, preflight_names, split_leaf};
+use private_leaf::{PrivateSlot, check_transaction, writing_name};
 
 const VERSION: u32 = 5;
 const JOURNAL_NAME: &str = "materialization.json";
@@ -809,7 +816,7 @@ pub async fn materialize_locked(
         view,
         tree,
     )?;
-    let (tx, mut progress) = match create_transaction(control, transaction_id) {
+    let (tx, mut progress) = match create_transaction(lock.root(), control, transaction_id) {
         Ok(transaction) => transaction,
         Err(error) => {
             crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
@@ -832,6 +839,7 @@ pub async fn materialize_locked(
         &mut progress,
         &journal,
         &planner,
+        None,
     )?;
     checkpoint("all-installed")?;
     apply_submodule_directories(lock.root(), &submodules)?;
@@ -846,7 +854,7 @@ pub async fn materialize_locked(
         )?;
         checkpoint("completion-persisted")?;
     }
-    cleanup_committed(control, repository, &journal, &tx)?;
+    cleanup_committed(control, repository, &journal, &tx, &progress)?;
     crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)?;
     Ok(())
 }
@@ -1011,7 +1019,7 @@ pub async fn restore(
     authenticate_preflight(lock.root(), repository, &journal.installs, &planner)?;
     checkpoint("preflight-complete")?;
     let journal_bytes = encode_journal(&journal)?;
-    let (tx, mut progress) = create_transaction(control, transaction_id)?;
+    let (tx, mut progress) = create_transaction(lock.root(), control, transaction_id)?;
     if let Err(error) = write_journal(control, &journal_bytes) {
         if !journal_exists(control)? {
             cleanup_abandoned_transaction(control, transaction_id, &tx)?;
@@ -1027,10 +1035,18 @@ pub async fn restore(
         &mut progress,
         &journal,
         &planner,
+        None,
     ) {
         Ok(complete) => complete,
         Err(error) if error.downcast_ref::<RestoreInvalidated>().is_some() => {
-            abort_restore(control, repository, &tx, &mut progress, &journal)?;
+            abort_restore(
+                lock.root(),
+                control,
+                repository,
+                &tx,
+                &mut progress,
+                &journal,
+            )?;
             return Err(error).context(
                 "restore plan was invalidated by a changed selected path; preserved the new value",
             );
@@ -1047,7 +1063,7 @@ pub async fn restore(
         )?;
         checkpoint("completion-persisted")?;
     }
-    cleanup_committed(control, repository, &journal, &tx)?;
+    cleanup_committed(control, repository, &journal, &tx, &progress)?;
     Ok(journal
         .installs
         .iter()
@@ -1144,6 +1160,8 @@ pub async fn recover_locked(
     metadata: &mut WorkspaceMetadata,
 ) -> Result<()> {
     let control = lock.control();
+    let volume = Volume::new(lock.root())?;
+    volume.check_directory(control)?;
     workspace_names::cleanup_probe(control)?;
     let Some((journal, journal_file)) = read_journal(control)? else {
         cleanup_orphan_transactions(control)?;
@@ -1172,6 +1190,8 @@ pub async fn recover_locked(
     }
     let submodules = authenticate_journal(repository, metadata, &journal).await?;
     let (tx, mut progress) = open_transaction(control, journal.transaction_id)?;
+    check_transaction(volume, &tx)?;
+    volume.check_mount(&progress)?;
     let barrier =
         PublicationBarrier::new("client.materialization-journal.observed", &journal_file)?;
     // Transaction setup synced the transaction link and progress entry before
@@ -1180,16 +1200,20 @@ pub async fn recover_locked(
     barrier.check_directory(&tx)?;
     barrier.sync_directory(control)?;
     barrier.finish()?.acknowledge();
-    let progress_state = read_progress(
-        &mut progress,
-        journal.transaction_id,
-        journal.installs.len(),
-    )?;
+    let progress_state = read_and_resync_progress(&mut progress, &journal)?;
     if progress_state.complete {
-        return cleanup_committed(control, repository, &journal, &tx);
+        return cleanup_committed(control, repository, &journal, &tx, &progress);
     }
     if progress_state.aborted {
-        return cleanup_aborted(control, repository, &journal, &tx, progress_state.intents);
+        return cleanup_aborted(
+            volume,
+            control,
+            repository,
+            &journal,
+            &tx,
+            &progress,
+            progress_state.intents,
+        );
     }
     if journal.operation == Operation::Materialize
         && metadata.materialized.as_ref() == Some(&journal.target)
@@ -1205,7 +1229,7 @@ pub async fn recover_locked(
             journal.installs.len(),
         )?;
         checkpoint("completion-persisted")?;
-        return cleanup_committed(control, repository, &journal, &tx);
+        return cleanup_committed(control, repository, &journal, &tx, &progress);
     }
     ensure!(
         metadata.materialized == journal.source,
@@ -1220,13 +1244,21 @@ pub async fn recover_locked(
         &mut progress,
         &journal,
         &planner,
+        Some(progress_state),
     ) {
         Ok(complete) => complete,
         Err(error)
             if journal.operation == Operation::Restore
                 && error.downcast_ref::<RestoreInvalidated>().is_some() =>
         {
-            abort_restore(control, repository, &tx, &mut progress, &journal)?;
+            abort_restore(
+                lock.root(),
+                control,
+                repository,
+                &tx,
+                &mut progress,
+                &journal,
+            )?;
             return Err(error).context(
                 "restore plan was invalidated by a changed selected path; preserved the new value",
             );
@@ -1247,7 +1279,7 @@ pub async fn recover_locked(
         )?;
         checkpoint("completion-persisted")?;
     }
-    cleanup_committed(control, repository, &journal, &tx)?;
+    cleanup_committed(control, repository, &journal, &tx, &progress)?;
     crate::workspace_registry_service::reconcile(root, &metadata.store.path, metadata)
 }
 
@@ -1767,6 +1799,8 @@ fn authenticate_preflight_with(
     satisfied_leaves: SatisfiedLeaves,
 ) -> Result<BTreeSet<usize>> {
     let mut satisfied = BTreeSet::new();
+    let volume = Volume::new(root)?;
+    let mut inventory_budget = None;
     for (index, install) in installs.iter().enumerate() {
         if install.respell.is_some() || planner.is_shadowed_by_removed_leaf(&install.path) {
             continue;
@@ -1775,11 +1809,17 @@ fn authenticate_preflight_with(
             if !path_is_directory(root, &install.path)? {
                 // The planned replacement is already absent or a leaf.
             } else {
+                let budget = match inventory_budget {
+                    Some(budget) => budget,
+                    None => *inventory_budget.insert(DescriptorBudget::measure()?),
+                };
                 authenticate_replaced_directory(
                     root,
                     &install.path,
                     replacement,
                     install.restore_consent,
+                    volume,
+                    budget,
                 )?;
                 continue;
             }
@@ -1832,11 +1872,21 @@ fn roll_forward(
     progress: &mut File,
     journal: &Journal,
     planner: &PlannerContext,
+    observed: Option<ProgressState>,
 ) -> Result<bool> {
-    let state = read_progress(progress, journal.transaction_id, journal.installs.len())?;
+    let volume = Volume::new(root)?;
+    volume.check_directory(control)?;
+    check_transaction(volume, tx)?;
+    volume.check_mount(progress)?;
+    let state = match observed {
+        Some(state) => state,
+        None => read_and_resync_progress(progress, journal)?,
+    };
     if state.complete {
         return Ok(true);
     }
+    ensure!(!state.aborted, "cannot replay an aborted materialization");
+    let budget = DescriptorBudget::measure()?;
     let completed = state.intents;
     authenticate_adoptions(root, control, repository, &journal.installs)?;
     if completed == 0 {
@@ -1852,7 +1902,14 @@ fn roll_forward(
     for (directory, replacement) in &planner.replaced_directories {
         if completed <= replacement.first_descendant_operation {
             let restore_consent = journal.operation == Operation::Restore;
-            authenticate_replaced_directory(root, directory, replacement, restore_consent)?;
+            authenticate_replaced_directory(
+                root,
+                directory,
+                replacement,
+                restore_consent,
+                volume,
+                budget,
+            )?;
         }
     }
     checkpoint("structural-recheck-complete")?;
@@ -1863,32 +1920,45 @@ fn roll_forward(
     // once the whole batch is applied, so any install of the last recorded batch
     // may have been interrupted. Settle each of them again, one at a time.
     let mut syncs = BatchSyncs::default();
+    let mut scaffolding = batch::Scaffolding::default();
     if state.batch_start < completed {
+        let phase = InstallPhase::new(volume, budget, progress)?;
         let settled = (state.batch_start..completed).try_for_each(|index| {
             let loaded = load_install(repository, index, &journal.installs[index])?;
             #[cfg(test)]
             TEST_PEAK_OWNED_CONTENT_BYTES
                 .fetch_max(loaded.resident_bytes as usize, Ordering::Relaxed);
-            apply_loaded(root, tx, &loaded, planner, &mut syncs)?;
-            checkpoint("installed")
+            apply_batched(
+                root,
+                tx,
+                &loaded,
+                planner,
+                &phase,
+                &mut syncs,
+                &mut scaffolding,
+            )
         });
-        syncs.flush(tx)?;
-        sys::finish_directory_barrier(progress)?;
-        settled?;
-        checkpoint("batch-synced")?;
+        finish_install_batch(&mut syncs, phase, tx, settled)?;
     }
-    let mut batches = Batcher {
-        repository,
-        installs: &journal.installs,
-        next: completed,
-        carried: None,
-    };
+    let mut batches = Batcher::new(repository, &journal.installs, completed);
+    let mut stage = StageScratch::default();
     loop {
-        let mut batch = batches.next_batch()?;
+        batches.next_batch()?;
+        let batch = &mut batches.batch;
         if batch.is_empty() {
             return Ok(false);
         }
-        let (prepared, failure) = stage_batch(root, tx, &repository.content, &batch, planner)?;
+        let (prepared, failure) = stage_batch(
+            root,
+            tx,
+            progress,
+            &repository.content,
+            batch,
+            planner,
+            volume,
+            budget,
+            &mut stage,
+        )?;
         batch.truncate(prepared);
         let Some(last) = batch.last() else {
             return match failure {
@@ -1897,21 +1967,44 @@ fn roll_forward(
             };
         };
         let end = last.index + 1;
-        checkpoint("staged")?;
         append_install_intents(progress, journal.transaction_id, end)?;
         checkpoint("intent-persisted")?;
-        let applied = batch
-            .iter()
-            .try_for_each(|loaded| apply_batched(root, tx, loaded, planner, &mut syncs));
-        // Renames already made stay durable even when a later install fails.
-        syncs.flush(tx)?;
-        sys::finish_directory_barrier(progress)?;
-        applied?;
-        checkpoint("batch-synced")?;
+        let phase = InstallPhase::new(volume, budget, progress)?;
+        let applied = batch.iter().try_for_each(|loaded| {
+            apply_batched(
+                root,
+                tx,
+                loaded,
+                planner,
+                &phase,
+                &mut syncs,
+                &mut scaffolding,
+            )
+        });
+        finish_install_batch(&mut syncs, phase, tx, applied)?;
         if let Some(error) = failure {
             return Err(error);
         }
     }
+}
+
+fn finish_install_batch(
+    syncs: &mut BatchSyncs,
+    phase: InstallPhase<'_>,
+    tx: &File,
+    applied: Result<()>,
+) -> Result<()> {
+    // Even an error after a live rename leaves an ordered sync debt. Prefer a
+    // failed seal to a semantic restore refusal; the latter could authorize abort.
+    checkpoint("before-install-seal")?;
+    if let Err(seal) = syncs.seal(phase, tx) {
+        return match applied {
+            Ok(()) => Err(seal),
+            Err(apply) => Err(seal).context(format!("install also failed: {apply:#}")),
+        };
+    }
+    applied?;
+    checkpoint("batch-synced")
 }
 
 fn apply_batched<'a>(
@@ -1919,29 +2012,11 @@ fn apply_batched<'a>(
     tx: &File,
     loaded: &LoadedInstall<'a>,
     planner: &PlannerContext,
-    syncs: &mut BatchSyncs<'a>,
+    phase: &InstallPhase<'_>,
+    syncs: &mut BatchSyncs,
+    scaffolding: &mut batch::Scaffolding<'a>,
 ) -> Result<()> {
-    let install = loaded.install;
-    if install.empty_directory {
-        let (parent, name) = open_parent(root, &install.path)?;
-        checkpoint("before-empty-directory-removal")?;
-        match remove_directory_if_exists(&parent, name) {
-            Ok(()) => {}
-            Err(error) if is_directory_not_empty(&error) => {
-                return Err(invalidated_install(
-                    install,
-                    format!(
-                        "refusing to replace nonempty workspace directory {:?}",
-                        install.path
-                    ),
-                ));
-            }
-            Err(error) => return Err(error),
-        }
-        sys::sync_directory(&parent)?;
-        checkpoint("empty-directory-removed")?;
-    }
-    apply_loaded(root, tx, loaded, planner, syncs)?;
+    apply_loaded(root, tx, loaded, planner, phase, syncs, scaffolding)?;
     checkpoint("installed")
 }
 
@@ -1995,14 +2070,30 @@ struct Batcher<'a> {
     /// An install loaded for a batch its staging did not fit, which starts the
     /// next batch.
     carried: Option<LoadedInstall<'a>>,
+    batch: Vec<LoadedInstall<'a>>,
+    paths: HashSet<&'a str>,
+    ancestors: HashSet<&'a str>,
 }
 
 impl<'a> Batcher<'a> {
-    /// The next batch, empty once every install is batched.
-    fn next_batch(&mut self) -> Result<Vec<LoadedInstall<'a>>> {
-        let mut batch = Vec::<LoadedInstall<'a>>::new();
-        let mut paths = HashSet::<&str>::new();
-        let mut ancestors = HashSet::<&str>::new();
+    fn new(repository: &'a LocalRepository, installs: &'a [Install], next: usize) -> Self {
+        Self {
+            repository,
+            installs,
+            next,
+            carried: None,
+            batch: Vec::new(),
+            paths: HashSet::new(),
+            ancestors: HashSet::new(),
+        }
+    }
+
+    /// Reuses batch/split storage; `batch` is empty once all installs are batched.
+    fn next_batch(&mut self) -> Result<()> {
+        let batch = &mut self.batch;
+        batch.clear();
+        self.paths.clear();
+        self.ancestors.clear();
         let mut resident = 0_u64;
         while batch.len() < MAX_BATCH_INSTALLS {
             let index = self.next + batch.len();
@@ -2012,8 +2103,8 @@ impl<'a> Batcher<'a> {
             if let Some(first) = batch.first()
                 && (install.empty_directory
                     || first.install.empty_directory
-                    || ancestors.contains(install.path.as_str())
-                    || path_ancestors(&install.path).any(|ancestor| paths.contains(ancestor)))
+                    || self.ancestors.contains(install.path.as_str())
+                    || path_ancestors(&install.path).any(|ancestor| self.paths.contains(ancestor)))
             {
                 break;
             }
@@ -2027,14 +2118,14 @@ impl<'a> Batcher<'a> {
                 break;
             }
             resident += loaded.resident_bytes;
-            paths.insert(install.path.as_str());
-            ancestors.extend(path_ancestors(&install.path));
+            self.paths.insert(install.path.as_str());
+            self.ancestors.extend(path_ancestors(&install.path));
             batch.push(loaded);
         }
         #[cfg(test)]
         TEST_PEAK_OWNED_CONTENT_BYTES.fetch_max(resident as usize, Ordering::Relaxed);
         self.next += batch.len();
-        Ok(batch)
+        Ok(())
     }
 }
 
@@ -2045,50 +2136,14 @@ fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Workspace directories whose renames a batch has not yet made durable. Keep
-/// the actual handles, but bound their number independently of the install count:
-/// a wide batch can otherwise exhaust macOS's default 256-descriptor limit.
-#[derive(Default)]
-struct BatchSyncs<'a> {
-    directories: HashMap<&'a str, File>,
-}
-
-impl<'a> BatchSyncs<'a> {
-    /// Remembers `parent`, the open parent directory of `path`.
-    fn defer(&mut self, path: &'a str, parent: File) -> Result<()> {
-        const MAX_PENDING_DIRECTORIES: usize = 64;
-        let key = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if self.directories.contains_key(key) {
-            return Ok(());
-        }
-        if self.directories.len() == MAX_PENDING_DIRECTORIES {
-            self.flush_parents()?;
-        }
-        self.directories.insert(key, parent);
-        Ok(())
-    }
-
-    fn flush_parents(&mut self) -> Result<()> {
-        for (_, directory) in self.directories.drain() {
-            sys::sync_directory(&directory)?;
-        }
-        Ok(())
-    }
-
-    #[tracing::instrument(name = "materialization_batch_sync", level = "debug", skip_all)]
-    fn flush(&mut self, tx: &File) -> Result<()> {
-        self.flush_parents()?;
-        sys::sync_directory(tx)?;
-        Ok(())
-    }
-}
-
 fn apply_loaded<'a>(
     root: &File,
     tx: &File,
     loaded: &LoadedInstall<'a>,
     planner: &PlannerContext,
-    syncs: &mut BatchSyncs<'a>,
+    phase: &InstallPhase<'_>,
+    syncs: &mut BatchSyncs,
+    scaffolding: &mut batch::Scaffolding<'a>,
 ) -> Result<()> {
     apply_or_recover_install(
         root,
@@ -2097,7 +2152,9 @@ fn apply_loaded<'a>(
         loaded.old.as_ref(),
         loaded.new.as_ref(),
         planner,
+        phase,
         syncs,
+        scaffolding,
     )
 }
 
@@ -2116,63 +2173,134 @@ enum LeafSource<'a> {
     Content(ContentId),
 }
 
-/// Checks and prepares a batch's installs in order, writes the staged leaves that
-/// are missing, and makes them durable with one sync of the transaction directory.
-///
-/// An install that fails its check ends the batch there: the installs before it
-/// are still staged, and the failure is returned with their count so they can be
-/// recorded and applied first, as when installs went one at a time.
+struct StageScratch<'a> {
+    leaves: Vec<StagedLeaf<'a>>,
+    bytes: [u8; STAGING_SCRATCH_BYTES],
+    name: String,
+    scaffolding: batch::Scaffolding<'a>,
+}
+
+impl Default for StageScratch<'_> {
+    fn default() -> Self {
+        Self {
+            leaves: Vec::new(),
+            bytes: [0; STAGING_SCRATCH_BYTES],
+            name: String::new(),
+            scaffolding: batch::Scaffolding::default(),
+        }
+    }
+}
+
+/// Prepare the authenticated prefix, then seal it before progress can name it.
+/// A later semantic precondition refusal still allows the prepared prefix. An
+/// error preparing or syncing the private staging state cannot authorize it.
 #[tracing::instrument(name = "materialization_stage_batch", level = "debug", skip_all)]
-fn stage_batch(
+fn stage_batch<'a>(
     root: &File,
     tx: &File,
+    progress: &File,
     content: &ContentStore,
-    batch: &[LoadedInstall<'_>],
+    loaded_batch: &[LoadedInstall<'a>],
     planner: &PlannerContext,
+    volume: Volume,
+    budget: DescriptorBudget,
+    scratch: &mut StageScratch<'a>,
 ) -> Result<(usize, Option<anyhow::Error>)> {
-    let mut leaves = Vec::new();
+    let barrier = PublicationBarrier::new(STAGE_SEAL, progress)?;
+    barrier.check_directory(root)?;
+    barrier.check_directory(tx)?;
+    scratch.leaves.clear();
+    scratch.scaffolding.reset();
     let mut prepared = 0;
     let mut failure = None;
     let prepare = tracing::debug_span!("materialization_prepare").entered();
-    for loaded in batch {
-        match prepare_install(root, tx, loaded, planner) {
-            Ok(leaf) => leaves.extend(leaf),
-            Err(error) => {
+    for loaded in loaded_batch {
+        let install = loaded.install;
+        if install.respell.is_none() {
+            if !install.empty_directory {
+                let removal = remove_replaced_directory(root, install, planner, volume, &barrier)?;
+                if let Some(error) = removal {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = check_stage_preimage(root, loaded, volume)? {
                 failure = Some(error);
                 break;
+            }
+            let (leaf, expected) = staged_target(loaded)?;
+            if let Some(writing) = PrivateSlot::inspect(
+                volume,
+                tx,
+                writing_name(&mut scratch.name, leaf.name),
+                leaf.kind,
+            )? {
+                writing.discard(volume)?;
+                barrier.mutated();
+            }
+            let mut staged = false;
+            if let Some(slot) = PrivateSlot::inspect(volume, tx, leaf.name, leaf.kind)? {
+                staged =
+                    slot.authenticate_and_sync(volume, &expected, &barrier, &mut scratch.bytes)?;
+                if !staged {
+                    slot.discard(volume)?;
+                    barrier.mutated();
+                }
+            }
+            scratch
+                .scaffolding
+                .ensure_parent(volume, budget, &barrier, root, &install.path)?;
+            if !staged {
+                scratch.leaves.push(leaf);
             }
         }
         prepared += 1;
     }
+    // The writers below share the descriptors these directories hold.
+    scratch.scaffolding.flush(&barrier)?;
     drop(prepare);
-    if !leaves.is_empty() {
-        write_staged_leaves(tx, content, &leaves)?;
-        sys::sync_directory(tx)?;
+    if prepared != 0 {
+        if !scratch.leaves.is_empty() {
+            write_staged_leaves(tx, content, &scratch.leaves, volume, budget, &barrier)?;
+        }
+        checkpoint("before-stage-directory-sync")?;
+        barrier.sync_directory(tx)?;
+        checkpoint("staged")?;
+        barrier.finish().context(STAGE_SEAL)?.acknowledge();
+        checkpoint("stage-sealed")?;
     }
     Ok((prepared, failure))
 }
 
-/// Where a staged leaf is written before it is synced and renamed to its staged
-/// name. A staged name therefore only ever holds a complete, synced leaf, and a
-/// crash while staging leaves writing debris that never held workspace data.
-fn writing_name(staged: &str) -> String {
-    format!("writing-{staged}")
-}
-
-/// Writes `leaves` under their writing names on up to `STAGING_WORKERS` threads,
-/// makes them durable, then renames each to its staged name. Linux flushes the
-/// whole batch with one `syncfs`; other platforms sync regular leaves in the
-/// workers and sync the transaction directory for symlinks and writing names.
+/// Quiesce the writers before making staged names visible. On Linux, retain
+/// the single syncfs in its original position, before the staged renames.
 #[tracing::instrument(name = "materialization_write_leaves", level = "debug", skip_all)]
-fn write_staged_leaves(tx: &File, content: &ContentStore, leaves: &[StagedLeaf<'_>]) -> Result<()> {
+fn write_staged_leaves(
+    tx: &File,
+    content: &ContentStore,
+    leaves: &[StagedLeaf<'_>],
+    volume: Volume,
+    budget: DescriptorBudget,
+    barrier: &PublicationBarrier<'_>,
+) -> Result<()> {
     let next = AtomicUsize::new(0);
     let write = || -> Result<()> {
+        let mut scratch = [0_u8; STAGING_SCRATCH_BYTES];
+        let mut name = String::new();
         while let Some(leaf) = leaves.get(next.fetch_add(1, Ordering::Relaxed)) {
-            create_leaf_at(tx, &writing_name(leaf.name), leaf, content)?;
+            create_leaf_at(
+                tx,
+                writing_name(&mut name, leaf.name),
+                leaf,
+                content,
+                volume,
+                barrier,
+                &mut scratch,
+            )?;
         }
         Ok(())
     };
-    let helpers = STAGING_WORKERS.min(leaves.len()).saturating_sub(1);
+    let helpers = budget.workers(leaves.len()).saturating_sub(1);
     std::thread::scope(|scope| {
         let handles = (0..helpers).map(|_| scope.spawn(write)).collect::<Vec<_>>();
         let mut result = write();
@@ -2184,90 +2312,86 @@ fn write_staged_leaves(tx: &File, content: &ContentStore, leaves: &[StagedLeaf<'
         }
         result
     })?;
-    tracing::debug_span!("materialization_sync_leaves")
-        .in_scope(|| sys::sync_staged_batch(tx))
-        .context("sync staged leaves")?;
+    if sys::BATCH_STAGING_FLUSH {
+        tracing::debug_span!("materialization_sync_leaves")
+            .in_scope(|| sys::sync_staged_batch(tx))
+            .context("sync staged leaves")?;
+    }
+    let mut name = String::new();
     for leaf in leaves {
-        rename_noreplace(tx, &writing_name(leaf.name), tx, leaf.name)?;
+        checkpoint("before-stage-rename")?;
+        batch::checked_rename(
+            volume,
+            tx,
+            writing_name(&mut name, leaf.name),
+            tx,
+            leaf.name,
+            sys::Rename::NoReplace,
+        )?;
+        barrier.mutated();
+        checkpoint("stage-renamed")?;
     }
     Ok(())
 }
 
-/// Checks that the workspace still holds the install's old value and prepares its
-/// parents. Returns the staged leaf to write, or `None` when an earlier run already
-/// staged it.
-fn prepare_install<'a>(
+fn check_stage_preimage(
     root: &File,
-    tx: &File,
-    loaded: &'a LoadedInstall<'a>,
-    planner: &PlannerContext,
-) -> Result<Option<StagedLeaf<'a>>> {
+    loaded: &LoadedInstall<'_>,
+    volume: Volume,
+) -> Result<Option<anyhow::Error>> {
     let install = loaded.install;
-    if install.respell.is_some() {
-        return Ok(None);
-    }
-    if !install.empty_directory {
-        remove_replaced_directory(root, tx, install, planner)?;
-    }
-    if install.empty_directory {
-        // Absent is fine: the directory is only removed once the install's intent is
-        // recorded, and a recovered run may find it already gone.
-        let is_directory = path_is_directory(root, &install.path)?;
-        let cleared = if is_directory {
-            directory_is_empty(root, &install.path)?
-        } else {
-            path_is_absent_in(root, &install.path)?
-        };
-        if !cleared {
-            return Err(invalidated_install(
-                install,
-                format!(
-                    "workspace directory {:?} changed after preflight",
-                    install.path
-                ),
-            ));
+    let matches = match volume.open_parent(root, &install.path) {
+        Ok((parent, name)) => {
+            volume.check_entry(&parent, name)?;
+            if install.empty_directory && entry_is_directory(&parent, name)? {
+                let directory = volume.open_child(&parent, name)?;
+                held_directory_is_empty(&directory)
+            } else if let Some(old) = &loaded.old {
+                authenticate_held_install_preimage(&parent, name, install, old)
+            } else {
+                Ok(!leaf_exists(&parent, name)?)
+            }
         }
-    } else if !authenticate_install_preimage(root, install, loaded.old.as_ref())? {
-        if install.restore_consent {
-            return Err(restore_invalidated(format!(
-                "workspace path {:?} changed after preflight",
-                install.path
-            )));
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(install.old.is_none() && install.observed.is_none())
         }
-        bail!("workspace path {:?} changed after preflight", install.path);
-    }
-    let (leaf, expected) = match (install.new, &loaded.new, install.tombstone.as_deref()) {
-        (Some(value), Some(new), None) => (
-            StagedLeaf {
-                name: &install.staged,
-                kind: value.kind,
-                source: LeafSource::Content(value.content),
-            },
-            new.clone(),
-        ),
-        (None, None, Some(marker)) => (
-            StagedLeaf {
-                name: &install.staged,
-                kind: FileKind::Regular,
-                source: LeafSource::Marker(marker),
-            },
-            raw_preimage(FileKind::Regular, marker),
-        ),
-        _ => bail!("invalid materialization operation"),
-    };
-    let missing = if leaf_exists(tx, leaf.name)? {
-        ensure!(
-            authenticate_leaf_at(tx, leaf.name, &expected)?,
-            "staged transaction leaf changed before intent"
-        );
-        None
-    } else {
-        // Debris from writing this leaf when a crash stopped an earlier run.
-        remove_file_if_exists(tx, &writing_name(leaf.name))?;
-        Some(leaf)
-    };
-    ensure_parent_directories(root, &install.path)?;
-    Ok(missing)
+        Err(error) => Err(error),
+    }?;
+    Ok((!matches).then(|| {
+        invalidated_install(
+            install,
+            format!("workspace path {:?} changed after preflight", install.path),
+        )
+    }))
+}
+
+fn staged_target<'a>(loaded: &LoadedInstall<'a>) -> Result<(StagedLeaf<'a>, RawPreimage)> {
+    let install = loaded.install;
+    Ok(
+        match (install.new, &loaded.new, install.tombstone.as_deref()) {
+            (Some(value), Some(new), None) => (
+                StagedLeaf {
+                    name: &install.staged,
+                    kind: value.kind,
+                    source: LeafSource::Content(value.content),
+                },
+                new.clone(),
+            ),
+            (None, None, Some(marker)) => (
+                StagedLeaf {
+                    name: &install.staged,
+                    kind: FileKind::Regular,
+                    source: LeafSource::Marker(marker),
+                },
+                raw_preimage(FileKind::Regular, marker),
+            ),
+            _ => bail!("invalid materialization operation"),
+        },
+    )
 }
 
 fn apply_or_recover_install<'a>(
@@ -2277,19 +2401,24 @@ fn apply_or_recover_install<'a>(
     old: Option<&RawPreimage>,
     new: Option<&RawPreimage>,
     planner: &PlannerContext,
-    syncs: &mut BatchSyncs<'a>,
+    phase: &InstallPhase<'_>,
+    syncs: &mut BatchSyncs,
+    scaffolding: &mut batch::Scaffolding<'a>,
 ) -> Result<()> {
     if install.respell.is_some() {
         return Ok(());
     }
+    let volume = phase.volume;
     match (install.old, install.new) {
         (None, Some(_)) => {
-            let (parent, name) = open_parent(root, &install.path)?;
+            let (parent, name) = volume.open_parent(root, &install.path)?;
+            volume.check_entry(&parent, name)?;
             let new = new.context("creation target preimage is unavailable")?;
             if leaf_exists(tx, &install.staged)? {
                 if install.empty_directory {
-                    if path_is_directory(root, &install.path)? {
-                        if !directory_is_empty(root, &install.path)? {
+                    if entry_is_directory(&parent, name)? {
+                        let directory = volume.open_child(&parent, name)?;
+                        if !held_directory_is_empty(&directory)? {
                             return Err(invalidated_install(
                                 install,
                                 format!(
@@ -2298,8 +2427,14 @@ fn apply_or_recover_install<'a>(
                                 ),
                             ));
                         }
+                        checkpoint("before-empty-directory-removal")?;
+                        volume.check_child(&parent, name, &directory)?;
                         match remove_directory_if_exists(&parent, name) {
-                            Ok(()) => sys::sync_directory(&parent)?,
+                            Ok(()) => {
+                                phase.barrier.mutated();
+                                syncs.sync_directory(phase, &parent)?;
+                                checkpoint("empty-directory-removed")?;
+                            }
                             Err(error) if is_directory_not_empty(&error) => {
                                 return Err(invalidated_install(
                                     install,
@@ -2315,7 +2450,7 @@ fn apply_or_recover_install<'a>(
                                 });
                             }
                         }
-                    } else if !path_is_absent_in(root, &install.path)? {
+                    } else if leaf_exists(&parent, name)? {
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2324,7 +2459,7 @@ fn apply_or_recover_install<'a>(
                             ),
                         ));
                     }
-                } else if !path_is_absent_in(root, &install.path)? {
+                } else if leaf_exists(&parent, name)? {
                     return Err(invalidated_install(
                         install,
                         format!("workspace collision while creating {:?}", install.path),
@@ -2334,40 +2469,32 @@ fn apply_or_recover_install<'a>(
                     authenticate_leaf_at(tx, &install.staged, new)?,
                     "materialized target changed externally"
                 );
-                rename_noreplace(tx, &install.staged, &parent, name)?;
+                phase.rename(tx, &install.staged, &parent, name, sys::Rename::NoReplace)?;
             }
             // A rename an earlier run made in this boot may not be durable yet.
-            syncs.defer(&install.path, parent)?;
+            syncs.defer(phase, &parent)?;
             ensure!(
-                authenticate_workspace_preimage_in(
-                    root,
-                    Path::new(&install.path),
-                    new,
-                    MAX_FILE_BYTES,
-                )?,
+                authenticate_leaf_at(&parent, name, new)?,
                 "created workspace path is missing or changed"
             );
         }
         (Some(_), Some(_)) => {
-            let (parent, name) = open_parent(root, &install.path)?;
+            let (parent, name) = volume.open_parent(root, &install.path)?;
+            volume.check_entry(&parent, name)?;
             let old = old.context("replacement preimage is unavailable")?;
             let new = new.context("replacement target preimage is unavailable")?;
-            let workspace_is_old = authenticate_install_preimage(root, install, Some(old))?;
+            let workspace_is_old = authenticate_held_install_preimage(&parent, name, install, old)?;
             let staged_is_new = authenticate_leaf_at(tx, &install.staged, new)?;
             if workspace_is_old && staged_is_new {
                 checkpoint("before-exchange")?;
-                rename_exchange(tx, &install.staged, &parent, name)?;
+                phase.rename(tx, &install.staged, &parent, name, sys::Rename::Exchange)?;
+                syncs.defer(phase, &parent)?;
                 checkpoint("exchanged")?;
                 if !authenticate_displaced_at(tx, &install.staged, install, old)? {
-                    if authenticate_workspace_preimage_in(
-                        root,
-                        Path::new(&install.path),
-                        new,
-                        MAX_FILE_BYTES,
-                    )? {
-                        rename_exchange(tx, &install.staged, &parent, name)?;
-                        sys::sync_directory(&parent)?;
-                        sys::sync_directory(tx)?;
+                    if authenticate_leaf_at(&parent, name, new)? {
+                        phase.rename(tx, &install.staged, &parent, name, sys::Rename::Exchange)?;
+                        syncs.sync_directory(phase, &parent)?;
+                        syncs.sync_directory(phase, tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2376,8 +2503,8 @@ fn apply_or_recover_install<'a>(
                             ),
                         ));
                     }
-                    sys::sync_directory(&parent)?;
-                    sys::sync_directory(tx)?;
+                    syncs.sync_directory(phase, &parent)?;
+                    syncs.sync_directory(phase, tx)?;
                     return Err(invalidated_install(
                         install,
                         format!(
@@ -2397,26 +2524,35 @@ fn apply_or_recover_install<'a>(
                     ));
                 }
                 ensure!(
-                    authenticate_workspace_preimage_in(
-                        root,
-                        Path::new(&install.path),
-                        new,
-                        MAX_FILE_BYTES
-                    )? && authenticate_displaced_at(tx, &install.staged, install, old)?,
+                    authenticate_leaf_at(&parent, name, new)?
+                        && authenticate_displaced_at(tx, &install.staged, install, old)?,
                     "ambiguous interrupted replacement for {:?}",
                     install.path
                 );
             }
             // An exchange an earlier run made in this boot may not be durable yet.
-            syncs.defer(&install.path, parent)?;
+            // Fresh exchanges registered before their fallible postcondition checks.
+            if !(workspace_is_old && staged_is_new) {
+                syncs.defer(phase, &parent)?;
+            }
         }
         (Some(_), None) => {
             // A completed descendant deletion may already have removed its empty
             // plan-owned parent before a crash. Recreate that directory only as
             // transaction scaffolding; the later directory-to-file install removes
             // it after authenticating the displaced leaf.
-            ensure_parent_directories(root, &install.path)?;
-            let (parent, name) = open_parent(root, &install.path)?;
+            let (parent, name) = match volume.open_parent(root, &install.path) {
+                Ok(parent) => parent,
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                {
+                    syncs.recreate_parent(phase, scaffolding, root, &install.path)?
+                }
+                Err(error) => return Err(error),
+            };
+            volume.check_entry(&parent, name)?;
             let old = old.context("deletion preimage is unavailable")?;
             let marker = raw_preimage(
                 FileKind::Regular,
@@ -2425,24 +2561,19 @@ fn apply_or_recover_install<'a>(
                     .as_deref()
                     .context("deletion has no tombstone")?,
             );
-            let workspace_is_old = authenticate_install_preimage(root, install, Some(old))?;
+            let workspace_is_old = authenticate_held_install_preimage(&parent, name, install, old)?;
             let staged_is_marker = authenticate_leaf_at(tx, &install.staged, &marker)?;
             if workspace_is_old && staged_is_marker {
                 checkpoint("before-exchange")?;
-                rename_exchange(tx, &install.staged, &parent, name)?;
-                sys::sync_directory(&parent)?;
-                sys::sync_directory(tx)?;
+                phase.rename(tx, &install.staged, &parent, name, sys::Rename::Exchange)?;
+                syncs.sync_directory(phase, &parent)?;
+                syncs.sync_directory(phase, tx)?;
                 checkpoint("exchanged")?;
                 if !authenticate_displaced_at(tx, &install.staged, install, old)? {
-                    if authenticate_workspace_preimage_in(
-                        root,
-                        Path::new(&install.path),
-                        &marker,
-                        MAX_FILE_BYTES,
-                    )? {
-                        rename_exchange(tx, &install.staged, &parent, name)?;
-                        sys::sync_directory(&parent)?;
-                        sys::sync_directory(tx)?;
+                    if authenticate_leaf_at(&parent, name, &marker)? {
+                        phase.rename(tx, &install.staged, &parent, name, sys::Rename::Exchange)?;
+                        syncs.sync_directory(phase, &parent)?;
+                        syncs.sync_directory(phase, tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2471,33 +2602,26 @@ fn apply_or_recover_install<'a>(
                 }
                 ensure!(
                     authenticate_displaced_at(tx, &install.staged, install, old)?
-                        && (workspace_file_is_absent_in(root, Path::new(&install.path))?
-                            || authenticate_workspace_preimage_in(
-                                root,
-                                Path::new(&install.path),
-                                &marker,
-                                MAX_FILE_BYTES
-                            )?),
+                        && (!leaf_exists(&parent, name)?
+                            || authenticate_leaf_at(&parent, name, &marker)?),
                     "ambiguous interrupted deletion for {:?}",
                     install.path
                 );
             }
             let removed = install.staged.replacen("leaf-", "removed-", 1);
-            if !leaf_exists(tx, &removed)?
-                && !workspace_file_is_absent_in(root, Path::new(&install.path))?
-            {
+            if !leaf_exists(tx, &removed)? && leaf_exists(&parent, name)? {
                 checkpoint("before-deletion-move")?;
-                rename_noreplace(&parent, name, tx, &removed)?;
-                sys::sync_directory(&parent)?;
-                sys::sync_directory(tx)?;
+                phase.rename(&parent, name, tx, &removed, sys::Rename::NoReplace)?;
+                syncs.sync_directory(phase, &parent)?;
+                syncs.sync_directory(phase, tx)?;
                 checkpoint("deletion-unlinked")?;
             }
             if leaf_exists(tx, &removed)? {
                 if !authenticate_leaf_at(tx, &removed, &marker)? {
-                    if read_workspace_file_in(root, Path::new(&install.path), 0)?.is_none() {
-                        rename_noreplace(tx, &removed, &parent, name)?;
-                        sys::sync_directory(&parent)?;
-                        sys::sync_directory(tx)?;
+                    if !leaf_exists(&parent, name)? {
+                        phase.rename(tx, &removed, &parent, name, sys::Rename::NoReplace)?;
+                        syncs.sync_directory(phase, &parent)?;
+                        syncs.sync_directory(phase, tx)?;
                         return Err(invalidated_install(
                             install,
                             format!(
@@ -2514,14 +2638,37 @@ fn apply_or_recover_install<'a>(
                         ),
                     ));
                 }
+                volume.check_entry(tx, &removed)?;
                 remove_file_if_exists(tx, &removed)?;
-                sys::sync_directory(tx)?;
+                phase.barrier.mutated();
+                syncs.sync_directory(phase, tx)?;
             }
-            remove_empty_owned_parents(root, &install.path, planner)?;
+            // Visible tombstone moves also owe the workspace-side sync. Do it
+            // before an enclosing plan-owned directory can itself be removed.
+            syncs.sync_directory(phase, &parent)?;
+            drop(parent);
+            remove_empty_owned_parents(root, &install.path, planner, phase, syncs)?;
         }
         _ => bail!("invalid materialization operation"),
     }
     Ok(())
+}
+
+fn authenticate_held_install_preimage(
+    parent: &File,
+    name: &str,
+    install: &Install,
+    old: &RawPreimage,
+) -> Result<bool> {
+    let expected = if install.restore_consent {
+        let Some(observed) = install.observed.as_ref() else {
+            return Ok(!leaf_exists(parent, name)?);
+        };
+        observed
+    } else {
+        old
+    };
+    authenticate_leaf_at(parent, name, expected)
 }
 
 fn authenticate_displaced_at(
@@ -2544,25 +2691,49 @@ fn authenticate_displaced_at(
     authenticate_leaf_at(directory, name, old)
 }
 
-fn create_transaction(control: &File, id: Uuid) -> Result<(File, File)> {
+fn create_transaction(root: &File, control: &File, id: Uuid) -> Result<(File, File)> {
+    let volume = Volume::new(root)?;
+    volume.check_directory(control)?;
+    volume.check_entry(control, TRANSACTIONS)?;
     mkdirat_if_missing(control, TRANSACTIONS, 0o700)?;
-    let transactions = open_dir_at(control, TRANSACTIONS)?;
+    let transactions = volume.open_child(control, TRANSACTIONS)?;
     let name = id.to_string();
+    volume.check_directory(&transactions)?;
     mkdirat_new(&transactions, &name, 0o700)?;
+    let tx = volume.open_child(&transactions, &name)?;
+    check_transaction(volume, &tx)?;
     sys::sync_directory(&transactions)?;
     checkpoint("transaction-directory-created")?;
-    let tx = open_dir_at(&transactions, &name)?;
     let progress = create_progress(&tx)?;
+    check_held_progress(volume, &tx, &progress)?;
     sys::sync_directory(&tx)?;
     checkpoint("progress-created")?;
     Ok((tx, progress))
 }
 
 fn open_transaction(control: &File, id: Uuid) -> Result<(File, File)> {
-    let transactions = open_dir_at(control, TRANSACTIONS)?;
-    let tx = open_dir_at(&transactions, &id.to_string())?;
+    let volume = Volume::new(control)?;
+    let transactions = volume.open_child(control, TRANSACTIONS)?;
+    let tx = volume.open_child(&transactions, &id.to_string())?;
+    check_transaction(volume, &tx)?;
+    volume.check_entry(&tx, PROGRESS_NAME)?;
     let progress = open_progress(&tx)?;
+    check_held_progress(volume, &tx, &progress)?;
     Ok((tx, progress))
+}
+
+fn check_held_progress(volume: Volume, tx: &File, progress: &File) -> Result<()> {
+    volume.check_mount(progress)?;
+    let id = sys::held_entry_identity(progress)?;
+    volume.check_device(id.id)?;
+    ensure!(
+        id.kind == sys::EntryKind::Regular
+            && id.single_link
+            && id.owned
+            && sys::named_entry_identity(tx, PROGRESS_NAME)? == Some(id),
+        "materialization progress is not the held private record"
+    );
+    Ok(())
 }
 
 fn create_progress(tx: &File) -> Result<File> {
@@ -2636,8 +2807,31 @@ fn append_progress_record(
     let checksum = crc32fast::hash(&encode_materialization_progress_fields(&fields)?);
     let record = encode_materialization_progress_record(&fields, checksum)?;
     debug_assert_eq!(record.len(), PROGRESS_RECORD_BYTES);
+    checkpoint("before-progress-write")?;
     progress.write_all(&record)?;
-    sys::sync_transaction_progress(progress)?;
+    let barrier = PublicationBarrier::new(PROGRESS_APPEND, progress)?;
+    barrier.file_data_changed();
+    checkpoint("progress-written")?;
+    barrier
+        .finish_progress()
+        .context(PROGRESS_APPEND)?
+        .acknowledge();
+    Ok(())
+}
+
+fn read_and_resync_progress(progress: &mut File, journal: &Journal) -> Result<ProgressState> {
+    let state = read_progress(progress, journal.transaction_id, journal.installs.len())?;
+    if state.intents != 0 || state.complete || state.aborted {
+        resync_progress(progress)?;
+    }
+    Ok(state)
+}
+
+fn resync_progress(progress: &File) -> Result<()> {
+    PublicationBarrier::new(PROGRESS_RESYNC, progress)?
+        .finish_progress()
+        .context(PROGRESS_RESYNC)?
+        .acknowledge();
     Ok(())
 }
 
@@ -3007,6 +3201,7 @@ fn write_journal_held(control: &File, bytes: &[u8], site: Option<&'static str>) 
 }
 
 fn abort_restore(
+    root: &File,
     control: &File,
     repository: &LocalRepository,
     tx: &File,
@@ -3017,36 +3212,61 @@ fn abort_restore(
         journal.operation == Operation::Restore,
         "cannot abort materialization"
     );
+    let volume = Volume::new(root)?;
+    volume.check_directory(control)?;
+    check_transaction(volume, tx)?;
+    volume.check_mount(progress)?;
     let state = read_progress(progress, journal.transaction_id, journal.installs.len())?;
-    if !state.aborted {
-        append_aborted(progress, journal.transaction_id, state.intents)?;
-        checkpoint("abort-persisted")?;
-    }
-    cleanup_aborted(control, repository, journal, tx, state.intents)
+    ensure!(
+        !state.complete && !state.aborted,
+        "materialization already has terminal progress"
+    );
+    append_aborted(progress, journal.transaction_id, state.intents)?;
+    checkpoint("abort-persisted")?;
+    cleanup_aborted(
+        volume,
+        control,
+        repository,
+        journal,
+        tx,
+        progress,
+        state.intents,
+    )
 }
 
 fn cleanup_aborted(
+    volume: Volume,
     control: &File,
     repository: &LocalRepository,
     journal: &Journal,
     tx: &File,
+    progress: &File,
     intents: usize,
 ) -> Result<()> {
-    let progress = open_progress(tx)?;
-    sys::sync_transaction_progress(&progress)?;
-    // A batch is staged in full before its intents are appended. Consequently the
-    // intended prefix may have apply debris, and the batch after it (at most
-    // `MAX_BATCH_INSTALLS` operations) may have authenticated staged targets and
-    // writing debris. Later operation names are never authorized by an abort record.
-    for (index, install) in journal
-        .installs
-        .iter()
-        .take(intents.saturating_add(MAX_BATCH_INSTALLS))
-        .enumerate()
-    {
-        if index >= intents {
-            remove_file_if_exists(tx, &writing_name(&install.staged))?;
+    // Determine the actual next stage boundary including structural and byte
+    // splits. Only this unrecorded batch can contain plan-owned private debris.
+    let mut batches = Batcher::new(repository, &journal.installs, intents);
+    batches.next_batch()?;
+    let mut name = String::new();
+    for loaded in &batches.batch {
+        if loaded.install.respell.is_some() {
+            continue;
         }
+        let (leaf, _) = staged_target(loaded)?;
+        let writing =
+            PrivateSlot::inspect(volume, tx, writing_name(&mut name, leaf.name), leaf.kind)?;
+        let staged = PrivateSlot::inspect(volume, tx, leaf.name, leaf.kind)?;
+        if let Some(writing) = writing {
+            writing.discard(volume)?;
+        }
+        if let Some(staged) = staged {
+            staged.discard(volume)?;
+            sys::sync_directory(tx)?;
+            checkpoint("aborted-preimage-unlinked")?;
+        }
+    }
+    for install in journal.installs.iter().take(intents) {
+        volume.check_entry(tx, &install.staged)?;
         if leaf_exists(tx, &install.staged)? {
             let is_staged_target = match install.new {
                 Some(target) => authenticate_leaf_at(
@@ -3064,18 +3284,14 @@ fn cleanup_aborted(
                 )?,
                 None => false,
             };
-            let is_displaced_preimage = if index < intents {
-                match &install.observed {
-                    Some(observed) => authenticate_preimage_at(
-                        tx,
-                        OsStr::new(&install.staged),
-                        observed,
-                        MAX_FILE_BYTES,
-                    )?,
-                    None => false,
-                }
-            } else {
-                false
+            let is_displaced_preimage = match &install.observed {
+                Some(observed) => authenticate_preimage_at(
+                    tx,
+                    OsStr::new(&install.staged),
+                    observed,
+                    MAX_FILE_BYTES,
+                )?,
+                None => false,
             };
             ensure!(
                 is_staged_target || is_tombstone || is_displaced_preimage,
@@ -3086,10 +3302,8 @@ fn cleanup_aborted(
             sys::sync_directory(tx)?;
             checkpoint("aborted-preimage-unlinked")?;
         }
-        if index >= intents {
-            continue;
-        }
         let removed = install.staged.replacen("leaf-", "removed-", 1);
+        volume.check_entry(tx, &removed)?;
         if leaf_exists(tx, &removed)? {
             let marker = install
                 .tombstone
@@ -3105,10 +3319,13 @@ fn cleanup_aborted(
             checkpoint("aborted-removed-unlinked")?;
         }
     }
+    sys::sync_directory(tx)?;
     ensure_progress_only(tx)?;
+    check_held_progress(volume, tx, progress)?;
+    volume.check_entry(control, JOURNAL_NAME)?;
     remove_file_if_exists(control, JOURNAL_NAME)?;
     sys::sync_directory(control)?;
-    sys::finish_directory_barrier(&progress)?;
+    sys::finish_directory_barrier(progress)?;
     checkpoint("aborted-journal-unlinked")?;
     cleanup_abandoned_transaction(control, journal.transaction_id, tx)
 }
@@ -3121,21 +3338,15 @@ fn cleanup_committed(
     repository: &LocalRepository,
     journal: &Journal,
     tx: &File,
+    progress: &File,
 ) -> Result<()> {
-    let mut progress = open_progress(tx)?;
-    ensure!(
-        read_progress(
-            &mut progress,
-            journal.transaction_id,
-            journal.installs.len()
-        )?
-        .complete,
-        "refusing cleanup before durable completion"
-    );
-    sys::sync_transaction_progress(&progress)?;
+    let volume = Volume::new(control)?;
+    check_transaction(volume, tx)?;
+    volume.check_mount(progress)?;
     for install in &journal.installs {
         match install.old {
             Some(old) if leaf_exists(tx, &install.staged)? => {
+                volume.check_entry(tx, &install.staged)?;
                 let old = value_preimage(&repository.content, old)?;
                 ensure!(
                     authenticate_displaced_at(tx, &install.staged, install, &old)?,
@@ -3150,19 +3361,27 @@ fn cleanup_committed(
     }
     sys::sync_directory(tx)?;
     ensure_progress_only(tx)?;
+    check_held_progress(volume, tx, progress)?;
+    volume.check_entry(control, JOURNAL_NAME)?;
     remove_file_if_exists(control, JOURNAL_NAME)?;
     checkpoint("journal-unlinked")?;
     sys::sync_directory(control)?;
-    sys::finish_directory_barrier(&progress)?;
+    sys::finish_directory_barrier(progress)?;
     checkpoint("journal-unlink-durable")?;
     cleanup_abandoned_transaction(control, journal.transaction_id, tx)
 }
 
 fn cleanup_abandoned_transaction(control: &File, transaction_id: Uuid, tx: &File) -> Result<()> {
+    let volume = Volume::new(control)?;
+    let transactions = volume.open_child(control, TRANSACTIONS)?;
+    let name = transaction_id.to_string();
+    check_transaction(volume, tx)?;
+    volume.check_child(&transactions, &name, tx)?;
+    volume.check_entry(tx, PROGRESS_NAME)?;
     remove_file_if_exists(tx, PROGRESS_NAME)?;
     sys::sync_directory(tx)?;
-    let transactions = open_dir_at(control, TRANSACTIONS)?;
-    remove_directory_if_exists(&transactions, &transaction_id.to_string())?;
+    volume.check_child(&transactions, &name, tx)?;
+    remove_directory_if_exists(&transactions, &name)?;
     sys::sync_directory(&transactions)?;
     Ok(())
 }
@@ -3173,7 +3392,8 @@ fn cleanup_abandoned_transaction(control: &File, transaction_id: Uuid, tx: &File
 /// contains exactly the newly-created, empty progress log. Staging starts only
 /// after journal publication. Any other entry is preserved and fails closed.
 fn cleanup_orphan_transactions(control: &File) -> Result<()> {
-    let Some(transactions) = open_dir_at_optional(control, TRANSACTIONS)? else {
+    let volume = Volume::new(control)?;
+    let Some(transactions) = volume.open_optional_child(control, TRANSACTIONS)? else {
         return Ok(());
     };
     let entries = sys::read_open_directory(&transactions)
@@ -3189,11 +3409,13 @@ fn cleanup_orphan_transactions(control: &File) -> Result<()> {
             .to_str()
             .context("non-UTF-8 transaction directory name")?;
         let id = Uuid::parse_str(name).context("unexpected materialization transaction entry")?;
-        let tx = open_dir_at(&transactions, name)?;
+        let tx = volume.open_child(&transactions, name)?;
+        check_transaction(volume, &tx)?;
         match orphan_transaction_shape(&tx)? {
             OrphanTransactionShape::Empty => {}
             OrphanTransactionShape::EmptyProgress => {
                 let mut progress = open_progress(&tx)?;
+                check_held_progress(volume, &tx, &progress)?;
                 let length = usize::try_from(progress.metadata()?.len())?;
                 if length != 0 {
                     ensure!(
@@ -3222,6 +3444,7 @@ fn cleanup_orphan_transactions(control: &File) -> Result<()> {
                             && usize::try_from(progress.metadata()?.len())? == length,
                         "orphan materialization transaction is not durably terminal"
                     );
+                    resync_progress(&progress)?;
                 }
                 // A previous process may have unlinked the journal but died
                 // before flushing that unlink. Repeat the barrier before giving
@@ -3240,14 +3463,24 @@ fn authenticate_replaced_directory(
     path: &str,
     replacement: &ReplacedDirectoryPlan,
     restore_consent: bool,
+    volume: Volume,
+    budget: DescriptorBudget,
 ) -> Result<()> {
     ensure!(
         !replacement.expected_leaves.is_empty(),
         "replacement directory has no tracked descendants"
     );
-    let (parent, name) = open_parent(root, path)?;
-    let directory = open_dir_at(&parent, name)?;
-    inventory_directory(&directory, path, replacement, restore_consent, 0)
+    let (parent, name) = volume.open_parent(root, path)?;
+    let directory = volume.open_child(&parent, name)?;
+    drop(parent);
+    inventory_directory(
+        &directory,
+        path,
+        replacement,
+        restore_consent,
+        volume,
+        budget.inventory_levels(),
+    )
 }
 
 fn inventory_directory(
@@ -3255,14 +3488,13 @@ fn inventory_directory(
     path: &str,
     expected: &ReplacedDirectoryPlan,
     restore_consent: bool,
-    depth: usize,
+    volume: Volume,
+    levels: usize,
 ) -> Result<()> {
-    // Each level holds a directory handle and a streaming enumerator. Refuse
-    // before acquiring more than 64 of those descriptors at once.
-    const MAX_INVENTORY_DEPTH: usize = 32;
+    // Each level holds a directory handle and streaming enumerator.
     ensure!(
-        depth < MAX_INVENTORY_DEPTH,
-        "replacement directory exceeds the {MAX_INVENTORY_DEPTH}-level inventory limit"
+        levels != 0,
+        "replacement directory exceeds the descriptor budget for inventory"
     );
     for name in sys::read_open_directory(directory).context("inventory replacement directory")? {
         let name = name?
@@ -3280,8 +3512,15 @@ fn inventory_directory(
                     restore_consent,
                 ));
             }
-            let child = open_dir_at(directory, &name)?;
-            inventory_directory(&child, &relative, expected, restore_consent, depth + 1)?;
+            let child = volume.open_child(directory, &name)?;
+            inventory_directory(
+                &child,
+                &relative,
+                expected,
+                restore_consent,
+                volume,
+                levels - 1,
+            )?;
         } else if !expected.expected_leaves.contains(relative.as_str()) {
             return Err(structural_inventory_invalidated(
                 path,
@@ -3309,23 +3548,33 @@ fn structural_inventory_invalidated(
 }
 
 fn directory_is_empty(root: &File, path: &str) -> Result<bool> {
-    let (parent, name) = open_parent(root, path)?;
-    let directory = open_dir_at(&parent, name)?;
-    Ok(sys::read_open_directory(&directory)?
+    let volume = Volume::new(root)?;
+    let (parent, name) = volume.open_parent(root, path)?;
+    let directory = volume.open_child(&parent, name)?;
+    held_directory_is_empty(&directory)
+}
+
+fn held_directory_is_empty(directory: &File) -> Result<bool> {
+    Ok(sys::read_open_directory(directory)?
         .next()
         .transpose()?
         .is_none())
 }
 
 fn path_is_directory(root: &File, path: &str) -> Result<bool> {
+    let volume = Volume::new(root)?;
     let mut directory = root.try_clone()?;
     let mut components = path.split('/').peekable();
     while let Some(component) = components.next() {
         if components.peek().is_none() {
+            volume.check_entry(&directory, component)?;
             return entry_is_directory(&directory, component);
         }
         match sys::open_directory_at(&directory, component) {
-            Ok(next) => directory = next,
+            Ok(next) => {
+                volume.check_child(&directory, component, &next)?;
+                directory = next;
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -3360,12 +3609,13 @@ fn is_directory_not_empty(error: &anyhow::Error) -> bool {
 
 fn remove_replaced_directory(
     root: &File,
-    _tx: &File,
     install: &Install,
     planner: &PlannerContext,
-) -> Result<()> {
+    volume: Volume,
+    barrier: &PublicationBarrier<'_>,
+) -> Result<Option<anyhow::Error>> {
     if install.old.is_some() || install.new.is_none() || !path_is_directory(root, &install.path)? {
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
         planner
@@ -3377,18 +3627,23 @@ fn remove_replaced_directory(
     // Descendants have already been durably exchanged into transaction leaves at
     // this point. A nonempty directory is therefore preserved and recovery retains
     // those leaves rather than deleting concurrent workspace data.
-    let (parent, name) = open_parent(root, &install.path)?;
+    let (parent, name) = volume.open_parent(root, &install.path)?;
+    let directory = volume.open_child(&parent, name)?;
     checkpoint("before-replaced-directory-removal")?;
+    volume.check_child(&parent, name, &directory)?;
     match remove_directory_if_exists(&parent, name) {
-        Ok(()) => sys::sync_directory(&parent)?,
+        Ok(()) => {
+            barrier.mutated();
+            barrier.sync_directory(&parent)?;
+        }
         Err(error) if is_directory_not_empty(&error) => {
-            return Err(invalidated_install(
+            return Ok(Some(invalidated_install(
                 install,
                 format!(
                     "refusing to replace nonempty workspace directory {:?}",
                     install.path
                 ),
-            ));
+            )));
         }
         Err(error) => {
             return Err(error).with_context(|| {
@@ -3396,10 +3651,16 @@ fn remove_replaced_directory(
             });
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn remove_empty_owned_parents(root: &File, path: &str, planner: &PlannerContext) -> Result<()> {
+fn remove_empty_owned_parents(
+    root: &File,
+    path: &str,
+    planner: &PlannerContext,
+    phase: &InstallPhase<'_>,
+    syncs: &mut BatchSyncs,
+) -> Result<()> {
     let mut parent = Path::new(path).parent();
     while let Some(relative_path) = parent {
         if relative_path.as_os_str().is_empty() {
@@ -3413,9 +3674,21 @@ fn remove_empty_owned_parents(root: &File, path: &str, planner: &PlannerContext)
         {
             break;
         }
-        let (directory, name) = open_parent(root, relative)?;
+        let (directory, name) = phase.volume.open_parent(root, relative)?;
+        phase.volume.check_entry(&directory, name)?;
+        if phase
+            .volume
+            .open_optional_child(&directory, name)?
+            .is_some()
+        {
+            // Descendant directories can be owed by a different earlier install.
+            syncs.flush_parents(phase)?;
+        }
         match remove_directory_if_exists(&directory, name) {
-            Ok(()) => sys::sync_directory(&directory)?,
+            Ok(()) => {
+                phase.barrier.mutated();
+                syncs.sync_directory(phase, &directory)?;
+            }
             Err(error) if is_directory_not_empty(&error) => break,
             Err(error) => {
                 return Err(error)
@@ -3444,13 +3717,7 @@ fn ensure_parent_directories(root: &File, path: &str) -> Result<()> {
 }
 
 fn open_parent<'a>(root: &File, path: &'a str) -> Result<(File, &'a str)> {
-    let mut components = path.split('/').collect::<Vec<_>>();
-    let name = components.pop().context("empty materialization path")?;
-    let mut directory = root.try_clone()?;
-    for component in components {
-        directory = open_dir_at(&directory, component)?;
-    }
-    Ok((directory, name))
+    Volume::new(root)?.open_parent(root, path)
 }
 
 fn rename_noreplace(
@@ -3467,22 +3734,6 @@ fn rename_noreplace(
         sys::Rename::NoReplace,
     )
     .context("install without replacement")
-}
-
-fn rename_exchange(
-    source: &File,
-    source_name: &str,
-    destination: &File,
-    destination_name: &str,
-) -> Result<()> {
-    sys::rename_at(
-        source,
-        source_name,
-        destination,
-        destination_name,
-        sys::Rename::Exchange,
-    )
-    .context("exchange workspace leaf")
 }
 
 fn open_directory(path: &Path) -> Result<File> {
@@ -3536,7 +3787,11 @@ fn create_leaf_at(
     name: &str,
     leaf: &StagedLeaf<'_>,
     content: &ContentStore,
+    volume: Volume,
+    barrier: &PublicationBarrier<'_>,
+    scratch: &mut [u8],
 ) -> Result<()> {
+    volume.check_directory(directory)?;
     match (leaf.kind, &leaf.source) {
         (FileKind::Symlink, LeafSource::Content(id)) => {
             let target = content.get_bounded(*id, 4_095)?;
@@ -3551,12 +3806,17 @@ fn create_leaf_at(
                 0o644
             };
             let mut file = create_regular_at(directory, name, mode)?;
+            volume.check_mount(&file)?;
             match source {
                 LeafSource::Marker(marker) => file.write_all(marker)?,
-                LeafSource::Content(id) => copy_content(content.reader(*id)?, &mut file)?,
+                LeafSource::Content(id) => copy_content(content.reader(*id)?, &mut file, scratch)?,
             }
             if !sys::BATCH_STAGING_FLUSH {
-                file.sync_all().context("sync a staged leaf")?;
+                checkpoint("before-staged-leaf-sync")?;
+                barrier
+                    .sync_regular_file(&file)
+                    .context("sync a staged leaf")?;
+                checkpoint("staged-leaf-synced")?;
             }
         }
     }
@@ -3566,10 +3826,9 @@ fn create_leaf_at(
 /// Streams a blob into `file` through fixed scratch, so staging holds no more of it
 /// than its reader does. The reader checks the blob's ID, so a corrupt store fails
 /// the write.
-fn copy_content(mut reader: ContentReader, file: &mut File) -> Result<()> {
-    let mut scratch = [0_u8; STAGING_SCRATCH_BYTES];
+fn copy_content(mut reader: ContentReader, file: &mut File, scratch: &mut [u8]) -> Result<()> {
     loop {
-        let read = reader.read(&mut scratch)?;
+        let read = reader.read(scratch)?;
         #[cfg(test)]
         TEST_PEAK_READER_HELD_BYTES.fetch_max(reader.held_bytes(), Ordering::Relaxed);
         if read == 0 {
@@ -3798,7 +4057,7 @@ mod tests {
 
         let control = lock.control();
         let id = Uuid::now_v7();
-        let (tx, _progress) = create_transaction(control, id).unwrap();
+        let (tx, _progress) = create_transaction(control, control, id).unwrap();
         assert!(!journal_exists(control).unwrap());
         write_journal(control, b"original").unwrap();
         assert_eq!(fs::read(moved.join(JOURNAL_NAME)).unwrap(), b"original");
@@ -3827,14 +4086,12 @@ mod tests {
             expected_directories: HashSet::from(["alias/nested"]),
             first_descendant_operation: 0,
         };
+        let root = open_directory(root.path()).unwrap();
+        let volume = Volume::new(&root).unwrap();
+        let budget = DescriptorBudget::measure().unwrap();
         assert!(
-            authenticate_replaced_directory(
-                &open_directory(root.path()).unwrap(),
-                "alias",
-                &expected,
-                false
-            )
-            .is_err()
+            authenticate_replaced_directory(&root, "alias", &expected, false, volume, budget)
+                .is_err()
         );
     }
 
@@ -3852,32 +4109,27 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn batch_sync_bounds_retained_directory_handles() {
-        let root = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..MAX_BATCH_INSTALLS)
-            .map(|i| format!("{i}/leaf"))
-            .collect();
-        let mut syncs = BatchSyncs::default();
-        let before = open_descriptors();
-        // Each open has an independent descriptor, even for the same test directory.
-        for path in &paths {
-            syncs
-                .defer(path, open_directory(root.path()).unwrap())
-                .unwrap();
-            assert!(open_descriptors() <= before + 64);
-        }
-        syncs.flush(&open_directory(root.path()).unwrap()).unwrap();
-        assert_eq!(open_descriptors(), before);
-    }
+    /// How many descriptors of this process have `file` open. Other tests can open and
+    /// close theirs meanwhile.
+    fn descriptors_of(file: &File) -> usize {
+        use std::os::{fd::BorrowedFd, unix::fs::MetadataExt};
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn open_descriptors() -> usize {
         #[cfg(target_os = "linux")]
         let directory = "/proc/self/fd";
         #[cfg(target_os = "macos")]
         let directory = "/dev/fd";
-        std::fs::read_dir(directory).unwrap().count()
+        let wanted = file.metadata().unwrap();
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| {
+                let number = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                // A path under macOS's /dev/fd doesn't show the identity of what is
+                // open. Another test may have closed the number, so this can fail.
+                let open = unsafe { BorrowedFd::borrow_raw(number) };
+                File::from(open.try_clone_to_owned().ok()?).metadata().ok()
+            })
+            .filter(|open| (open.dev(), open.ino()) == (wanted.dev(), wanted.ino()))
+            .count()
     }
 
     /// Listing a transaction directory closes its duplicate descriptor even when the
@@ -3890,20 +4142,19 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         let file = File::open(&path).unwrap();
 
-        let before = open_descriptors();
+        assert_eq!(descriptors_of(&file), 1);
         for _ in 0..8 {
             assert!(ensure_progress_only(&file).is_err());
             assert!(orphan_transaction_shape(&file).is_err());
         }
-        assert_eq!(open_descriptors(), before);
+        assert_eq!(descriptors_of(&file), 1);
 
         // And on success.
         let transaction = File::open(directory.path()).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(directory.path().join(PROGRESS_NAME), b"").unwrap();
-        let before = open_descriptors();
         ensure_progress_only(&transaction).unwrap();
-        assert_eq!(open_descriptors(), before);
+        assert_eq!(descriptors_of(&transaction), 1);
     }
 
     /// Sizing a regular file reads only stored length metadata: a delta whose base is
@@ -3997,7 +4248,7 @@ mod tests {
             installs: Vec::new(),
             submodule: None,
         };
-        let (tx, mut progress) = create_transaction(control, id).unwrap();
+        let (tx, mut progress) = create_transaction(control, control, id).unwrap();
         write_journal(control, &encode_journal(&journal).unwrap()).unwrap();
         publish_target(control, &mut metadata, &journal).unwrap();
         let directory_sync = if cfg!(target_os = "macos") {
@@ -4351,7 +4602,7 @@ mod tests {
     #[test]
     fn staging_a_chunked_file_holds_one_chunk_at_a_time() {
         let root = tempfile::tempdir().unwrap();
-        let objects = wheat_store::PackedObjectStore::open(root.path().join("storage")).unwrap();
+        let objects = wheat_store::PackedObjectStore::create(root.path().join("storage")).unwrap();
         let content = objects.content_store();
         let length = usize::try_from(wheat_core::CHUNKED_CONTENT_THRESHOLD).unwrap() + 9_000_000;
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -4377,7 +4628,18 @@ mod tests {
             kind: value.kind,
             source: LeafSource::Content(value.content),
         };
-        write_staged_leaves(&tx, &content, &[leaf]).unwrap();
+        let witness = tempfile::tempfile_in(&tx_path).unwrap();
+        let barrier = PublicationBarrier::new(STAGE_SEAL, &witness).unwrap();
+        let volume = Volume::new(&tx).unwrap();
+        write_staged_leaves(
+            &tx,
+            &content,
+            &[leaf],
+            volume,
+            DescriptorBudget::measure().unwrap(),
+            &barrier,
+        )
+        .unwrap();
 
         let peak = TEST_PEAK_READER_HELD_BYTES.load(Ordering::Relaxed);
         assert!(
@@ -4394,7 +4656,7 @@ mod tests {
         const FILE_BYTES: usize = 12 * 1024 * 1024;
         const BIG_BYTES: usize = 80 * 1024 * 1024;
         let root = tempfile::tempdir().unwrap();
-        let objects = wheat_store::PackedObjectStore::open(root.path().join("storage")).unwrap();
+        let objects = wheat_store::PackedObjectStore::create(root.path().join("storage")).unwrap();
         let content = objects.content_store();
         let repository = LocalRepository {
             counted: None,
@@ -4431,15 +4693,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let mut batcher = Batcher {
-            repository: &repository,
-            installs: &installs,
-            next: 0,
-            carried: None,
-        };
+        let mut batcher = Batcher::new(&repository, &installs, 0);
         let mut batches = Vec::new();
         loop {
-            let batch = batcher.next_batch().unwrap();
+            batcher.next_batch().unwrap();
+            let batch = &batcher.batch;
             if batch.is_empty() {
                 break;
             }

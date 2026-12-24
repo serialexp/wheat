@@ -1,24 +1,25 @@
 # APFS checkout and add batching — Design
 
-Status: steering approved with changes incorporated, not implemented; macOS gates HOLD
+Status: checkout implemented, `add` not started; macOS gates HOLD
 Owner: bart
-Last updated: 2026-12-22
+Last updated: 2026-12-24
 
 ## Implementation status
 
 ### Done
 
-_(nothing implemented under this design)_
+- [x] **Checkout.** The pre-intent stage seal, torn-private-leaf recovery and the resync of the same progress descriptor before install replay, with the install and retirement barriers kept (`materialization.rs`, `materialization/batch.rs`, `materialization/private_leaf.rs`). A recorded slot is still never rebuilt or discarded. An aborted restore used to refuse any staged file with wrong bytes; it now discards one that was never recorded, if it has a single link and the expected owner and type.
+- [x] **Checkout descriptor budget.** Cached parents, scaffolding and staging workers share one budget (`DescriptorBudget`). A wide checkout runs natively on APFS with soft limits of 64 and 256.
+- [x] **Checkout evidence.** Matched 10,000-file create and replace runs, with native sync counts, on Linux and internal APFS: `bench/results/checkout-batching/`. The focused tests pass on Linux and on both APFS layouts.
 
 ### Outstanding
 
-- [ ] **Baseline.** Capture matched optimized Linux and APFS baselines after the independent D7 work.
-- [ ] **Checkout.** Add the pre-intent stage seal, safe torn-private-leaf recovery and same-progress-fd resync before install replay; retain install and retirement barriers.
+- [ ] **Add baseline.** Capture matched optimized Linux and APFS baselines for `add`, on top of D7. The checkout baseline is in the evidence above.
 - [ ] **Add sink.** Route captured and generated content/structure through bounded dependency groups, with a canonical-whole singleton and bounded spill.
 - [ ] **Loose recovery.** Replace length-only packed settlement with bounded same-inode and closure verification before catalog settlement.
-- [ ] **Descriptor budget.** Share permits across cached directories, workers and recovery, with plain directory-sync spill; verify wide checkout and loose/streaming add at 64 and 256 FDs.
-- [ ] **Correctness and counts.** Run fault/retry, authority and bounded-work tests on Linux and both APFS layouts; retain native order and counts tied to the candidate.
-- [ ] **Scale evidence.** Run matched 10,000-file checkout and add before/after on Linux and Ruth's internal APFS and retain release results and count contracts. This evidence is not a gate decision.
+- [ ] **Add descriptor budget.** Share permits across cached directories, workers and recovery, with plain directory-sync spill; verify loose/streaming add at 64 and 256 FDs.
+- [ ] **Add correctness and counts.** Run fault/retry, authority and bounded-work tests on Linux and both APFS layouts; retain native order and counts tied to the candidate.
+- [ ] **Add scale evidence.** Run matched 10,000-file adds before/after on Linux and internal APFS and retain release results and count contracts. This evidence is not a gate decision.
 
 ## Why this exists
 
@@ -66,7 +67,7 @@ synced through the parent directory, never by following the link.
 
 Sync the held directories whose entries have changed, including both parents
 of a cross-directory rename and the containing directories of newly created
-ancestor links. Sync children before the enclosing links they rely on. A
+ancestor links, all before the phase's seal. A
 retried visible mutation can require the same syncs as a fresh mutation, even
 when it changes no name this time. At each mkdir, rename/exchange or removal,
 check the actual held directory or directories used by the syscall against the
@@ -79,9 +80,15 @@ fd, not `BatchSyncs`' parent spelling (`materialization.rs:2058–2073`). Dedup 
 that identity in the current phase; a later mutation dirties it again. If a
 name now resolves to a different identity, do not substitute it for the fd
 that incurred the sync debt. Spill dirty directories only after checked plain
-directory fsync on the held fd, not a device flush. Preserve child-before-parent
-ordering when spilling; an early ancestor sync cannot discharge a later ordered
-sync requirement. If a required sync or check fails, the phase has not sealed.
+directory fsync on the held fd, not a device flush. A sync covers only the links
+made before it, so a link made or found later owes its parent another one; that
+includes a link to a directory someone else put in place of the one synced.
+The syncs *within* a phase need no order among themselves, a child's before its
+parent's or otherwise: nothing durable refers to these directories until the
+phase seals, the seal comes after all of them, and a run interrupted earlier
+walks from the root and syncs every link again. On Darwin a plain `fsync` would
+not order them on the device anyway. If a required sync or check fails, the
+phase has not sealed.
 
 Use the checked `PublicationBarrier` with a retained regular witness **on each
 affected volume**, after all required file and directory syncs on that volume.
@@ -125,7 +132,9 @@ not all leaf fds). Reduce concurrency down to serial work if needed; reserve
 enough permits for one worker/path walk to finish before retaining optional
 handles, so no worker waits on its own phase's cached fds. Never bypass a seal
 or grow the cache to handle `EMFILE`: fail closed if even the minimal working
-set cannot fit or a spill sync fails. An fd spill need not split a durability
+set cannot fit or a spill sync fails. For checkout that floor is 14 free
+descriptors, 6 for the serial walk and 8 of headroom. It is checked once, before
+the first batch, so even a checkout of no files fails below it. An fd spill need not split a durability
 group: the final device seal still follows every required plain sync.
 
 ## Checkout: stage, intent, install
@@ -179,6 +188,11 @@ under the existing abort barrier. Authenticate and re-sync a valid adopted
 leaf instead. A recorded or ambiguous slot keeps the existing strict
 staged/tombstone/displaced checks; do not delete or restage it under this rule.
 Do not extend cleanup to unrelated names or operations past the next batch.
+That batch is computed afresh from the recorded prefix. After an operation that
+recorded only part of a batch, it can therefore reach up to 256 slots past the
+prefix, further than the interrupted run staged. This is accepted: those slots
+are named by the plan, lie in the private transaction directory, and can't hold
+a displaced preimage, because no intent for them exists.
 
 **Recorded intent and terminal error.** Keep existing torn-progress-record
 handling. A complete visible intent can name only an already-sealed stage, but
@@ -514,8 +528,9 @@ Steering disposition for `c60d3643`: **APPROVE WITH CHANGES**. This revision
 incorporates the required torn-slot recovery, progress/directory checks,
 combined fd budget, verified loose settlement, and bounded add sink/closure
 routing, with the matched native evidence plan. Do not request a second design
-review unless departing from the approved design. No implementation or native
-measurements are claimed here; macOS gates stay **HOLD**, with no push or release.
+review unless departing from the approved design. That disposition was of the
+design, before any code or native measurement; macOS gates stay **HOLD**, with no
+push or release.
 
 ## References
 

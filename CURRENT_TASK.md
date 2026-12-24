@@ -26,31 +26,14 @@ the working tree or the kept copies of the machine the work was done on.
   but doesn't link or run. macOS minutes are billed at ten times the Linux rate, so read
   the logs of a failed run before starting another.
 
-## 2. Checkout batching on APFS (uncommitted, local only)
+## 2. Batching `add` on APFS (not started)
 
-Design: `docs/design/apfs-checkout-add-batching.md`. It says "not implemented", which is
-true of what is committed.
-
-- **Why:** a checkout flushes the device once per file. For 10,000 files the design
-  forecasts 120 full flushes instead of 10,080. That is a forecast, not a measurement.
-- **What exists:** the checkout part, uncommitted, in `crates/wheat-client/src/`
-  (`materialization.rs`, `materialization/batch.rs`, `materialization/private_leaf.rs`,
-  `sys.rs`) and `crates/wheat-cli/tests/` (`materialization_apfs_batching.rs`,
-  `materialization_recovery.rs`, `workspace_restore.rs`, `harnesses/integration.rs`).
-  Its focused tests passed on Linux (110) and on both APFS layouts (111 each), but on a
-  tree from before D7 was finished. On top of D7 it compiles on Linux (`cargo check`);
-  no test has run there.
-- **Two tests fail on macOS until this lands:**
-  `materialization::tests::staging_a_chunked_file_holds_one_chunk_at_a_time` and
-  `batches_of_large_files_hold_at_most_the_batch_bound`. They call
-  `PackedObjectStore::open` on a store that doesn't exist, which macOS refuses since D7.
-  The uncommitted `materialization.rs` uses `create`.
-- **Next:** run the tests again on top of D7, on Linux and both APFS layouts, and the
-  source guard (`crates/wheat-core/tests/workspace_path_io.rs`), whose inventory needs the
-  new calls. Then measure 10,000 files before and after on internal APFS with
-  `scripts/wheat-checkout-release-bench`, both binaries built with D7. Only small smoke
-  runs of that script exist. Then an independent review, and one commit of whole files.
-- **Not started:** the `add` part of the design (the add sink and verified loose recovery).
+The checkout part of `docs/design/apfs-checkout-add-batching.md` is in: 133 full flushes
+instead of 10,094 for 10,000 files (`bench/results/checkout-batching/`). The `add` part is
+designed, but no code exists. The design's "Outstanding" list has the pieces. Start with a
+baseline of `add` on top of D7, then the verified recovery of loose objects: grouping the
+flushes relies on it, because a crash can then leave a loose object with the right length
+and the wrong bytes.
 
 ## 3. Pool GC validates shared history once per head (uncommitted, local only)
 
