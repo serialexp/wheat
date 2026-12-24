@@ -41,7 +41,7 @@ implementation and configuration, differing only in the intended checkout work
 and its dependencies. Record exactly what was frozen (including relevant VFS,
 SQLite source version, PRAGMA/close/checkpoint policy, and build flags). Use the
 same `rustc -vV` identity, target, features and release profile on both sides.
-Build `cargo build --release -j 2 -p wheat-cli` independently, in each snapshot
+Build `cargo build --release -p wheat-cli` independently, in each snapshot
 with its own release output path; retain the real, unstripped native executables
 and record their full source SHAs and binary SHA-256 digests. If the freeze uses
 synthetic snapshots, use their immutable commit SHAs and retain the refs or an

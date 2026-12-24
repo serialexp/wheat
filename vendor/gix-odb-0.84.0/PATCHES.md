@@ -132,7 +132,7 @@ MIDX discovery omits covered individual indexes. Reuse a mapped MIDX only
 when its trailer checksum matches the one that supplied coverage as well as
 its timestamp. This identifies immutable Git replacements, not corruption
 verification. In Wheat, run
-`cargo nextest run -j 2 -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.
+`cargo nextest run -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.
 
 ### Load failure reporting
 

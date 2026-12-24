@@ -53,4 +53,4 @@ its entry limit; evicted buffers are reused when possible and a buffer that
 still exceeds the available capacity is not retained. This ports only the
 static eviction and accounting change, retaining Wheat's u64 mapping IDs.
 The tiny-budget regression and warm allocation test run with
-`cargo nextest run -j 2 -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.
+`cargo nextest run -p wheat-git --test integration -E 'test(odb_inventory_faults)'`.

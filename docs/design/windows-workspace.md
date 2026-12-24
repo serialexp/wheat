@@ -91,6 +91,7 @@ reparse points, ACL inheritance, sharing conflicts and delete-pending names in
 the native matrix. Reject unverified per-directory case policy rather than
 assuming subdirectories inherit it. Steering subsequently confirmed the
 first-release representation and helper policy recorded above.
-The archive workflows still need separate Linux, macOS, and Windows assertions:
-macOS source support is already enabled, while published v0.3.16 macOS and
-Windows archives remain server-only.
+The release workflow starts the CLI on Linux and macOS alike; the published v0.3.16
+macOS archives remain server-only. Releases have no Windows archive until a
+wheat-server has created a repository, received a push to it and served a clone of
+it on a real Windows machine.

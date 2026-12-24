@@ -151,7 +151,7 @@ For a parser-only check, replay a saved `.strace` file and its adjacent
 
 ```sh
 WHEAT_PRIVATE_STORE_TRACE_REPLAY=/absolute/path/to/capture \
-  cargo nextest run -j 2 -p wheat-cli --run-ignored only --no-capture \
+  cargo nextest run -p wheat-cli --run-ignored only --no-capture \
   -E 'test(replays_retained_private_store_traces)'
 ```
 

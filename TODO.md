@@ -3,6 +3,122 @@
 Open work. When an item is done, move it to `TODO_DONE.md` under the same heading, in
 the same commit.
 
+## Found while reviewing packed publication, D7 (2026-12-24)
+
+Each is its own unit, after D7 lands. Paths are in `crates/wheat-store/src/`. The first
+three come first, in this order, and must land before any Wheat release.
+
+- [ ] **Before a release, 1: a cached shard holds two file descriptors.** On Unix each open
+  shard keeps its `File` and, after the first `select`, a `try_clone` of it
+  (`packed/content_read.rs:48-50`), so a store can hold 34 descriptors where 17 would do
+  (`OPEN_SHARDS` plus one, `packed/generation_reader.rs:25`). Ordinary content reads reach
+  this in production; D7 added it. It is bounded and returns no wrong data, but it counts
+  where the limit is low (256 by default on macOS) or many stores are open. All 17 need a
+  generation of more than 262,144 records. Hold one shared `Arc<File>` per shard
+  (`ContentRange::shared` exists), and test by counting descriptors.
+- [ ] **Before a release, 2: any `ObjectStoreAdapter` counts as durable for publication.**
+  `structural_publication_store` (`object_store_adapter.rs`) returns the adapter whatever
+  its backend, against the contract in `structural_admission.rs:12-14`. `InMemory` keeps
+  nothing, and `LocalFileSystem` does not fsync unless asked. Only reachable through the
+  API: nothing outside tests builds the adapter, and S3 in production goes through
+  `RemotePackedStore`. Make a durable backend an explicit capability that publication
+  admission requires; `InMemory` and a `LocalFileSystem` without fsync must not have it.
+  Many test fixtures publish over `InMemory` and need an explicit substitute.
+- [ ] **Before a release, 3: nothing ties a head store to the objects and content it names.**
+  `RepositoryPublisher::new`, `PersistedRepositoryMutator::new`, `RepositoryRewriter::new`,
+  `prepare_mutation_publication*`, `restore_snapshot*` and `finalize_import*` take the
+  three separately. Given objects from A and heads from B, where B is at the expected head,
+  B's head can come to name metadata only A has. Only reachable through the API: the
+  client, CLI and server callers take all three from one opened repository. Replace them
+  with one opened-repository value that owns objects, content and heads. Pairing an S3
+  store with a local head, as an operator can configure the server, must stay possible but
+  be explicit. Write a short design first and send it to @wild-whale.
+- [ ] **A leftover head temporary blocks the repository after a crash.** Medium.
+  `write_unlocked` (`publication.rs:317-326`) names its temporary
+  `head.{pid}.{generation}.tmp` and creates it exclusively. A crash before the rename
+  leaves it, and every later advance to that generation by a process with the same pid,
+  such as pid 1 in a container, then fails with `AlreadyExists`. The head cannot move, so
+  the generation never changes either. `failed_head_creation_never_removes_a_temporary_it_did_not_create`
+  (`:602-615`) asserts that. Writers hold the head's lock, so a leftover belongs to
+  nobody alive. Test a crash between create and rename, then an advance under the same pid.
+- [ ] **Rebuilding the Linux locator forgets which loose files were pending.** After a
+  database error `open_stock_locator` (`packed/catalog_locator.rs:325-360`) unlinks the
+  locator and starts a new one. `reconcile` (`packed/loose_files.rs:233-241`) then lists
+  the loose files and records them all as settled, without syncing any, so a write the
+  crash left pending can be admitted. Sync what the listing finds before recording it as
+  settled. Test a pending file, a damaged locator and a failing sync.
+- [ ] **`publish_envelope` cannot tell that labels were built on another head.**
+  (`repository_envelope.rs:224-241`.) It takes the envelope and the expected head
+  separately, so labels computed on head X can be published over head Y and drop the
+  labels Y moved: the shape of the lost update D7 closed for mutations. Make the prepared
+  value carry the head it was built on.
+- [ ] **Benchmark authenticating a large chunked blob in a sharded generation.** Above
+  roughly 280,000 records the chunks' records no longer fit the open shards
+  (`OPEN_SHARDS`, `packed/generation_reader.rs:25`), and each chunk is looked up on its
+  own (`packed/checked_content.rs:250-252`), so shard manifests may be reloaded for many
+  chunks. Found by reading, not measured. Count shard loads per chunk first.
+- [ ] **A repack holds the catalog lock while it handles the whole replacement.**
+  `execute_bound_repack` (`packed/store.rs:953`) takes the
+  lock at `:1007` and keeps it to the end: it validates the entire staged content
+  generation (`:1015-1017`), rewrites the structural segments, installs the new head
+  and retires loose files. Staging the generation (`:1004`) runs under an earlier hold
+  of the same lock. Reads and admissions that need the catalog wait for all of it, so
+  the wait grows with the store; at 1 TiB it is the ceiling that matters. The
+  validation looks movable to before the lock, since the staged generation is not
+  selected yet: validate it unlocked, then under the lock check the physical authority
+  and that the files are still the validated ones. The structural rewrite needs a
+  design of its own. Test that no replacement content is read under the catalog lock,
+  and benchmark how long the lock is held as the store grows.
+
+- [ ] **A large streamed file syncs once per chunk.** `store_chunk` (`content_stream.rs:111`)
+  stores each chunk on its own, so every chunk of about 2 MiB is its own loose batch, with
+  its own syncs. That was so before D7; D7 adds one more per batch, for the ledger
+  (`fully_synced`, `packed/loose_index.rs`). Adding a 32 MiB file takes 16 batches and 142
+  syncs, 100 files of 256 KiB only 4 batches. Let the streaming writer collect several
+  chunks per batch, with a bound on the bytes it holds. Test by counting batches or syncs,
+  and that memory stays within the bound.
+- [ ] **Publishing from a standalone loose content store settles one file at a time.**
+  `checked_local_stored` (`content_store.rs:1169`) syncs each file and all its parent
+  directories on their own. A publish of 5,000 small files over two such stores took 66,003
+  syncs, against 4 before D7, which skipped them. Only tests, benchmarks and an example
+  build that store: production keeps content packed, and the same publish there costs the
+  server 25 syncs, as before. Settle a bounded batch of files together: sync the files, then
+  each distinct directory once. Test by counting syncs.
+- [ ] **One failed sync can block an object until the store is reopened (not macOS).**
+  `fully_synced` (`packed/loose_index.rs`) syncs the store's directory after the pending
+  row has committed. If that sync fails, the caller never learns which IDs were recorded,
+  so nothing settles the row. A later put of the same object finds the row, writes the file
+  and returns Ok, but the row stays pending, and every publication through that handle that
+  reaches the object is refused. For the empty content set that is every publication that
+  bootstraps a repository. It fails closed and a reopen repairs it, so no data is at risk.
+  Fix: give the recorded IDs back with the error, or let a later put of a pending object
+  settle it. Test: fail that one sync, put again through the same handle, then publish.
+- [ ] **Windows stores are not durable.** Open defect, not cleanup. That
+  `just check-windows` passes only says the code compiles; no test has ever run on
+  Windows. Both parts below must be fixed, and run on real Windows, before Wheat claims
+  Windows store support.
+  - Directory syncs probably all fail. `sync_directory` (`durability.rs:145-147`) opens
+    the directory with `File::open` and calls `sync_all`. Microsoft documents that opening
+    a directory needs `FILE_FLAG_BACKUP_SEMANTICS`, which `File::open` does not set, and
+    that `FlushFileBuffers` needs a handle with `GENERIC_WRITE`. Expected effect: a durable
+    store fails with an error at its first directory sync. Unproven, never run.
+  - Ancestors are not synced. `PublicationBarrier::sync_held_ancestors` and
+    `sync_private_ancestors` (`publication_barrier.rs`) sync the directory and its parents
+    on Linux and macOS, and only the directory itself on Windows.
+    `PrivateDirectory::sync_ancestors` (`directory_fs.rs:1072-1093`) does walk the parents
+    there, but follows the path's text, so a relative path stops at the working directory.
+    Do not simply call it: flushing `C:\` or `C:\Users` needs write access an ordinary user
+    often lacks, so the walk could refuse a path that opens today, and ignoring the refusal
+    would hide a missing sync. Decide first which parents must be durable, and who made them.
+
+- [ ] **`install.sh` refuses macOS, for the next release.** `install.sh:30-32` stops on every
+  system but Linux with "the wheat CLI runs only on Linux for now". Since `ad32f21` the CLI
+  runs on macOS, so the first release that ships it should also install there. v0.3.16's
+  macOS CLI still refuses, so the script must not offer that version on a Mac.
+- [ ] **`wheat-server --listen 127.0.0.1:0` logs port 0.** `server::run`
+  (`crates/wheat-server/src/server.rs:158`) logs the address it was asked for, not the one it
+  bound, so nobody can tell which port it got. `run_until` logs `local_addr()`.
+
 ## Found while building fork-aware Git imports (2026-12-07)
 
 - [ ] **The packed store keeps every sealed segment's index in memory.**
@@ -416,6 +532,18 @@ budget passes, but by only about 0.7 s.
 
 ## Benchmarks (2026-09-25)
 
+- `[ ]` **Before the next Wheat release: run the 20 history cases at full size, in release.**
+  D7 changed their fixture (`Scratch::create`, `wheat-bench/src/quick/history.rs`): it now
+  uses the packed content store and durable publications, as production does, where it used
+  loose content with deferred syncs. Their results from before D7 are not comparable, and
+  their time budgets were set with the old fixture (`client_history` load 1.0 s, for
+  example). The cases: `blame`, `bootstrap_validate`, `browse_history`, `checkpoint_stack`,
+  `client_history`, `conflicts`, `content_gc`, `git_export_notes`, `import_finalize`,
+  `import_lfs`, `import_resume_wide`, `increment_validate`, `label_frontiers`, `mirror`,
+  `path_history`, `revision_merge`, `server_restore`, `server_stage`, `snapshot_export`,
+  `state_scan`. Run them on a quiet machine and commit the results file as the new
+  baseline. If one misses a time budget, report the figure and its cause; don't raise the
+  budget to make it pass.
 - `[ ]` **Run `wheat-quick` on Gothab end to end.** `gt profile wheat-quick` needs the
   `serialexp/wheat` mirror, which still showed `mirror_status: "failed"` and 0 commits
   on 2026-09-25. Once it syncs, check that the run passes on `pt-default`, and how

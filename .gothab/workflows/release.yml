@@ -1,8 +1,8 @@
 name: Release
 
 # A `v*` tag (matching the workspace version) publishes a gothab release with one
-# archive per platform and SHA256SUMS. Gothab's runners are Linux only, so the
-# archives are built by `.github/workflows/release.yml` on the GitHub mirror, which
+# archive per Linux and macOS target and SHA256SUMS. Gothab's runners are Linux only,
+# so the archives are built by `.github/workflows/release.yml` on the GitHub mirror, which
 # `gothab/github-dispatch` runs for this commit and copies back as artifacts of this
 # run. The commit must be on GitHub first: push main there before the tag here.
 
@@ -26,7 +26,7 @@ jobs:
         with:
           workflow: release.yml
           artifacts: >-
-            wheat-x86_64-unknown-linux-gnu,wheat-aarch64-unknown-linux-gnu,wheat-x86_64-unknown-linux-musl,wheat-aarch64-unknown-linux-musl,wheat-aarch64-apple-darwin,wheat-x86_64-apple-darwin,wheat-x86_64-pc-windows-msvc
+            wheat-x86_64-unknown-linux-gnu,wheat-aarch64-unknown-linux-gnu,wheat-x86_64-unknown-linux-musl,wheat-aarch64-unknown-linux-musl,wheat-aarch64-apple-darwin,wheat-x86_64-apple-darwin
       - run: echo "GitHub run ${{ steps.dispatch.outputs.run_url }}"
 
   release:
@@ -58,4 +58,4 @@ jobs:
         run: |
           gt release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" \
             --title "wheat $GITHUB_REF_NAME" \
-            --notes "Install on Linux with install.sh (see README): it picks the glibc build on glibc 2.39 or newer (Ubuntu 24.04 and later), else the static musl build. The wheat CLI runs only on Linux; the macOS and Windows archives are for wheat-server and refuse CLI commands."
+            --notes "Install on Linux with install.sh (see README): it picks the glibc build on glibc 2.39 or newer (Ubuntu 24.04 and later), else the static musl build. The macOS archives are installed by hand. Creating, publishing to and cloning a repository was checked with the x86_64 Linux and Apple silicon archives; the ARM64 Linux and Intel macOS ones were only checked to start. There is no Windows build."

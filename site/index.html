@@ -343,8 +343,8 @@ a:hover{color:#2b2519}
           <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/8df8ec05-dd35-4cf3-9638-fb61ba2e89cc">Linux · ARM64 · static musl <small>(.tar.gz)</small></a><span>CLI + server</span></li>
           <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/daf8a13b-2d9e-4ea1-bb04-825127f8828d">macOS · Apple silicon <small>(.tar.gz)</small></a><span>Server only</span></li>
           <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/d822593b-7b9b-4b25-b505-21063eb717ea">macOS · Intel <small>(.tar.gz)</small></a><span>Server only</span></li>
-          <li><a href="https://gothab.io/api/v1/repos/serialexp/wheat/releases/26ed9968-4cc3-41b2-b156-2e2c9df8f63a/assets/eadfda78-a647-4b87-b16f-5c98d4087897">Windows · x86-64 <small>(.zip)</small></a><span>Server only</span></li>
         </ul>
+        <p>On macOS, the v0.3.16 server can't create repositories, with <code>--repos-dir</code> or otherwise. Create the repository on Linux, copy its store (<code>storage/</code> and <code>repository.head</code>) to the Mac and serve it with <code>--data-dir</code>.</p>
       </section>
     </div>
   </section>

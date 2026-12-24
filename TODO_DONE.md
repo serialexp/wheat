@@ -2,6 +2,17 @@
 
 Finished items, moved here from `TODO.md` under the same headings.
 
+## Found while reviewing packed publication, D7 (2026-12-24)
+
+- `[x]` **The next release's macOS jobs will fail.** The "Smoke test" step of
+  `.github/workflows/release.yml` expected `wheat` to refuse with exit code 7 on every
+  system but Linux; since `ad32f21` it runs on macOS and exits 0. The step now starts both
+  binaries on every target. It also only ran `wheat-server --version`, which is how v0.3.16
+  went out with a macOS server that cannot create a repository:
+  `scripts/wheat-server-release-smoke` now creates, publishes to and clones a repository
+  from the packed archive on x86_64 Linux (glibc and musl) and Apple silicon. The changed
+  workflow has not run yet; the next release run is its first.
+
 ## Found while building fork-aware Git imports (2026-12-07)
 
 - `[x]` **Staging throughput at long histories.** Profiled with `WHEAT_TRACE_SUMMARY=1`

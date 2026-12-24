@@ -38,12 +38,12 @@ curl -fsSL https://raw.githubusercontent.com/serialexp/wheat/main/install.sh | s
 On glibc 2.39 or newer (Ubuntu 24.04 and later) it installs the glibc build; on an
 older glibc or a musl system such as Alpine, a static musl build. `WHEAT_LIBC=gnu` or
 `musl` picks one, `WHEAT_VERSION=v0.3.16` a release, `WHEAT_INSTALL_DIR` another
-directory. In the published v0.3.16 archives the CLI runs only on Linux; the
-macOS and Windows archives are server-only. The source on `main` also builds a
-macOS CLI, but that port is not part of v0.3.16.
+directory. In the published v0.3.16 archives the CLI runs only on Linux; the macOS
+archives are server-only, and that server can't create repositories. The source on
+`main` also builds a macOS CLI, but that port is not part of v0.3.16.
 
 Releases come from `.github/workflows/release.yml`: push a tag `v<version>` matching
-the workspace version in `Cargo.toml`, and it builds Linux, macOS and Windows
+the workspace version in `Cargo.toml`, and it builds Linux and macOS
 archives and publishes them with `SHA256SUMS`. On gothab, `.gothab/workflows/release.yml`
 does the same for a tag pushed there: it runs the GitHub workflow through
 `gothab/github-dispatch` (push main to GitHub first) and publishes the gothab release.

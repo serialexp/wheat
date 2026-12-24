@@ -34,7 +34,7 @@ Run in each frozen snapshot with distinct `CARGO_TARGET_DIR`s, the same exact
 `rustc -vV`, target, features and release flags:
 
 ```sh
-cargo build --locked --release -j 2 -p wheat-bench --example network_transfer
+cargo build --locked --release -p wheat-bench --example network_transfer
 ```
 
 Supply the binaries from `release/examples/network_transfer` and a provenance
@@ -144,5 +144,5 @@ scripts/wheat-network-transfer-release-bench-smoke /path/on/tested/volume
 
 An optional second argument is an already-built native Wheat example, which
 exercises the actual 30-change fixture. For build verification without touching
-moving product, use a separate immutable snapshot and a dev build at `-j 2`.
+moving product, use a separate immutable snapshot and a dev build.
 Neither smoke mode is a 10,000-change run or comparable release evidence.

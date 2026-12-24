@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Run a release's wheat-server and wheat through what a new user does first.
+
+For --repos-dir and for --data-dir: create a repository, publish a change to it over
+loopback, clone it, stop the server as Ctrl-C does, start it again and clone once more.
+Everything is in a temporary directory, which is removed afterwards.
+
+usage: wheat-server-release-smoke BINARY_DIR [RUNNER...]
+
+RUNNER runs a foreign binary, for example `qemu-aarch64 -L /usr/aarch64-linux-gnu`.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+REPOSITORY = "smoke/repo"
+# Ends a server that neither listens nor exits, or a command that hangs.
+HANG_SECONDS = 120
+LISTENING = "wheat-server listening"
+
+
+class Smoke:
+    def __init__(self, binaries, runner, root):
+        self.wheat_binary = [*runner, str(binaries / "wheat")]
+        self.server_binary = [*runner, str(binaries / "wheat-server")]
+        self.root = root
+        config = root / "config" / "wheat"
+        config.mkdir(parents=True)
+        (config / "config.json").write_text(json.dumps({
+            "format": "wheat-config", "version": 2,
+            "actor": {"name": "Smoke", "email": "smoke@example.com"}}))
+        self.env = {**os.environ, "NO_COLOR": "1", "XDG_CONFIG_HOME": str(root / "config")}
+
+    def run(self, binary, *args, cwd=None):
+        command = [*binary, *map(str, args)]
+        print("+", *command, flush=True)
+        subprocess.run(command, cwd=cwd or self.root, env=self.env, check=True,
+                       timeout=HANG_SECONDS)
+
+    def wheat(self, client, *args, cwd=None):
+        """Run wheat as `client`. Each client keeps its own stores: a clone would
+        otherwise reuse one that is already here and fetch nothing from the server."""
+        self.env["WHEAT_STORE_HOME"] = str(self.root / f"{client}-stores")
+        self.run(self.wheat_binary, *args, cwd=cwd)
+
+    def serve(self, *args):
+        # The server logs the port it was asked for, so asking for port 0 would not say
+        # which one it got.
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            address = f"127.0.0.1:{free.getsockname()[1]}"
+        return Server([*self.server_binary, "--listen", address, *map(str, args)], address,
+                      self.env)
+
+    def publish_and_clone(self, address, name):
+        """Publish a change from one clone and read it back in another."""
+        client = f"{name}-writer"
+        writer = self.root / client
+        self.wheat(client, "clone", f"wheat://{address}/{REPOSITORY}", writer)
+        self.wheat(client, "change", "new", "--path", "smoke.txt", "--value", name,
+                   "--message", "smoke", cwd=writer)
+        self.wheat(client, "publish", cwd=writer)
+        self.read_back(address, name, "reader")
+
+    def read_back(self, address, name, reader):
+        client = f"{name}-{reader}"
+        clone = self.root / client
+        self.wheat(client, "clone", f"wheat://{address}/{REPOSITORY}", clone)
+        found = (clone / "smoke.txt").read_text()
+        if found != name:
+            sys.exit(f"{clone} holds {found!r}, not {name!r}")
+        self.wheat(client, "validate", cwd=clone)
+
+    def repositories_directory(self):
+        repos, exchange = self.root / "repos", self.root / "exchange"
+        repos.mkdir()
+        exchange.mkdir()
+        self.wheat("admin", "init", "--store", exchange / "new", self.root / "repos-source")
+        # README, "Serve a repositories directory": macOS needs this before the first
+        # start, and on Linux the first start does it.
+        if sys.platform == "darwin":
+            self.run(self.server_binary, "init-content", "--repos-dir", repos)
+        with self.serve("--repos-dir", repos, "--exchange-dir", exchange) as address:
+            self.wheat("admin", "admin", "--server", f"wheat://{address}", "adopt", "new", REPOSITORY)
+            self.publish_and_clone(address, "repos")
+        with self.serve("--repos-dir", repos) as address:
+            self.read_back(address, "repos", "restarted")
+
+    def data_directory(self):
+        data = self.root / "data"
+        self.wheat("admin", "init", "--store", data, self.root / "data-source")
+        with self.serve("--data-dir", data, "--name", REPOSITORY) as address:
+            self.publish_and_clone(address, "data")
+        with self.serve("--data-dir", data, "--name", REPOSITORY) as address:
+            self.read_back(address, "data", "restarted")
+
+
+class Server:
+    """A running server; entering it gives the address it listens on."""
+
+    def __init__(self, command, address, env):
+        self.command, self.address, self.env = command, address, env
+
+    def __enter__(self):
+        print("+", *self.command, flush=True)
+        self.process = subprocess.Popen(self.command, env=self.env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.log = []
+        self.listening = False
+        self.ready = threading.Event()
+        self.reader = threading.Thread(target=self.read_log, daemon=True)
+        self.reader.start()
+        self.ready.wait(HANG_SECONDS)
+        if not self.listening:
+            self.kill()
+            sys.exit("the server did not listen:\n" + "".join(self.log))
+        return self.address
+
+    def read_log(self):
+        for line in self.process.stdout:
+            self.log.append(line)
+            if LISTENING in line:
+                self.listening = True
+                self.ready.set()
+        self.ready.set()
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait()
+        self.reader.join()
+
+    def __exit__(self, failure, *_):
+        if failure:
+            self.kill()
+            print("the server's log:\n" + "".join(self.log), file=sys.stderr)
+            return
+        ended = self.process.poll()
+        if ended is not None:
+            self.reader.join()
+            sys.exit(f"the server ended by itself with {ended}:\n" + "".join(self.log))
+        self.process.send_signal(signal.SIGINT)
+        try:
+            ended = self.process.wait(HANG_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.kill()
+            sys.exit("the server did not stop when interrupted:\n" + "".join(self.log))
+        self.reader.join()
+        if ended != 0:
+            sys.exit(f"the interrupted server ended with {ended}:\n" + "".join(self.log))
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    binaries = Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="wheat-server-smoke-") as root:
+        smoke = Smoke(binaries, sys.argv[2:], Path(root).resolve())
+        print("== --repos-dir", flush=True)
+        smoke.repositories_directory()
+        print("== --data-dir", flush=True)
+        smoke.data_directory()
+    print("server smoke passed")
+
+
+if __name__ == "__main__":
+    main()

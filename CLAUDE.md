@@ -25,9 +25,10 @@ revision pinned in the scripts).
 - `just check`, `just clippy`, `just fmt-check`, `just test` (nextest plus doctests).
 - `just check-windows`: everything must build for Windows, though workspace file
   operations on `main` support Linux and macOS, not Windows. The published v0.3.16
-  macOS and Windows archives are still server-only. New operating-system calls in
-  wheat-client go through `crates/wheat-client/src/sys.rs`, not `libc` or `cfg` at
-  the call site.
+  macOS archives are server-only, and releases have no Windows archive until a server
+  has created, received a push to and served a clone of a repository on a real Windows
+  machine. New operating-system calls in wheat-client go through
+  `crates/wheat-client/src/sys.rs`, not `libc` or `cfg` at the call site.
 - Use `cargo nextest`, not plain `cargo test`: several suites rely on each test having
   its own process.
 - Each crate builds its integration tests as one binary, `integration`
@@ -35,7 +36,6 @@ revision pinned in the scripts).
   under `tests/` and gets a `#[path]` module line in that harness; never a new
   `[[test]]`. Every test binary links most of Wheat, and one per file is how
   `target/` fills the disk. `crates/wheat-core/tests/test_binaries.rs` enforces it.
-- Build with `-j 2` / `--build-jobs 2` on Bart's machine.
 - Tests never see personal git config (`.cargo/config.toml` `[env]`); write tests
   against git's built-in defaults.
 - Anything more than a one-line change ships with a test. Leave the suite green.

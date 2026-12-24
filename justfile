@@ -35,7 +35,7 @@ test *ARGS:
 
 # Opt-in Linux private-store syscall audit. Requires strace with -yy support.
 private-store-trace:
-    cargo nextest run -j 2 -p wheat-cli --run-ignored only --no-capture -E 'test(=private_store_trace::audits_private_store_cli_paths)'
+    cargo nextest run -p wheat-cli --run-ignored only --no-capture -E 'test(=private_store_trace::audits_private_store_cli_paths)'
 
 # Regenerate or verify Wheat's committed canonical-object wire types.
 gen-schema:
@@ -53,7 +53,7 @@ protocol-gen-schema-check:
 
 # Build the release binaries the benchmarks measure.
 bench-build:
-    cargo build --release -j 2 -p wheat-cli -p wheat-bench --bin wheat --bin wheat-bench
+    cargo build --release -p wheat-cli -p wheat-bench --bin wheat --bin wheat-bench
 
 # Run the `wheat-quick` profile and save a results file under bench/results/.
 # Extra arguments go to `wheat-bench quick`, e.g. `just bench --case deep_stack`.
