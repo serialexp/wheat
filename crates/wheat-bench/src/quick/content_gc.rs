@@ -58,7 +58,8 @@ const SPREAD_SHARE_PERCENT: f64 = 60.0;
 const READS_PER_FORK: f64 = 10.0;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let (changes, head_every) = context.scale.pick((LARGEST, HEAD_EVERY), (200, 50));
+    // At smoke size the sweep still lists more than one page.
+    let (changes, head_every) = context.scale.pick((LARGEST, HEAD_EVERY), (80, 20));
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("changes", changes);
     recorder.parameter("files", FILES);
@@ -128,7 +129,7 @@ async fn measure(
     recorder: &mut Recorder,
 ) -> Result<Measured> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(&root.join("history"))?;
+    let scratch = Scratch::create(&root.join("history"))?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

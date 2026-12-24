@@ -274,8 +274,11 @@ impl CollectableStructure for PackedObjectStore {
             if unmarked.is_empty() {
                 return Ok(report);
             }
+            let mut retirement = catalog
+                .track_loose_retirement()
+                .map_err(object_catalog_error)?;
             let recorded = catalog
-                .intend_loose_removals(LooseKind::Object, &unmarked)
+                .intend_loose_removals(LooseKind::Object, &unmarked, &mut retirement)
                 .map_err(object_catalog_error)?;
             let holder = retired
                 .loose
@@ -293,6 +296,7 @@ impl CollectableStructure for PackedObjectStore {
             super::finish_loose_retirement(barrier, &recorded)?;
             settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
                 .map_err(object_catalog_error)?;
+            retirement.finish();
             Ok(report)
         })();
         // Include pins taken during loose retirement in the ending epoch, even

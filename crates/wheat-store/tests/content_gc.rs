@@ -173,7 +173,7 @@ struct Network {
 /// A repository writing `files` in one change, published into a pool of its own.
 async fn network(content: &ContentStore, files: &[(&str, ContentId)]) -> Network {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     let mut repo = Repository::new(Tree::new());
     let base = repo.base_view().id;

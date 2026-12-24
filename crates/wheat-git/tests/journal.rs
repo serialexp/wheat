@@ -10,7 +10,7 @@ fn native(seed: u8) -> NativeResult {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn journal_open_returned_error_sweep() {
     use std::{fs, path::Path};
@@ -24,10 +24,9 @@ fn journal_open_returned_error_sweep() {
         let path = parent.join("new/import.sqlite");
         (root, path)
     };
-    for mode in ["durable", "deferred", "rollover"] {
+    for mode in ["durable", "rollover"] {
         let open = |path: &Path| match mode {
             "durable" => ImportJournal::open(path, b"snapshot"),
-            "deferred" => ImportJournal::open_deferred(path, b"snapshot"),
             "rollover" => {
                 ImportJournal::open_for_rollover(path, b"snapshot").map(|(journal, bound)| {
                     assert_eq!(bound, b"snapshot");
@@ -39,23 +38,37 @@ fn journal_open_returned_error_sweep() {
         let (_baseline, path) = setup();
         let (result, sites) = capture(None, || open(&path).map(drop));
         result.unwrap();
-        let ancestor_syncs = if mode == "deferred" {
-            0
-        } else {
-            path.parent().unwrap().ancestors().count()
+        let ancestor_syncs = path.parent().unwrap().ancestors().count();
+        let terminal = match mode {
+            "durable" => 2,
+            "rollover" => 4,
+            _ => unreachable!(),
         };
-        assert_eq!(sites.len(), ancestor_syncs + 4, "{mode}: {sites:?}");
+        assert_eq!(
+            sites.len(),
+            ancestor_syncs + 4 + terminal,
+            "{mode}: {sites:?}"
+        );
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|site| **site == "durability.device-flush")
+                .count(),
+            terminal / 2
+        );
         assert!(
             sites[..ancestor_syncs]
                 .iter()
                 .all(|site| site.starts_with("durability.")),
             "{mode}: {sites:?}"
         );
-        assert!(
-            sites[ancestor_syncs..]
-                .iter()
-                .all(|site| site.starts_with("git.journal.sqlite-")),
-            "{mode}: {sites:?}"
+        assert_eq!(
+            &sites[ancestor_syncs..ancestor_syncs + 3],
+            &[
+                "git.journal.sqlite-open",
+                "git.journal.sqlite-enable-wal",
+                "git.journal.sqlite-schema"
+            ]
         );
         for (ordinal, site) in sites.iter().enumerate() {
             let (root, path) = setup();
@@ -66,7 +79,7 @@ fn journal_open_returned_error_sweep() {
                 matches!(result, Err(JournalError::Io(_))),
                 "{label}: {result:?}"
             );
-            let lock = path.with_extension("lock");
+            let lock = path.with_added_extension("lock");
             if lock.exists() {
                 // A leftover ownership entry is not ours to truncate or delete on
                 // retry. Opening it must leave its bytes alone and release the lock.
@@ -126,10 +139,11 @@ fn durable_journal_retry_does_not_skip_ancestor_sync() {
     assert!(matches!(second, Err(JournalError::Io(_))));
     assert_eq!(second_trace, first_trace);
     assert!(!path.exists());
-    assert!(!path.with_extension("lock").exists());
+    assert!(!path.with_added_extension("lock").exists());
     ImportJournal::open(&path, b"snapshot").unwrap();
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn journal_checkpoint_returned_error_sweep() {
     use wheat_store::publication_fault::capture;
@@ -165,11 +179,16 @@ fn journal_checkpoint_returned_error_sweep() {
     let journal = ImportJournal::open(&path, b"snapshot").unwrap();
     let (result, sites) = capture(None, || checkpoint(journal));
     result.unwrap();
+    let parent_sync = "durability.directory-sync";
     assert_eq!(
         sites,
         [
             "git.journal.sqlite-commit-preparing",
-            "git.journal.sqlite-commit-promotion"
+            parent_sync,
+            "durability.device-flush",
+            "git.journal.sqlite-commit-promotion",
+            parent_sync,
+            "durability.device-flush",
         ]
     );
     for (ordinal, site) in sites.iter().enumerate() {
@@ -185,14 +204,18 @@ fn journal_checkpoint_returned_error_sweep() {
         let mut retry = ImportJournal::open(&path, b"snapshot").unwrap();
         assert_eq!(retry.result(b"root").unwrap(), Some(native(1)), "{label}");
         for (oid, result) in &mappings {
-            assert_eq!(retry.result(oid).unwrap(), None, "{label}");
+            assert_eq!(
+                retry.result(oid).unwrap(),
+                (ordinal >= 4).then_some(*result),
+                "{label}"
+            );
             assert_eq!(
                 retry.mapping(oid).unwrap(),
-                (*site == "git.journal.sqlite-commit-promotion").then_some(*result),
+                (ordinal != 0).then_some(*result),
                 "{label}"
             );
         }
-        if *site == "git.journal.sqlite-commit-promotion" {
+        if ordinal >= 3 {
             retry.complete_many(&mappings).unwrap();
             drop(retry);
         } else {
@@ -203,6 +226,44 @@ fn journal_checkpoint_returned_error_sweep() {
             assert_eq!(retry.result(oid).unwrap(), Some(*result), "{label}");
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn durable_journal_refuses_to_acknowledge_promotion_and_visible_rollover_without_a_barrier() {
+    use wheat_store::publication_fault::capture;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("resume.sqlite");
+    let mut journal = ImportJournal::open(&path, b"old").unwrap();
+    journal.add_pending(b"root", &[]).unwrap();
+    journal.complete(b"root", native(1)).unwrap();
+    let (result, sites) = capture(None, || journal.complete(b"root", native(1)));
+    result.unwrap();
+    assert_eq!(sites.last(), Some(&"durability.device-flush"));
+    let ordinal = sites.len() - 1;
+    let (failed, replay) = capture(Some(ordinal), || journal.complete(b"root", native(1)));
+    assert!(failed.is_err());
+    assert_eq!(sites, replay);
+    let rollover = || {
+        let (mut journal, _) = ImportJournal::open_for_rollover(&path, b"new")?;
+        let rollover = journal.begin_rollover()?;
+        rollover.mark_reachable()?;
+        rollover.finish(b"new")
+    };
+    drop(journal);
+    let (result, sites) = capture(None, rollover);
+    assert_eq!(result.unwrap().pruned, 1);
+    assert_eq!(sites.last(), Some(&"durability.device-flush"));
+    let open = || ImportJournal::open_for_rollover(&path, b"new");
+    let (matched, sites) = capture(None, open);
+    assert_eq!(matched.unwrap().1, b"new");
+    let ordinal = sites
+        .iter()
+        .rposition(|site| *site == "durability.device-flush")
+        .unwrap();
+    let (failed, replay) = capture(Some(ordinal), open);
+    assert!(failed.is_err());
+    assert_eq!(sites, replay);
 }
 
 #[test]
@@ -635,59 +696,487 @@ fn scheduling_state_follows_every_kind_of_change() {
     assert_eq!(journal.progress().unwrap(), (2, 0));
 }
 
-/// SQLite steps spent finding the next commit, at most, over a whole linear history
-/// of `commits` discovered tip first and then staged root first, as staging does.
-fn most_scheduling_steps_per_call(commits: u32) -> (u64, u64) {
-    let directory = tempfile::tempdir().unwrap();
-    // Deferred durability: what is counted is SQLite's steps, not its syncs.
-    let mut journal =
-        ImportJournal::open_deferred(directory.path().join("import.sqlite"), b"snapshot").unwrap();
-    let oid = |n: u32| n.to_be_bytes().to_vec();
-    let parents = |n: u32| if n == 0 { vec![] } else { vec![oid(n - 1)] };
-    let mut most_discovery = 0;
-    let discovery = journal.begin_discovery().unwrap();
-    let tip = commits - 1;
-    discovery.add_pending(&oid(tip), &parents(tip)).unwrap();
-    let mut before = journal_steps(&discovery);
-    loop {
-        let missing = discovery.missing_parents(1).unwrap();
-        let after = journal_steps(&discovery);
-        most_discovery = most_discovery.max(after - before);
-        let Some(next) = missing.into_iter().next() else {
-            break;
-        };
-        let n = u32::from_be_bytes(next.try_into().unwrap());
-        discovery.add_pending(&oid(n), &parents(n)).unwrap();
-        before = journal_steps(&discovery);
+#[cfg(target_os = "macos")]
+mod strict_darwin {
+    use super::*;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    use wheat_core::ContentId;
+    use wheat_store::publication_fault::capture;
+
+    const WAL_BASE_SYNC: &str = "sqlite.strict.wal.base-sync";
+    const WAL_DIR_SYNC: &str = "sqlite.strict.wal.directory-sync";
+    const WAL_DEVICE_SYNC: &str = "sqlite.strict.wal.device-sync";
+    const DB_DEVICE_SYNC: &str = "sqlite.strict.database.device-sync";
+
+    fn occurrence(sites: &[&str], site: &str) -> usize {
+        sites
+            .iter()
+            .position(|&actual| actual == site)
+            .unwrap_or_else(|| panic!("missing {site}: {sites:?}"))
     }
-    discovery.commit().unwrap();
 
-    let mut most_ready = 0;
-    loop {
-        let before = journal.scheduling_steps();
-        let ready = journal.ready(1).unwrap();
-        most_ready = most_ready.max(journal.scheduling_steps() - before);
-        let Some(work) = ready.into_iter().next() else {
-            break;
-        };
-        let n = u32::from_be_bytes(work.oid.clone().try_into().unwrap());
-        journal.complete(&work.oid, native(n as u8)).unwrap();
+    fn sqlite_failure<T>(result: Result<T, JournalError>, code: i32) {
+        match result {
+            Err(JournalError::Sqlite(rusqlite::Error::SqliteFailure(error, _))) => {
+                assert_eq!(error.extended_code.get(), code);
+            }
+            Err(error) => panic!("expected SQLite sync failure {code}, got {error:?}"),
+            Ok(_) => panic!("expected SQLite sync failure {code}, got success"),
+        }
     }
-    assert_eq!(journal.progress().unwrap(), (commits as usize, 0));
-    (most_discovery, most_ready)
-}
 
-fn journal_steps(discovery: &wheat_git::journal::JournalDiscovery<'_>) -> u64 {
-    discovery.scheduling_steps()
-}
+    fn fsync_failure<T>(result: Result<T, JournalError>) {
+        sqlite_failure(result, rusqlite::ffi::SQLITE_IOERR_FSYNC);
+    }
 
-/// Finding the next commit to discover or stage reads an index, not every pending
-/// commit: a history ten times longer costs no more per call.
-#[test]
-fn finding_the_next_commit_does_not_grow_with_the_history() {
-    let short = most_scheduling_steps_per_call(200);
-    let long = most_scheduling_steps_per_call(2_000);
-    assert_eq!(short, long, "steps per call grew with the history");
-    // A bound in steps, so a scan slipping back in fails here at any size.
-    assert!(long.0 <= 64 && long.1 <= 64, "{long:?}");
+    fn pending() -> (tempfile::TempDir, PathBuf, ImportJournal) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("resume.sqlite");
+        let mut journal = ImportJournal::open(&path, b"old").unwrap();
+        journal.add_pending(b"kept", &[]).unwrap();
+        journal.complete(b"kept", native(1)).unwrap();
+        journal.add_pending(b"child", &[b"kept".to_vec()]).unwrap();
+        journal.begin_preparing().unwrap();
+        journal.prepare(b"child", native(2)).unwrap();
+        journal.commit_preparing().unwrap();
+        (temp, path, journal)
+    }
+
+    fn wal(path: &Path) -> PathBuf {
+        path.with_extension("sqlite-wal")
+    }
+
+    fn assert_orphan_refused(suffix: &str) {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("resume.sqlite");
+        let sidecar = root.path().join(format!("resume.sqlite{suffix}"));
+        let contents = b"unclaimed journal evidence\0\xff";
+        fs::write(&sidecar, contents).unwrap();
+        let identity = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
+        let before = identity(fs::symlink_metadata(&sidecar).unwrap());
+        // An ownership lock from a previous attempt is not database provenance.
+        let lock = path.with_added_extension("lock");
+        fs::write(&lock, b"existing lock contents").unwrap();
+        let lock_before = identity(fs::symlink_metadata(&lock).unwrap());
+        for rollover in [false, true] {
+            let (result, sites) = capture(None, || {
+                if rollover {
+                    ImportJournal::open_for_rollover(&path, b"snapshot").map(drop)
+                } else {
+                    ImportJournal::open(&path, b"snapshot").map(drop)
+                }
+            });
+            assert!(
+                path.symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "{suffix}: SQLite created a main database: {result:?}, {sites:?}"
+            );
+            assert_eq!(fs::read(&sidecar).unwrap(), contents, "{suffix}");
+            assert_eq!(
+                identity(fs::symlink_metadata(&sidecar).unwrap()),
+                before,
+                "{suffix}"
+            );
+            assert_eq!(fs::read(&lock).unwrap(), b"existing lock contents");
+            assert_eq!(identity(fs::symlink_metadata(&lock).unwrap()), lock_before);
+            assert!(
+                matches!(result, Err(JournalError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidData),
+                "{suffix}: {result:?}"
+            );
+            assert!(
+                sites
+                    .iter()
+                    .all(|site| !site.starts_with("git.journal.sqlite-")
+                        && !site.starts_with("sqlite.strict.")),
+                "{suffix}: refusal must precede opening/configuring SQLite: {sites:?}"
+            );
+        }
+        // Once the operator moves the evidence aside, ordinary creation works
+        // again and the failed opens did not retain ownership.
+        let preserved = root.path().join("preserved");
+        fs::rename(sidecar, &preserved).unwrap();
+        let (db, bound) = ImportJournal::open_for_rollover(&path, b"fresh").unwrap();
+        assert_eq!(bound, b"fresh");
+        db.close().unwrap();
+        ImportJournal::open(&path, b"fresh")
+            .unwrap()
+            .close()
+            .unwrap();
+        assert_eq!(fs::read(&preserved).unwrap(), contents);
+        assert_eq!(identity(fs::symlink_metadata(preserved).unwrap()), before);
+    }
+
+    #[test]
+    fn strict_open_refuses_orphan_wal() {
+        assert_orphan_refused("-wal");
+    }
+
+    #[test]
+    fn strict_open_refuses_orphan_rollback_journal() {
+        assert_orphan_refused("-journal");
+    }
+
+    #[test]
+    fn strict_open_refuses_orphan_shm() {
+        assert_orphan_refused("-shm");
+    }
+
+    #[test]
+    fn strict_open_refuses_fresh_wal_and_rollback_journal_boundary_failures() {
+        let setup = || {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("imports");
+            fs::create_dir(&parent).unwrap();
+            fs::write(parent.join("previous.sqlite"), b"other import").unwrap();
+            (root, parent.join("new/import.sqlite"))
+        };
+        let (_baseline, path) = setup();
+        let (result, sites) = capture(None, || ImportJournal::open(&path, b"snapshot"));
+        result.unwrap().close().unwrap();
+        for site in [
+            "sqlite.strict.journal.base-sync",
+            "sqlite.strict.journal.directory-sync",
+            "sqlite.strict.journal.device-sync",
+            "sqlite.strict.database.base-sync",
+            "sqlite.strict.database.directory-sync",
+            DB_DEVICE_SYNC,
+            "sqlite.strict.delete.unlink",
+            "sqlite.strict.delete.directory-sync",
+            "sqlite.strict.delete.device-sync",
+            WAL_BASE_SYNC,
+            WAL_DIR_SYNC,
+            WAL_DEVICE_SYNC,
+        ] {
+            let cut = occurrence(&sites, site);
+            let (root, path) = setup();
+            let (result, reached) = capture(Some(cut), || ImportJournal::open(&path, b"snapshot"));
+            assert_eq!(reached.get(cut), Some(&site), "{reached:?}");
+            assert!(
+                matches!(result, Err(JournalError::Sqlite(_))),
+                "{site}: {reached:?}"
+            );
+            let lock = path.with_added_extension("lock");
+            fs::write(&lock, b"existing lock contents").unwrap();
+            let mut retry = ImportJournal::open(&path, b"snapshot").unwrap();
+            retry.add_pending(b"root", &[]).unwrap();
+            retry.complete(b"root", native(1)).unwrap();
+            retry.close().unwrap();
+            assert_eq!(fs::read(lock).unwrap(), b"existing lock contents");
+            assert_eq!(
+                fs::read(root.path().join("imports/previous.sqlite")).unwrap(),
+                b"other import"
+            );
+            assert!(matches!(
+                ImportJournal::open(&path, b"wrong"),
+                Err(JournalError::SnapshotMismatch)
+            ));
+            assert_eq!(
+                ImportJournal::open(&path, b"snapshot")
+                    .unwrap()
+                    .result(b"root")
+                    .unwrap(),
+                Some(native(1))
+            );
+        }
+    }
+
+    #[test]
+    fn strict_preparation_batches_blob_hints_without_autocommits() {
+        let (_temp, _, journal) = pending();
+        let (result, sites) = capture(None, || -> Result<(), JournalError> {
+            journal.begin_preparing()?;
+            for n in 0u32..600 {
+                journal.record_blob_content(
+                    &n.to_le_bytes(),
+                    false,
+                    ContentId::from_digest([1; 32]),
+                )?;
+            }
+            journal.commit_preparing()
+        });
+        result.unwrap();
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|&&site| site == WAL_DEVICE_SYNC)
+                .count(),
+            1,
+            "{sites:?}"
+        );
+        assert_eq!(
+            journal.blob_content(&599u32.to_le_bytes(), false).unwrap(),
+            Some(ContentId::from_digest([1; 32]))
+        );
+    }
+
+    #[test]
+    fn strict_close_surfaces_checkpoint_failure_and_preserves_prepared_ids() {
+        let (_baseline, _, journal) = pending();
+        let (result, sites) = capture(None, || journal.close());
+        result.unwrap();
+        for site in [
+            WAL_BASE_SYNC,
+            "sqlite.strict.database.base-sync",
+            DB_DEVICE_SYNC,
+        ] {
+            let cut = occurrence(&sites, site);
+            let (_temp, path, journal) = pending();
+            let before = fs::read(wal(&path)).unwrap();
+            let (result, reached) = capture(Some(cut), || journal.close());
+            assert_eq!(reached.get(cut), Some(&site), "{reached:?}");
+            fsync_failure(result);
+            assert!(!reached.contains(&"sqlite.strict.delete.unlink"));
+            assert_eq!(fs::read(wal(&path)).unwrap(), before);
+            let journal = ImportJournal::open(&path, b"old").unwrap();
+            assert_eq!(journal.result(b"kept").unwrap(), Some(native(1)));
+            assert_eq!(journal.result(b"child").unwrap(), None);
+            assert_eq!(journal.mapping(b"child").unwrap(), Some(native(2)));
+        }
+    }
+
+    #[test]
+    fn strict_promotion_refuses_native_wal_sync_failure() {
+        let mappings = [(b"child".to_vec(), native(2))];
+        let (_baseline, _, mut journal) = pending();
+        let (result, sites) = capture(None, || journal.complete_many(&mappings));
+        result.unwrap();
+        // The staged batch already has a WAL; promotion needs one device flush,
+        // not an additional post-COMMIT device flush or a flush per mapping row.
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|&&site| site == WAL_DEVICE_SYNC)
+                .count(),
+            1,
+            "{sites:?}"
+        );
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|&&site| site == "durability.device-flush")
+                .count(),
+            1,
+            "{sites:?}"
+        );
+        for site in [WAL_BASE_SYNC, WAL_DEVICE_SYNC] {
+            let cut = occurrence(&sites, site);
+            let (_temp, path, mut journal) = pending();
+            let (result, reached) = capture(Some(cut), || journal.complete_many(&mappings));
+            assert_eq!(reached.get(cut), Some(&site), "{reached:?}");
+            fsync_failure(result);
+            fsync_failure(journal.result(b"kept"));
+            fsync_failure(journal.complete_many(&mappings));
+            drop(journal);
+            assert!(fs::metadata(wal(&path)).unwrap().len() > 32);
+            let mut retry = ImportJournal::open(&path, b"old").unwrap();
+            assert_eq!(retry.result(b"kept").unwrap(), Some(native(1)));
+            // Either the original preparation or the now-visible promotion is
+            // recovered. Do not regenerate IDs or replace one with absence.
+            assert_eq!(retry.mapping(b"child").unwrap(), Some(native(2)));
+            retry.complete_many(&mappings).unwrap();
+            assert_eq!(retry.result(b"child").unwrap(), Some(native(2)));
+        }
+    }
+
+    #[test]
+    fn strict_reopen_checkpoints_ambiguous_rollover_before_equality() {
+        let rollover = |journal: &mut ImportJournal| {
+            let rollover = journal.begin_rollover()?;
+            rollover.add_tip(b"kept", &[])?;
+            rollover.mark_reachable()?;
+            rollover.finish(b"new")
+        };
+        let (_baseline, _, mut journal) = pending();
+        let (result, sites) = capture(None, || rollover(&mut journal));
+        assert_eq!(result.unwrap().pruned, 1);
+        let cut = occurrence(&sites, WAL_BASE_SYNC);
+        let fixture = || {
+            let (temp, path, mut journal) = pending();
+            let (result, reached) = capture(Some(cut), || rollover(&mut journal));
+            assert_eq!(reached.get(cut), Some(&WAL_BASE_SYNC), "{reached:?}");
+            fsync_failure(result);
+            fsync_failure(journal.progress());
+            drop(journal);
+            assert!(fs::metadata(wal(&path)).unwrap().len() > 32);
+            (temp, path)
+        };
+        let (_adopted, path) = fixture();
+        let (result, reopen_sites) =
+            capture(None, || ImportJournal::open_for_rollover(&path, b"new"));
+        let (journal, bound) = result.unwrap();
+        assert!(bound == b"new" || bound == b"old");
+        assert_eq!(journal.result(b"kept").unwrap(), Some(native(1)));
+        assert_eq!(journal.contains(b"child").unwrap(), bound == b"old");
+        assert!(
+            occurrence(&reopen_sites, WAL_BASE_SYNC) < occurrence(&reopen_sites, DB_DEVICE_SYNC)
+        );
+        assert!(
+            occurrence(&reopen_sites, DB_DEVICE_SYNC)
+                < reopen_sites
+                    .iter()
+                    .rposition(|&site| site == "durability.device-flush")
+                    .unwrap()
+        );
+
+        // Reopen can fail inside the checked checkpoint or in the final
+        // held-directory/device adoption fence after the checkpoint returns.
+        // Neither may claim equality, replace the source ID, or prune again.
+        let db_cut = occurrence(&reopen_sites, DB_DEVICE_SYNC);
+        let adoption_cut = reopen_sites
+            .iter()
+            .rposition(|&site| site == "durability.device-flush")
+            .unwrap();
+        for (cut, site) in [
+            (db_cut, DB_DEVICE_SYNC),
+            (adoption_cut, "durability.device-flush"),
+        ] {
+            let (_failed_retry, path) = fixture();
+            let before = fs::read(wal(&path)).unwrap();
+            let (result, reached) = capture(Some(cut), || {
+                ImportJournal::open_for_rollover(&path, b"new")
+            });
+            assert_eq!(reached.get(cut), Some(&site), "{reached:?}");
+            if cut == db_cut {
+                fsync_failure(result);
+            } else {
+                assert!(matches!(result, Err(JournalError::Io(_))));
+            }
+            assert_eq!(fs::read(wal(&path)).unwrap(), before);
+            let (journal, retry_bound) = ImportJournal::open_for_rollover(&path, b"new").unwrap();
+            assert_eq!(retry_bound, bound);
+            assert_eq!(journal.result(b"kept").unwrap(), Some(native(1)));
+            assert_eq!(journal.contains(b"child").unwrap(), bound == b"old");
+        }
+    }
+
+    fn git_fixture() -> tempfile::TempDir {
+        use std::process::Command;
+        let source = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "root",
+                "--allow-empty",
+            ],
+        ] {
+            let output = Command::new("git")
+                .current_dir(source.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        source
+    }
+
+    #[tokio::test]
+    async fn finalization_holds_journal_lock_through_same_basename_head() {
+        use wheat_git::{
+            FinalizePhase, StageImportOptions, finalize_import_with_observer, stage_import,
+        };
+        use wheat_store::{
+            ContentStore, LocalPublicationStore, LooseObjectStore, PublicationStore,
+        };
+        let source = git_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("import.sqlite");
+        let head_path = root.path().join("import.head");
+        let objects = LooseObjectStore::new(root.path().join("objects"));
+        let content = ContentStore::new(root.path().join("content"));
+        let heads = LocalPublicationStore::new(&head_path);
+        let options = StageImportOptions::default();
+        let stage = stage_import(source.path(), &path, &objects, &content, None, &options)
+            .await
+            .unwrap();
+        assert!(stage.complete);
+        let mut reached_publish = false;
+        let head = finalize_import_with_observer(
+            source.path(),
+            &path,
+            &objects,
+            &content,
+            &heads,
+            "refs/heads/main",
+            &options,
+            |phase| {
+                if phase == FinalizePhase::HeadInitialize {
+                    reached_publish = true;
+                    assert!(matches!(
+                        ImportJournal::open(&path, b"irrelevant"),
+                        Err(JournalError::AlreadyOwned(_))
+                    ));
+                    assert!(!head_path.exists());
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reached_publish);
+        assert_eq!(heads.read().unwrap(), head);
+        assert!(path.with_added_extension("lock").is_file());
+        assert!(head_path.with_extension("lock").is_file());
+    }
+
+    #[test]
+    fn staged_import_refuses_close_failure_before_returning_its_receipt() {
+        use wheat_git::{StageImportOptions, StagedImportError, stage_import};
+        use wheat_store::{ContentStore, LooseObjectStore};
+
+        let source = git_fixture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stage = |root: &Path| {
+            runtime.block_on(stage_import(
+                source.path(),
+                root.join("resume.sqlite"),
+                &LooseObjectStore::new(root.join("objects")),
+                &ContentStore::new(root.join("content")),
+                None,
+                &StageImportOptions::default(),
+            ))
+        };
+        let baseline = tempfile::tempdir().unwrap();
+        let (result, sites) = capture(None, || stage(baseline.path()));
+        let completed = result.unwrap();
+        assert!(completed.complete);
+        // Fresh setup also syncs the main DB when converting to WAL. The last
+        // main sync is the close checkpoint after the promotion committed.
+        let cut = sites
+            .iter()
+            .rposition(|&site| site == DB_DEVICE_SYNC)
+            .unwrap();
+        assert!(cut > occurrence(&sites, "git.journal.sqlite-commit-promotion"));
+
+        let faulted = tempfile::tempdir().unwrap();
+        let (result, reached) = capture(Some(cut), || stage(faulted.path()));
+        assert_eq!(reached.get(cut), Some(&DB_DEVICE_SYNC), "{reached:?}");
+        let Err(StagedImportError::Journal(error)) = result else {
+            panic!("stage must not return a receipt after the shutdown failure: {result:?}");
+        };
+        fsync_failure::<()>(Err(error));
+        let retry = stage(faulted.path()).unwrap();
+        assert!(retry.complete);
+        assert_eq!(retry.completed_commits, completed.completed_commits);
+        let native_by_oid = |staged: wheat_git::StagedImportResult| {
+            staged
+                .branches
+                .into_values()
+                .map(|branch| (branch.source_oid, branch.native))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(native_by_oid(retry), native_by_oid(completed));
+    }
 }

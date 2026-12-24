@@ -190,7 +190,11 @@ impl<'a, O: ImmutableObjectStore> RepositoryBrowser<'a, O> {
         else {
             return Ok(None);
         };
-        let size = self.reader.content.logical_length(value.content)?;
+        let size = self
+            .reader
+            .content
+            .observe()
+            .logical_length(value.content)?;
         let bytes = if usize::try_from(size).is_ok_and(|size| size <= max_bytes) {
             Some(self.reader.content.get_bounded(value.content, max_bytes)?)
         } else {

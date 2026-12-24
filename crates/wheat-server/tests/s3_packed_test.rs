@@ -124,11 +124,11 @@ async fn create_repo_incremental(
             .await
             .unwrap();
         let resulting_view = prepared.resulting_view();
-        let publication = prepare_mutation_publication(&batch, content, heads, head, prepared)
+        let publication = prepare_mutation_publication(&batch, content, heads, prepared)
             .await
             .unwrap();
         batch.flush().await.unwrap();
-        finalize_mutation_publication(heads, publication).unwrap();
+        finalize_mutation_publication(publication).await.unwrap();
 
         // Step 2: Add the file edit as a new revision (like `wheat add`)
         let head2 = heads.read().unwrap();
@@ -169,11 +169,11 @@ async fn create_repo_incremental(
             )
             .await
             .unwrap();
-        let publication2 = prepare_mutation_publication(&batch, content, heads, head2, prepared2)
+        let publication2 = prepare_mutation_publication(&batch, content, heads, prepared2)
             .await
             .unwrap();
         batch.flush().await.unwrap();
-        finalize_mutation_publication(heads, publication2).unwrap();
+        finalize_mutation_publication(publication2).await.unwrap();
     }
 
     heads.read().unwrap()

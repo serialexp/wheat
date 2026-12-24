@@ -13,7 +13,7 @@ use wheat_store::{
 #[tokio::test(flavor = "multi_thread")]
 async fn content_reads_beside_a_content_generation_hash_once() {
     let directory = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(directory.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(directory.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let repacked = content.put(&[31; 4096]).unwrap();
@@ -39,7 +39,7 @@ async fn content_reads_beside_a_content_generation_hash_once() {
 #[tokio::test]
 async fn whole_repository_repack_preserves_content_reopens_and_then_is_true_noop() {
     let directory = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(directory.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(directory.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let retained = content.put(b"retained content").unwrap();
@@ -95,7 +95,7 @@ async fn whole_repository_repack_preserves_content_reopens_and_then_is_true_noop
 async fn repack_retires_manifest_covered_loose_content_but_preserves_later_fallbacks() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let covered_bytes = vec![b'a'; 256 * 1024];
@@ -139,7 +139,7 @@ async fn repack_retires_manifest_covered_loose_content_but_preserves_later_fallb
 async fn same_length_corrupt_generation_never_deletes_loose_fallback() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let id = content.put(&vec![b'x'; 256 * 1024]).unwrap();
@@ -176,7 +176,7 @@ async fn same_length_corrupt_generation_never_deletes_loose_fallback() {
 async fn an_unchanged_content_generation_is_read_whole_once() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let id = content.put(&vec![b'x'; 256 * 1024]).unwrap();
@@ -195,20 +195,35 @@ async fn an_unchanged_content_generation_is_read_whole_once() {
     // A file changed in the last two seconds could change again without its
     // modification time moving, so the files must be older to be recorded.
     let checked = storage.join("content-generations/checked");
-    assert!(!checked.exists());
+    // A repack that takes longer than those two seconds records them itself.
+    if checked.exists() {
+        fs::remove_file(&checked).unwrap();
+    }
     let generation = storage.join("content-generations/0");
-    let set_modified = |path: &std::path::Path, ago: u64| {
+    let set_modified = |path: &std::path::Path, time: SystemTime| {
         File::options()
             .write(true)
             .open(path)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(ago))
+            .set_modified(time)
             .unwrap();
     };
-    let an_hour = 3600;
-    for entry in fs::read_dir(&generation).unwrap() {
-        set_modified(&entry.unwrap().path(), an_hour);
-    }
+    let set_all_modified = |time: SystemTime| {
+        for entry in fs::read_dir(&generation).unwrap() {
+            set_modified(&entry.unwrap().path(), time);
+        }
+    };
+    let an_hour = Duration::from_secs(3600);
+    // Ahead of the clock, so they are too new however slowly the test runs.
+    set_all_modified(SystemTime::now() + an_hour);
+    drop(PackedObjectStore::open(&storage).unwrap());
+    assert!(!checked.exists());
+    // Written just now, they are recorded only once two seconds have passed.
+    let just_now = SystemTime::now();
+    set_all_modified(just_now);
+    drop(PackedObjectStore::open(&storage).unwrap());
+    assert!(!checked.exists() || just_now.elapsed().unwrap() >= Duration::from_secs(2));
+    set_all_modified(SystemTime::now() - an_hour);
     drop(PackedObjectStore::open(&storage).unwrap());
     assert!(checked.is_file());
 
@@ -231,7 +246,7 @@ async fn an_unchanged_content_generation_is_read_whole_once() {
     drop(reopened);
 
     // With its stamp changed, the open reads the generation again.
-    set_modified(&pack, 60);
+    set_modified(&pack, SystemTime::now() - Duration::from_secs(60));
     assert!(PackedObjectStore::open(&storage).is_err());
 }
 
@@ -239,7 +254,7 @@ async fn an_unchanged_content_generation_is_read_whole_once() {
 async fn generation_only_content_survives_a_second_repack() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let id = content
@@ -308,7 +323,7 @@ fn file_inventory(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8
 async fn planning_is_read_only_for_all_physical_authority_and_files() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     content
@@ -333,7 +348,7 @@ async fn planning_is_read_only_for_all_physical_authority_and_files() {
 async fn recovery_preserves_unknown_and_malformed_content_generation_debris() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     content.put(b"retained").unwrap();
@@ -402,7 +417,7 @@ fn retire_repacked_content_scales_to_90k_files() {
 #[tokio::test]
 async fn execute_repack_rejects_a_stale_repository_head() {
     let directory = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(directory.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(directory.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let repository = Repository::new(Tree::new());

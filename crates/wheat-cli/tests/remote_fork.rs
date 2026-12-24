@@ -8,8 +8,7 @@ use crate::remote_support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use remote_support::{ok, serve_repos_dir, write_config};
-use wheat_store::RepositoriesDirectory;
+use remote_support::{create_repos_dir, ok, serve_repos_dir, write_config};
 
 /// Clones `url` into workspace `name` under `root`; returns it and its store home.
 fn clone(root: &Path, config: &Path, url: &str, name: &str) -> (PathBuf, PathBuf) {
@@ -52,8 +51,7 @@ fn a_fork_is_served_with_its_parents_history_and_content() {
     let config = root.path().join("config");
     write_config(&config);
     let repos = root.path().join("repos");
-    fs::create_dir(&repos).unwrap();
-    let repositories = RepositoriesDirectory::new(&repos);
+    let repositories = create_repos_dir(&repos).unwrap();
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(repositories.create_empty("team/repo", "main"))

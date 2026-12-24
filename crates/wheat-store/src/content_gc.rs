@@ -14,6 +14,7 @@
 //! began.
 
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,13 +22,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 use wheat_core::{ContentId, RepositoryEnvelopeId, StoreRecordError, decode_content_chunk_part};
 
 use crate::{
     CollectionError, ContentBlobStore, ContentStore, ContentStoreError, ImmutableObjectStore,
-    RecordReferences, RepositoryPublicationError, RepositoryReader,
+    PrivateDirectory, PublicationBarrier, RecordReferences, RepositoryPublicationError,
+    RepositoryReader,
     content_closure::MAX_PART_BYTES,
     radix::{Key as _, Store as RadixStore},
     sets::ContentCollection,
@@ -124,7 +126,10 @@ pub trait ContentInventory: Send + Sync {
 /// A disk-backed set of marked content IDs (SQLite), with the content set nodes
 /// already walked, so heads sharing history are read once.
 pub struct ContentMarks {
+    // Drop SQLite before closing the extra descriptor to its database inode:
+    // closing any fd to this inode can release this process's POSIX locks.
     connection: Connection,
+    storage: MarkFile,
     path: PathBuf,
     finished: bool,
     started: SystemTime,
@@ -140,17 +145,91 @@ impl std::fmt::Debug for ContentMarks {
     }
 }
 
+struct MarkFile {
+    directory: PrivateDirectory,
+    name: std::ffi::OsString,
+    parent: PathBuf,
+    witness: File,
+}
+
+impl MarkFile {
+    fn connect(path: &Path, create: bool) -> Result<(Connection, Self), GcError> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| GcError::File("missing mark filename".into()))?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = std::path::absolute(parent).map_err(mark_io)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let parent = PrivateDirectory::dependency_path(&parent).into_owned();
+        let directory = PrivateDirectory::open(&parent, false).map_err(mark_io)?;
+        let witness = if create {
+            directory.create_read_write(name)
+        } else {
+            directory.write_file(name, false)
+        }
+        .map_err(mark_io)?;
+        directory.verify_path(&parent).map_err(mark_io)?;
+        // The memory journal needs no sidecar. Refuse an unexpected persistent
+        // journal or WAL before letting the stock VFS open this scratch DB.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut sidecar = name.to_os_string();
+            sidecar.push(suffix);
+            if directory.has_private_file(&sidecar).map_err(mark_io)? {
+                return Err(GcError::File(
+                    "unexpected SQLite sidecar for content marks".into(),
+                ));
+            }
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection = Connection::open_with_flags(parent.join(name), flags)?;
+        let storage = Self {
+            directory,
+            parent,
+            name: name.to_os_string(),
+            witness,
+        };
+        storage.verify()?;
+        Ok((connection, storage))
+    }
+
+    fn verify(&self) -> Result<(), GcError> {
+        self.directory.verify_path(&self.parent).map_err(mark_io)?;
+        self.directory
+            .verify_private_file(&self.name, &self.witness)
+            .map_err(mark_io)
+    }
+
+    fn settle(&self, site: &'static str) -> Result<(), GcError> {
+        self.verify()?;
+        #[cfg(not(target_os = "macos"))]
+        self.witness.sync_all().map_err(mark_io)?;
+        let barrier = PublicationBarrier::new(site, &self.witness).map_err(mark_io)?;
+        barrier
+            .sync_private_ancestors(&self.directory)
+            .map_err(mark_io)?;
+        barrier.finish().map_err(mark_io)?.acknowledge();
+        Ok(())
+    }
+}
+
+fn mark_io(error: io::Error) -> GcError {
+    GcError::File(error.to_string())
+}
+
 impl ContentMarks {
     /// A new, empty mark file at `path`, which must not exist, for the collection
     /// that began at `started`: the heads marked into it must be read after then.
     /// The file records it, to the millisecond, so a worker can refuse a file of an
     /// earlier collection ([`Self::started`]).
     pub fn create(path: &Path, started: SystemTime) -> Result<Self, GcError> {
-        if path.exists() {
-            return Err(GcError::File(format!("{} already exists", path.display())));
-        }
         let at_ms = unix_ms(started)?;
-        let connection = Connection::open(path)?;
+        let (connection, storage) = MarkFile::connect(path, true)?;
         // Marks need not survive a crash: a file is used only once finished, and
         // `seal` makes everything durable before it records that.
         connection.pragma_update(None, "journal_mode", "MEMORY")?;
@@ -163,6 +242,7 @@ impl ContentMarks {
         connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
             connection,
+            storage,
             path: path.to_owned(),
             finished: false,
             started: from_unix_ms(at_ms),
@@ -171,9 +251,12 @@ impl ContentMarks {
 
     /// A finished mark file, to sweep against.
     pub fn open(path: &Path) -> Result<Self, GcError> {
-        let (connection, started) = Self::open_finished(path)?;
+        let (connection, storage) = MarkFile::connect(path, false)?;
+        let started = Self::checked_finished(&connection, "main", path)?;
+        storage.settle("store.content-marks.observed")?;
         Ok(Self {
             connection,
+            storage,
             path: path.to_owned(),
             finished: true,
             started,
@@ -186,12 +269,15 @@ impl ContentMarks {
         self.started
     }
 
-    fn open_finished(path: &Path) -> Result<(Connection, SystemTime), GcError> {
-        if !path.is_file() {
-            return Err(GcError::File(format!("{} does not exist", path.display())));
-        }
-        let connection = Connection::open(path)?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    fn checked_finished(
+        connection: &Connection,
+        schema: &str,
+        path: &Path,
+    ) -> Result<SystemTime, GcError> {
+        let version: i64 =
+            connection.query_row(&format!("PRAGMA {schema}.user_version"), [], |row| {
+                row.get(0)
+            })?;
         if version != SCHEMA_VERSION {
             return Err(GcError::File(format!(
                 "{} is not a mark file of this version",
@@ -199,16 +285,23 @@ impl ContentMarks {
             )));
         }
         let finished: Option<i64> = connection
-            .query_row("SELECT marked FROM finished", [], |row| row.get(0))
+            .query_row(
+                &format!("SELECT marked FROM {schema}.finished"),
+                [],
+                |row| row.get(0),
+            )
             .optional()?;
-        if finished.is_none() {
+        if !finished.is_some_and(|count| count >= 0) {
             return Err(GcError::File(format!(
                 "{} was not finished, so it may lack marks",
                 path.display()
             )));
         }
-        let at_ms: i64 = connection.query_row("SELECT at_ms FROM started", [], |row| row.get(0))?;
-        Ok((connection, from_unix_ms(at_ms)))
+        let at_ms: i64 =
+            connection.query_row(&format!("SELECT at_ms FROM {schema}.started"), [], |row| {
+                row.get(0)
+            })?;
+        Ok(from_unix_ms(at_ms))
     }
 
     /// The union of finished mark files at `inputs`, as a new finished file at `path`
@@ -219,23 +312,39 @@ impl ContentMarks {
         for input in inputs {
             // Opened first, so an unfinished or earlier input is refused before it is
             // read.
-            let (_, input_started) = Self::open_finished(input)?;
-            if input_started < marks.started {
+            let observed = Self::open(input)?;
+            if observed.started < marks.started {
                 return Err(GcError::File(format!(
                     "{} was marked for a collection that began before this one",
                     input.display()
                 )));
             }
-            let name = input
+            let input_path = observed.storage.parent.join(&observed.storage.name);
+            let name = input_path
                 .to_str()
                 .ok_or_else(|| GcError::File(format!("{} is not UTF-8", input.display())))?;
+            observed.storage.verify()?;
             marks
                 .connection
                 .execute("ATTACH DATABASE ?1 AS input", params![name])?;
-            let merged = marks.connection.execute(
-                "INSERT OR IGNORE INTO marked (id) SELECT id FROM input.marked",
-                [],
-            );
+            let merged = (|| -> Result<(), GcError> {
+                observed.storage.verify()?;
+                let transaction = marks.connection.transaction()?;
+                // Check the same SQLite snapshot that supplies the rows.
+                if Self::checked_finished(&transaction, "input", input)? != observed.started {
+                    return Err(GcError::File(format!(
+                        "{} changed before merge",
+                        input.display()
+                    )));
+                }
+                transaction.execute(
+                    "INSERT OR IGNORE INTO marked (id) SELECT id FROM input.marked",
+                    [],
+                )?;
+                observed.storage.verify()?;
+                transaction.commit()?;
+                Ok(())
+            })();
             marks.connection.execute("DETACH DATABASE input", [])?;
             merged?;
         }
@@ -341,15 +450,15 @@ impl ContentMarks {
     /// marks are synced first, so a crash can leave a finished row only over them.
     fn seal(&mut self) -> Result<(), GcError> {
         self.connection.cache_flush()?;
-        std::fs::File::open(&self.path)
-            .and_then(|file| file.sync_all())
-            .map_err(|e| GcError::File(format!("syncing {}: {e}", self.path.display())))?;
+        crate::Durability::Durable
+            .sync_acknowledged_file("store.content-marks.payload", &self.storage.witness)
+            .map_err(mark_io)?;
         self.connection.pragma_update(None, "synchronous", "FULL")?;
         self.connection.execute(
             "INSERT INTO finished (one, marked) SELECT 1, count(*) FROM marked",
             [],
         )?;
-        Ok(())
+        self.storage.settle("store.content-marks.finish")
     }
 
     /// How many IDs are marked.
@@ -592,4 +701,34 @@ fn unix_ms(time: SystemTime) -> Result<i64, GcError> {
 
 fn from_unix_ms(at_ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(at_ms.unsigned_abs())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_do_not_acknowledge_or_adopt_a_visible_terminal_row_before_its_barrier() {
+        use crate::publication_fault::capture;
+
+        let started = || UNIX_EPOCH + Duration::from_secs(17);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("marks");
+        let recording = ContentMarks::create(&path, started()).unwrap();
+        let (finished, sites) = capture(None, || recording.finish());
+        finished.unwrap();
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+
+        let interrupted = root.path().join("interrupted");
+        let recording = ContentMarks::create(&interrupted, started()).unwrap();
+        let (failed, _) = capture(Some(sites.len() - 1), || recording.finish());
+        assert!(failed.is_err());
+        let (opened, replay_sites) = capture(None, || ContentMarks::open(&interrupted));
+        assert_eq!(opened.unwrap().started(), started());
+        assert_eq!(replay_sites.last(), Some(&"durability.device-flush"));
+        let (refused, _) = capture(Some(replay_sites.len() - 1), || {
+            ContentMarks::open(&interrupted)
+        });
+        assert!(refused.is_err());
+    }
 }

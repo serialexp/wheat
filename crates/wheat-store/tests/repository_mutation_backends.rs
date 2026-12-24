@@ -124,13 +124,10 @@ where
         let publisher = RepositoryPublisher::new(&objects, &content, &heads);
         let closure = publisher.prepare(&repository).await.unwrap();
         let envelope = publisher
-            .prepare_envelope(closure.state.id, &labels)
+            .stage_envelope(closure.state.id, &labels)
             .await
             .unwrap();
-        head = publisher
-            .initialize_prepared_envelope(envelope)
-            .await
-            .unwrap();
+        head = publisher.initialize_envelope(envelope).await.unwrap();
     }
 
     let mut states = Vec::new();
@@ -351,6 +348,10 @@ async fn loose_and_packed_mutation_lifecycles_are_identical_and_atomic() {
     .await;
 
     let packed_root = packed.path().join("store");
+    PackedObjectStore::create(&packed_root)
+        .unwrap()
+        .close()
+        .unwrap();
     let packed_trace = lifecycle(
         || {
             let objects = PackedObjectStore::open(&packed_root).unwrap();

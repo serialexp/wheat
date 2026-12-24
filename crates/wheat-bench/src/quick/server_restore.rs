@@ -74,7 +74,7 @@ async fn measure(
     step: &str,
     recorder: &mut Recorder,
 ) -> Result<()> {
-    let source = Scratch::open(&root.join("source"))?;
+    let source = Scratch::create(&root.join("source"))?;
     build(&source, files, changes).await?;
     let snapshot = export_snapshot(
         &source.objects,
@@ -97,7 +97,7 @@ async fn measure(
         "count",
     );
 
-    let target = Scratch::open(&root.join("target"))?;
+    let target = Scratch::create(&root.join("target"))?;
     target.initialize().await?;
     let counting = Arc::new(Counting::new(target.objects.clone()));
     let entry = Arc::new(RepositoryEntry::in_network(

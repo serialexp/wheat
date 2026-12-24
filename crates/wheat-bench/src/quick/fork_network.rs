@@ -33,7 +33,7 @@ const LARGEST: usize = 10_000;
 const FORK_BUDGET_SECONDS: f64 = 0.05;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let checkpoints = context.scale.pick(vec![1_000, LARGEST], vec![20, 60]);
+    let checkpoints = context.scale.pick(vec![1_000, LARGEST], vec![10, 30]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
     recorder.parameter("forks", FORKS);
@@ -62,7 +62,7 @@ async fn measure_forks(root: &Path, checkpoints: &[usize], recorder: &mut Record
     let mut effective = base;
     let mut built = 0;
     for &changes in checkpoints {
-        let objects = PackedObjectStore::open_deferred(network.storage())?;
+        let objects = PackedObjectStore::open(network.storage())?;
         let scratch = Scratch {
             content: objects.content_store(),
             objects,
@@ -85,7 +85,7 @@ async fn measure_forks(root: &Path, checkpoints: &[usize], recorder: &mut Record
             .await?;
         }
         built = changes;
-        // Closing a deferred store publishes what it wrote ahead into its segments.
+        // Close the store before measuring what the network holds.
         let Scratch {
             objects, content, ..
         } = scratch;

@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -44,8 +44,12 @@ use crate::{
     RepositoryPublicationError, RepositoryReader,
     directory_fs::Directory,
     durability::{MAX_STAGE_DIRECTORY_DEPTH, check_stage_depth},
-    packed::files::{StoreFile, classify},
+    packed::{
+        bundle_source::BundleSource,
+        files::{StoreFile, classify},
+    },
     repositories_directory::{HEAD_FILE, HEADS},
+    repository_directory::{CopiedStorageHandles, OwnedCopyStorage},
 };
 
 pub(crate) const MANIFEST: &str = "bundle.manifest";
@@ -127,25 +131,28 @@ impl RepositoriesDirectory {
         destination: impl Into<PathBuf>,
     ) -> Result<StructureExport, BundleError> {
         let directory = self.network(network);
-        if !directory.root().is_dir() {
-            return Err(BundleError::Missing(network));
-        }
+        let source = match Directory::open(directory.root()) {
+            Ok(source) => source,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(BundleError::Missing(network));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let pending = RepositoryDirectory::new(destination).begin_create()?;
-        let structure = create_child(pending.stage_handle(), STRUCTURE)?;
-        let storage = create_child(&structure, STORAGE)?;
+        let copied = CopiedStorageHandles::create_export(&pending)?;
+        let structure = copied.export_root();
+        let storage = copied.storage();
         let repositories = directory.repositories()?;
         let mut files = Vec::new();
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
-        let mut parents = PayloadParents::new(&structure, 1).with_storage(&storage);
+        let mut parents = PayloadParents::new(structure, 1).with_storage(storage);
+        let mut sources = PayloadParents::new(&source, 0).with_prefix_limit(4);
         for file in directory.files()? {
             let (parent, leaf) = parents.enter(&file.path, true)?;
-            let digest = copy_hashed(
-                &directory.root().join(&file.path),
-                file.len,
-                parent,
-                leaf,
-                &mut buffer,
-            )?;
+            let (source_parent, source_leaf) = sources.enter(&file.path, false)?;
+            let opened = source_parent.read_file(source_leaf)?;
+            let digest =
+                copy_opened_hashed(opened, &file.path, file.len, parent, leaf, &mut buffer)?;
             files.push(BundleFileRecord {
                 path: portable(&file.path)?,
                 length: file.len,
@@ -155,8 +162,7 @@ impl RepositoriesDirectory {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(StructureExport {
             pending,
-            structure,
-            storage,
+            copied,
             network,
             repositories,
             files,
@@ -169,8 +175,7 @@ impl RepositoriesDirectory {
 #[derive(Debug)]
 pub struct StructureExport {
     pending: PendingRepository,
-    structure: Directory,
-    storage: Directory,
+    copied: CopiedStorageHandles,
     network: Uuid,
     repositories: Vec<Uuid>,
     files: Vec<BundleFileRecord>,
@@ -209,24 +214,31 @@ impl StructureExport {
         );
         let Self {
             mut pending,
-            structure,
-            storage,
+            copied,
             network,
             repositories,
             files,
         } = self;
         let stage = pending.verified_directory()?.root();
         let stage_handle = pending.stage_handle();
-        verify_child(stage_handle, STRUCTURE, &structure)?;
-        verify_child(&structure, STORAGE, &storage)?;
+        let copied = copied.bind(&pending)?;
+        let structure = copied.root();
+        let storage = copied.storage();
+        PackedObjectStore::reconstruct_staged_locator(
+            &copied,
+            files.iter().filter_map(|file| {
+                Path::new(&file.path)
+                    .strip_prefix(STORAGE)
+                    .ok()
+                    .map(|relative| (relative, file.length, file.digest))
+            }),
+        )?;
         let list = create_child(stage_handle, CONTENT_LIST)?;
         let target = create_child(stage_handle, CONTENT)?;
-        let storage_path = stage.join(STRUCTURE).join(STORAGE);
         let content_path = stage.join(CONTENT);
         let listing = copy_content(
-            &storage_path,
+            &copied,
             &content_path,
-            &structure,
             &list,
             &repositories,
             content,
@@ -235,17 +247,16 @@ impl StructureExport {
         .await?;
 
         pending.verified_directory()?;
-        verify_child(stage_handle, STRUCTURE, &structure)?;
-        verify_child(&structure, STORAGE, &storage)?;
+        copied.verify()?;
         verify_child(stage_handle, CONTENT, &target)?;
-        validate(&storage_path, &content_path, &listing.states).await?;
+        validate(&copied, &target, content_path, &listing.states).await?;
 
         // Opening the stores left files only a running store needs; they are not part
         // of the bundle, and what was listed must still be what is there.
-        remove_skipped(&storage, 2)?;
+        remove_skipped(storage, 2)?;
         remove_skipped(&target, 1)?;
         let mut buffer = vec![0; COPY_BUFFER_BYTES];
-        let mut parents = PayloadParents::new(&structure, 1).with_storage(&storage);
+        let mut parents = PayloadParents::new(structure, 1).with_storage(storage);
         for file in &files {
             let (parent, leaf) = parents.enter(Path::new(&file.path), false)?;
             if hash_file(parent.read_file(leaf)?, &mut buffer)? != (file.length, file.digest) {
@@ -262,14 +273,15 @@ impl StructureExport {
             content_chunks: listing.chunks,
         };
         pending.verified_directory()?;
-        verify_child(stage_handle, STRUCTURE, &structure)?;
-        verify_child(&structure, STORAGE, &storage)?;
+        copied.verify()?;
         verify_child(stage_handle, CONTENT, &target)?;
         verify_child(stage_handle, CONTENT_LIST, &list)?;
         let encoded = encode_bundle_manifest(&manifest)?;
         check_bundle_record_size(encoded.len(), MAX_MANIFEST_BYTES)?;
         write_new(stage_handle, OsStr::new(MANIFEST), &encoded)?;
         pending.sync_stage()?;
+        copied.verify()?;
+        drop(copied);
         pending.install()?;
         pending.sync_parent()?;
         Ok(manifest)
@@ -288,33 +300,25 @@ struct Listing {
 /// state lists in `required_content`, once, in ID order.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn copy_content(
-    storage_path: &Path,
+    copied: &OwnedCopyStorage<'_>,
     content_path: &Path,
-    structure: &Directory,
     list: &Directory,
     repositories: &[Uuid],
     source: &ContentStore,
     limits: ExportLimits,
 ) -> Result<Listing, BundleError> {
-    let pool = PackedObjectStore::open(storage_path)?;
-    let bundle = PackedObjectStore::open_deferred(content_path)?;
-    let pool_content = pool.content_store();
-    let reader = RepositoryReader::new(&pool, &pool_content);
-    let mut states = BTreeSet::new();
-    let mut roots = BTreeSet::new();
-    if !repositories.is_empty() {
-        let heads = structure.child(OsStr::new(HEADS))?;
-        let mut head_bytes = Vec::new();
-        for repository in repositories {
-            let head = read_stage_head(&heads, *repository, &mut head_bytes)?;
-            let state = reader.envelope(head.envelope).await?.state;
-            if states.insert(state) {
-                roots.insert(reader.state(state).await?.required_content);
-            }
-        }
-    }
-    let mut merged = Merged::new(&ContentSetStore::new(&pool), &roots).await?;
+    // Keep the structure reader and the deferred content writer disjoint.
+    // The merged ID stream is fixed-width, operation-private scratch, not a
+    // wire or durable record. One fd and bounded buffers replace a live store.
+    let ids = tempfile::tempfile()?;
+    let mut ids = BufWriter::new(ids);
+    let states = list_required_content(copied, repositories, &mut ids).await?;
+    ids.flush()?;
+    let mut ids = ids.into_inner().map_err(|error| error.into_error())?;
+    ids.rewind()?;
+    let mut ids = BufReader::new(ids);
 
+    let bundle = PackedObjectStore::open_deferred(content_path)?;
     let target = bundle.content_store();
     let mut listing = Listing {
         states,
@@ -326,25 +330,26 @@ async fn copy_content(
     let mut chunk = Vec::with_capacity(chunk_entries);
     let mut batch: Vec<VerifiedContent> = Vec::new();
     let mut batch_bytes = 0;
-    while let Some(id) = merged.next().await? {
+    while let Some(id) = read_spooled_content_id(&mut ids)? {
         let missing = |error| match error {
             ContentStoreError::Missing(_) => BundleError::MissingContent(id),
             error => error.into(),
         };
         // A long blob is copied a chunk at a time rather than batched whole.
-        let length = if source.logical_length(id).map_err(missing)? > CHUNKED_CONTENT_THRESHOLD {
-            source.copy_to(id, &target).map_err(missing)?
-        } else {
-            let blob = source.get_verified(id).map_err(missing)?;
-            let length = blob.len();
-            batch_bytes += length;
-            batch.push(blob);
-            if batch_bytes >= limits.batch_bytes || batch.len() >= limits.batch_blobs {
-                put_batch(&target, &mut batch)?;
-                batch_bytes = 0;
-            }
-            length as u64
-        };
+        let length =
+            if source.observe().logical_length(id).map_err(missing)? > CHUNKED_CONTENT_THRESHOLD {
+                source.copy_to(id, &target).map_err(missing)?
+            } else {
+                let blob = source.get_verified(id).map_err(missing)?;
+                let length = blob.len();
+                batch_bytes += length;
+                batch.push(blob);
+                if batch_bytes >= limits.batch_bytes || batch.len() >= limits.batch_blobs {
+                    put_batch(&target, &mut batch)?;
+                    batch_bytes = 0;
+                }
+                length as u64
+            };
         chunk.push(InventoryRecord {
             id: *id.as_bytes(),
             bytes: length,
@@ -364,11 +369,52 @@ async fn copy_content(
             .chunks
             .push(write_chunk(list, listing.chunks.len(), &chunk)?);
     }
-    drop((target, pool_content));
+    drop(target);
     // Closing a deferred store publishes what it wrote ahead into its segments.
     bundle.close()?;
-    pool.close()?;
     Ok(listing)
+}
+
+async fn list_required_content(
+    copied: &OwnedCopyStorage<'_>,
+    repositories: &[Uuid],
+    ids: &mut impl Write,
+) -> Result<BTreeSet<RepositoryStateId>, BundleError> {
+    copied.verify()?;
+    let structure = copied.root();
+    let pool = PackedObjectStore::open(copied.path())?;
+    let pool_content = pool.content_store();
+    let reader = RepositoryReader::new(&pool, &pool_content);
+    let mut states = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    if !repositories.is_empty() {
+        let heads = structure.child(OsStr::new(HEADS))?;
+        let mut head_bytes = Vec::new();
+        for repository in repositories {
+            let head = read_stage_head(&heads, *repository, &mut head_bytes)?;
+            let state = reader.envelope(head.envelope).await?.state;
+            if states.insert(state) {
+                roots.insert(reader.state(state).await?.required_content);
+            }
+        }
+    }
+    let mut merged = Merged::new(&ContentSetStore::new(&pool), &roots).await?;
+    while let Some(id) = merged.next().await? {
+        ids.write_all(id.as_bytes())?;
+    }
+    drop(pool_content);
+    pool.close()?;
+    Ok(states)
+}
+
+/// EOF is valid only between IDs; a short scratch read cannot hide a blob.
+fn read_spooled_content_id(ids: &mut impl Read) -> io::Result<Option<ContentId>> {
+    let mut digest = [0; 32];
+    if ids.read(&mut digest[..1])? == 0 {
+        return Ok(None);
+    }
+    ids.read_exact(&mut digest[1..])?;
+    Ok(Some(ContentId::from_digest(digest)))
 }
 
 pub(crate) fn put_batch(
@@ -397,19 +443,21 @@ fn write_chunk(
 /// Validates each of `states` against the staged structure and the staged content.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn validate(
-    storage_path: &Path,
-    content_path: &Path,
+    copied: &OwnedCopyStorage<'_>,
+    content: &Directory,
+    content_path: PathBuf,
     states: &BTreeSet<RepositoryStateId>,
 ) -> Result<(), BundleError> {
-    let pool = PackedObjectStore::open(storage_path)?;
-    let content = PackedObjectStore::open(content_path)?;
-    let store = content.content_store();
+    // Validate what import will actually read from the finalized content
+    // store, without opening a second locator, writer, or recovery session.
+    let store = BundleSource::open_for_validation(content, content_path)?;
+    copied.verify()?;
+    let pool = PackedObjectStore::open(copied.path())?;
     let reader = RepositoryReader::new(&pool, &store);
     for state in states {
         reader.validate_complete(*state).await?;
     }
     drop(store);
-    content.close()?;
     pool.close()?;
     Ok(())
 }
@@ -598,19 +646,8 @@ fn portable(path: &Path) -> Result<String, BundleError> {
         .map(|parts| parts.join("/"))
 }
 
-/// Copies `len` bytes of `source` to the new file `target`, returning their digest.
+/// Copies exactly `len` bytes from a held source to the new target leaf, returning their digest.
 #[tracing::instrument(level = "debug", skip_all)]
-pub(crate) fn copy_hashed(
-    source: &Path,
-    len: u64,
-    parent: &Directory,
-    leaf: &OsStr,
-    buffer: &mut [u8],
-) -> Result<[u8; 32], BundleError> {
-    let file = File::open(source)?;
-    copy_opened_hashed(file, source, len, parent, leaf, buffer)
-}
-
 pub(crate) fn copy_opened_hashed(
     file: File,
     source: &Path,
@@ -803,6 +840,21 @@ pub(crate) fn remove_skipped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spooled_content_requires_a_complete_id() {
+        let bytes = [7; 33];
+        let mut ids = bytes.as_slice();
+        assert_eq!(
+            read_spooled_content_id(&mut ids).unwrap(),
+            Some(ContentId::from_digest([7; 32]))
+        );
+        assert_eq!(
+            read_spooled_content_id(&mut ids).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(read_spooled_content_id(&mut ids).unwrap(), None);
+    }
 
     #[test]
     fn bounded_cursor_keeps_only_prefix_and_current_parent_and_reuses_siblings() {

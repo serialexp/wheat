@@ -14,7 +14,9 @@ mod content_arrivals;
 mod content_batch;
 mod content_closure;
 mod content_manifest;
+mod content_presence;
 pub use content_batch::ContentWriteBatch;
+pub use content_presence::{ContentObservation, ContentPresenceBatch, ContentPresenceProof};
 mod content_generation;
 pub use content_generation::{
     CONTENT_GENERATION_SHARD_ENTRIES, ContentGenerationEntry, ContentGenerationIndex,
@@ -44,6 +46,8 @@ mod publication_barrier;
 #[doc(hidden)]
 pub mod publication_fault;
 mod publication_record;
+#[cfg(target_os = "macos")]
+pub mod strict_sqlite;
 pub use frontier_index::{FrontierIndex, FrontierIndexError};
 mod conflict_index;
 mod path_history_index;
@@ -83,6 +87,7 @@ pub use state_scan::{
 };
 mod network_bundle;
 mod network_import;
+mod private_stage_head;
 mod publication;
 mod radix;
 mod repositories_directory;
@@ -139,7 +144,9 @@ pub use structure_gc::{
     StoredRecord, StructureCollection, StructureCollectionError, StructureReport, SweepReport,
     ValidatedHeads, analyze_structure, collect_structure, validate_heads,
 };
+mod structural_admission;
 mod structural_delta;
+pub use structural_admission::{StructuralAdmission, StructuralPublicationStore};
 pub use structural_delta::{
     DeltaStep, StructuralDelta, StructuralDeltaError, StructuralDeltaLimits, StructuralDeltaStats,
 };
@@ -153,7 +160,10 @@ pub use batch::BatchObjectStore;
 pub use change_map::{
     ChangeMapCursor, ChangeMapDelta, ChangeMapDeltaLimits, ChangeMapError, ChangeMapStore,
 };
-pub use commit_writer::{CommitWriterError, PersistedCommit, PersistedCommitWriter};
+pub use commit_writer::{
+    CommitContentSource, CommitWriterError, PersistedCommit, PersistedCommitWriter,
+    PrivateStageCommitContent,
+};
 pub use content_map::{
     ContentMapCursor, ContentMapDelta, ContentMapDeltaLimits, ContentMapError, ContentMapStore,
 };
@@ -184,6 +194,7 @@ pub use network_import::{ImportError, ImportLimits, ImportedNetwork};
 pub use object_store_adapter::{
     ObjectStoreAdapter, ObjectStoreAdapterBuildError, S3ObjectStoreConfig,
 };
+pub use private_stage_head::PrivateStageHead;
 pub use provenance::{LaterEdits, PathHistory, PathStep};
 pub use publication::{
     LocalPublicationStore, PUBLISH_RECEIPT_RETENTION_SECONDS, PublicationError, PublicationStore,
@@ -196,6 +207,7 @@ pub use repositories_directory::{
 pub use repository_directory::{
     PendingRepository, RepositoryDirectory, RepositoryDirectoryError, RepositoryFile,
 };
+pub use repository_envelope::PreparedInitialHead;
 pub use repository_mutation::{
     AuthoringSession, CompositionProgress, PROGRESS_EVERY_CHANGES, PROGRESS_INTERVAL,
     PersistedConflictResolution, PersistedRepositoryMutator, PreparedRepositoryMutation,

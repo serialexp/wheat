@@ -14,7 +14,8 @@ use std::{path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
 use wheat_store::{
-    Durability, LocalPublicationStore, PackedObjectStore, PublicationStore, RepositoryDirectory,
+    Durability, LocalPublicationStore, PackedObjectStore, PublicationStore, RepackOptions,
+    RepositoryDirectory,
 };
 
 use super::{CaseContext, CaseOutput, Recorder, history::Scratch, snapshot_export};
@@ -63,7 +64,8 @@ async fn measure_size(
     recorder: &mut Recorder,
 ) -> Result<()> {
     let source = RepositoryDirectory::new(root.join("source"));
-    let objects = PackedObjectStore::open_deferred(source.storage())?;
+    std::fs::create_dir_all(source.root())?;
+    let objects = PackedObjectStore::create(source.storage())?;
     let scratch = Scratch {
         content: objects.content_store(),
         heads: LocalPublicationStore::with_durability(source.head(), Durability::Deferred),
@@ -72,13 +74,25 @@ async fn measure_size(
     let started = Instant::now();
     snapshot_export::build(&scratch, files, changes).await?;
     let head = scratch.heads.read()?;
-    // Closing a deferred store publishes what it wrote ahead into its segments.
+    let built = started.elapsed().as_secs_f64();
+    // A durable store keeps appending to its active segment when it closes. A repack
+    // seals it, so the listing holds the immutable files a repository in service has.
+    let plan = scratch
+        .objects
+        .plan_repack(&scratch.heads, RepackOptions::default())
+        .await?;
+    scratch.objects.execute_repack(&scratch.heads, plan)?;
+    // Close the source store before reopening it for copy.
+    let closing = Instant::now();
     let Scratch {
         objects, content, ..
     } = scratch;
     drop(content);
     objects.close()?;
-    recorder.wall(&format!("{step}.build"), started.elapsed().as_secs_f64());
+    recorder.wall(
+        &format!("{step}.build"),
+        built + closing.elapsed().as_secs_f64(),
+    );
 
     // Open, as a quiesced server holds it.
     let served = source.open_store()?;

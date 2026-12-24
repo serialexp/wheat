@@ -11,12 +11,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, StatementStatus, TransactionBehavior, params,
-};
+use rusqlite::{OptionalExtension, StatementStatus, params};
 use thiserror::Error;
 use wheat_core::{ApplicationId, ChangeId, ContentId, RevisionId, ViewId};
-use wheat_store::{PrivateDirectory, publication_fault};
+use wheat_store::{PrivateDirectory, PublicationBarrier, publication_fault};
+
+mod connection;
+use connection::{JournalConnection, JournalTransaction};
 
 // Version 2 introduces crash-durable prepared mappings; version 3 pins how Git LFS
 // pointers are treated and records each LFS object's expansion; version 4 records
@@ -31,6 +32,20 @@ pub enum JournalError {
     Io(#[from] io::Error),
     #[error("import journal SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("import journal refused WAL mode (SQLite returned {0})")]
+    JournalMode(String),
+    #[error(
+        "import journal requires synchronous={expected}, but SQLite reports synchronous={actual}"
+    )]
+    SynchronousPolicy { expected: i64, actual: i64 },
+    #[error(
+        "could not settle import journal WAL (busy={busy}, frames={log}, checkpointed={checkpointed})"
+    )]
+    AdoptionCheckpoint {
+        busy: i64,
+        log: i64,
+        checkpointed: i64,
+    },
     #[error("journal belongs to a different source snapshot or format version")]
     SnapshotMismatch,
     #[error("journal is already owned by another importer: {0}")]
@@ -124,18 +139,54 @@ pub struct NativeResult {
 
 /// An exclusively-owned journal. Dropping it releases the process lock.
 pub struct ImportJournal {
-    connection: Connection,
-    _ownership: File,
-    _directory: PrivateDirectory,
+    connection: JournalConnection,
+    // Fields drop in declaration order: SQLite closes under the ownership lock.
+    barrier: JournalOwnership,
     /// SQLite virtual-machine steps spent finding work; see [`Self::scheduling_steps`].
     scheduling_steps: Cell<u64>,
+}
+
+/// Holds the cooperative lock and its directory across SQLite shutdown and,
+/// during finalization, through publication of the initialized head.
+pub(crate) struct JournalOwnership {
+    ownership: File,
+    directory: PrivateDirectory,
+    durable: bool,
+}
+
+impl JournalOwnership {
+    fn finish_commit(
+        &self,
+        connection: &JournalConnection,
+        site: &'static str,
+    ) -> Result<(), JournalError> {
+        if connection.strict() {
+            // Durable transactions already ran the checked SQLite barrier. A
+            // no-op retry may rely on this connection's prior commit or its
+            // checked adoption fence; poison prevents acknowledging either.
+            Ok(())
+        } else {
+            self.finish(site)
+        }
+    }
+
+    fn finish(&self, site: &'static str) -> Result<(), JournalError> {
+        if self.durable {
+            let barrier = PublicationBarrier::new(site, &self.ownership)?;
+            barrier.sync_private_directory(&self.directory)?;
+            barrier.finish()?.acknowledge();
+        }
+        Ok(())
+    }
 }
 
 impl ImportJournal {
     /// Opens or creates a journal bound to exactly the caller's canonical snapshot bytes.
     pub fn open(path: impl AsRef<Path>, source_snapshot: &[u8]) -> Result<Self, JournalError> {
-        Self::open_with_durability(path, Identity::Exact(source_snapshot), true)
-            .map(|(journal, _)| journal)
+        let (journal, _) =
+            Self::open_with_durability(path, Identity::Exact(source_snapshot), true)?;
+        journal.connection.enable_checkpoint_on_close()?;
+        Ok(journal)
     }
 
     /// Opens an existing journal of this format whatever snapshot it is bound to, and
@@ -146,23 +197,30 @@ impl ImportJournal {
         source_snapshot: &[u8],
     ) -> Result<(Self, Vec<u8>), JournalError> {
         let (journal, bound) = Self::open_with_durability(path, Identity::AnySnapshot, true)?;
-        match bound {
-            Some(bound) => Ok((journal, bound)),
+        let bound = match bound {
+            Some(bound) => bound,
             None => {
                 publication_fault::before("git.journal.sqlite-bind-rollover-snapshot")?;
                 journal.connection.execute(
                     "INSERT INTO journal_identity(singleton, format_version, source_snapshot) VALUES (1, ?1, ?2)",
                     params![FORMAT_VERSION, source_snapshot],
                 )?;
-                Ok((journal, source_snapshot.to_vec()))
+                journal
+                    .barrier
+                    .finish_commit(&journal.connection, "git.journal.rollover-bind")?;
+                source_snapshot.to_vec()
             }
-        }
+        };
+        journal.connection.enable_checkpoint_on_close()?;
+        Ok((journal, bound))
     }
 
     /// Opens disposable journal state for an isolated atomic import.
     ///
     /// A crash may lose any or all progress; callers must restart the import.
-    pub fn open_deferred(
+    /// The caller must own the isolated scratch path and never point this at
+    /// a durable resumable journal, even when that journal is not open.
+    pub(crate) fn open_deferred(
         path: impl AsRef<Path>,
         source_snapshot: &[u8],
     ) -> Result<Self, JournalError> {
@@ -181,7 +239,9 @@ impl ImportJournal {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "missing journal filename")
         })?;
-        let lock_path = path.with_extension("lock");
+        // The journal and repository head often share a basename. Keep the
+        // complete journal leaf so finalization can hold both locks at once.
+        let lock_path = path.with_added_extension("lock");
         let lock_name = lock_path.file_name().expect("journal has a filename");
         let parent = path
             .parent()
@@ -205,14 +265,43 @@ impl ImportJournal {
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
 
-        let connection = connect(&directory, &parent, name)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "synchronous", if durable { "FULL" } else { "OFF" })?;
-        // These are Wheat-controlled SQLite handoffs, not hooks inside its VFS.
-        publication_fault::before("git.journal.sqlite-enable-wal")?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        // Establish strict open provenance while the cooperative lock is held,
+        // before SQLite can configure the database or adopt a source WAL.
+        let connection = JournalConnection::open(&directory, &parent, name, &ownership, durable)?;
+        connection.configure(durable)?;
+        connection.adopt_wal()?;
         publication_fault::before("git.journal.sqlite-schema")?;
+        let bound = if connection.strict() {
+            // Initial DDL and identity take one commit, not one per table,
+            // index or trigger. Stock setup retains its existing boundaries.
+            let schema = connection.begin()?;
+            let bound = Self::configure_identity(&connection, identity)?;
+            schema.commit()?;
+            bound
+        } else {
+            Self::configure_identity(&connection, identity)?
+        };
+
+        // This is also the equality/reopen boundary: the committed snapshot
+        // may already be visible after a previous terminal barrier error.
+        let barrier = JournalOwnership {
+            ownership,
+            directory,
+            durable,
+        };
+        let journal = Self {
+            connection,
+            barrier,
+            scheduling_steps: Cell::new(0),
+        };
+        journal.barrier.finish("git.journal.open")?;
+        Ok((journal, bound))
+    }
+
+    fn configure_identity(
+        connection: &JournalConnection,
+        identity: Identity<'_>,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
         connection.execute_batch(include_str!("journal/schema.sql"))?;
 
         let bound = connection
@@ -222,46 +311,51 @@ impl ImportJournal {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )
             .optional()?;
-        let bound = match (bound, identity) {
+        match (bound, identity) {
             (None, Identity::Exact(source_snapshot)) => {
                 publication_fault::before("git.journal.sqlite-bind-snapshot")?;
                 connection.execute(
                     "INSERT INTO journal_identity(singleton, format_version, source_snapshot) VALUES (1, ?1, ?2)",
                     params![FORMAT_VERSION, source_snapshot],
                 )?;
-                None
+                Ok(None)
             }
-            (None, Identity::AnySnapshot) => None,
+            (None, Identity::AnySnapshot) => Ok(None),
             (Some((version, snapshot)), Identity::Exact(source_snapshot))
                 if version == FORMAT_VERSION && snapshot == source_snapshot =>
             {
-                Some(snapshot)
+                Ok(Some(snapshot))
             }
             (Some((version, snapshot)), Identity::AnySnapshot) if version == FORMAT_VERSION => {
-                Some(snapshot)
+                Ok(Some(snapshot))
             }
-            (Some(_), _) => return Err(JournalError::SnapshotMismatch),
-        };
+            (Some(_), _) => Err(JournalError::SnapshotMismatch),
+        }
+    }
 
-        Ok((
-            Self {
-                connection,
-                _ownership: ownership,
-                _directory: directory,
-                scheduling_steps: Cell::new(0),
-            },
-            bound,
-        ))
+    /// Closes the database, reporting even errors SQLite suppresses at last close.
+    pub fn close(self) -> Result<(), JournalError> {
+        self.close_holding_lock().map(drop)
+    }
+
+    pub(crate) fn close_holding_lock(self) -> Result<JournalOwnership, JournalError> {
+        let Self {
+            connection,
+            barrier,
+            ..
+        } = self;
+        connection.close()?;
+        Ok(barrier)
     }
 
     /// Persistently adds source commits. Re-adding an identical item is idempotent.
     pub fn add_pending(&mut self, oid: &[u8], parents: &[Vec<u8>]) -> Result<(), JournalError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_pending(&transaction, oid, parents)?;
+        let transaction = self.connection.begin()?;
+        let db = transaction.connection();
+        insert_pending(db, oid, parents)?;
         transaction.commit()?;
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.commit")
     }
 
     /// Whether `oid` is work of this journal, in any state.
@@ -288,22 +382,21 @@ impl ImportJournal {
 
     /// Starts re-pinning the journal to a new source snapshot; see [`JournalRollover`].
     pub fn begin_rollover(&mut self) -> Result<JournalRollover<'_>, JournalError> {
+        let transaction = self.connection.begin()?;
         self.connection.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TEMP TABLE rollover_tip (oid BLOB PRIMARY KEY) WITHOUT ROWID;",
+            "CREATE TEMP TABLE rollover_tip (oid BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
         Ok(JournalRollover {
-            connection: &self.connection,
-            finished: false,
+            transaction,
+            barrier: &self.barrier,
         })
     }
 
     /// Starts seeding completed mappings; see [`JournalSeeding`].
     pub fn begin_seeding(&mut self) -> Result<JournalSeeding<'_>, JournalError> {
-        self.connection.execute_batch("BEGIN IMMEDIATE")?;
         Ok(JournalSeeding {
-            connection: &self.connection,
-            finished: false,
+            transaction: self.connection.begin()?,
+            barrier: &self.barrier,
         })
     }
 
@@ -316,27 +409,31 @@ impl ImportJournal {
     /// `work_ready` index; it skips only the commits prepared in the current group.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn ready(&self, limit: usize) -> Result<Vec<PendingWork>, JournalError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut statement = self.connection.prepare_cached(
-            "SELECT w.oid FROM work w WHERE w.status = 0 AND w.unmet_parents = 0 \
+        self.connection
+            .checked(|db| {
+                if limit == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut statement = db.prepare_cached(
+                    "SELECT w.oid FROM work w WHERE w.status = 0 AND w.unmet_parents = 0 \
              AND NOT EXISTS (SELECT 1 FROM prepared_work prepared WHERE prepared.oid = w.oid) \
              ORDER BY w.sequence LIMIT ?1",
-        )?;
-        let oids = statement
-            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
-            .collect::<Result<Vec<Vec<u8>>, _>>()?;
-        self.count_steps(&mut statement);
-        drop(statement);
-        oids.into_iter()
-            .map(|oid| {
-                Ok(PendingWork {
-                    parents: parents_for(&self.connection, &oid)?,
-                    oid,
-                })
+                )?;
+                let oids = statement
+                    .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
+                    .collect::<Result<Vec<Vec<u8>>, _>>()?;
+                self.count_steps(&mut statement);
+                drop(statement);
+                oids.into_iter()
+                    .map(|oid| {
+                        Ok(PendingWork {
+                            parents: parents_for_db(db, &oid)?,
+                            oid,
+                        })
+                    })
+                    .collect()
             })
-            .collect()
+            .map_err(JournalError::from)
     }
 
     pub fn result(&self, oid: &[u8]) -> Result<Option<NativeResult>, JournalError> {
@@ -373,27 +470,32 @@ impl ImportJournal {
         symlink: bool,
     ) -> Result<Option<ContentId>, JournalError> {
         self.connection
-            .prepare_cached("SELECT content FROM blob_content WHERE oid = ?1 AND symlink = ?2")?
-            .query_row(params![oid, symlink], |row| {
-                array(row.get(0)?, "content ID").map(ContentId::from_digest)
+            .checked(|db| {
+                db.prepare_cached(
+                    "SELECT content FROM blob_content WHERE oid = ?1 AND symlink = ?2",
+                )?
+                .query_row(params![oid, symlink], |row| {
+                    array(row.get(0)?, "content ID").map(ContentId::from_digest)
+                })
+                .optional()
             })
-            .optional()
             .map_err(JournalError::from)
     }
 
     /// Records that the Git blob `oid` is stored as `content`: as a symlink target when
-    /// `symlink`, else as a file, whose text is canonicalized.
+    /// `symlink`, else as a file, whose text is canonicalized. Staging calls
+    /// this inside its bounded preparation transaction, not in per-blob
+    /// autocommits.
     pub fn record_blob_content(
         &self,
         oid: &[u8],
         symlink: bool,
         content: ContentId,
     ) -> Result<(), JournalError> {
-        self.connection
-            .prepare_cached(
-                "INSERT OR REPLACE INTO blob_content(oid, symlink, content) VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![oid, symlink, content.as_bytes().as_slice()])?;
+        self.connection.execute_cached(
+            "INSERT OR REPLACE INTO blob_content(oid, symlink, content) VALUES (?1, ?2, ?3)",
+            params![oid, symlink, content.as_bytes().as_slice()],
+        )?;
         Ok(())
     }
 
@@ -415,7 +517,8 @@ impl ImportJournal {
                 requested: policy,
             });
         }
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.lfs-policy")
     }
 
     /// What the import made of the LFS object `oid` of `size` bytes, by
@@ -427,11 +530,13 @@ impl ImportJournal {
     ) -> Result<Option<LfsDecision>, JournalError> {
         let size = i64::try_from(size).map_err(|_| JournalError::Corrupt("LFS object size"))?;
         self.connection
-            .prepare_cached("SELECT content FROM lfs_object WHERE oid = ?1 AND size = ?2")?
-            .query_row(params![oid.as_slice(), size], |row| {
-                row.get::<_, Option<Vec<u8>>>(0)
-            })
-            .optional()?
+            .checked(|db| {
+                db.prepare_cached("SELECT content FROM lfs_object WHERE oid = ?1 AND size = ?2")?
+                    .query_row(params![oid.as_slice(), size], |row| {
+                        row.get::<_, Option<Vec<u8>>>(0)
+                    })
+                    .optional()
+            })?
             .map(|content| match content {
                 Some(content) => array(content, "LFS object content ID")
                     .map(|digest| LfsDecision::Expanded(ContentId::from_digest(digest))),
@@ -454,29 +559,30 @@ impl ImportJournal {
             LfsDecision::Expanded(content) => Some(content.as_bytes().to_vec()),
             LfsDecision::Missing => None,
         };
-        self.connection
-            .prepare_cached(
-                "INSERT OR REPLACE INTO lfs_object(oid, size, content) VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![oid.as_slice(), size, content])?;
+        self.connection.execute_cached(
+            "INSERT OR REPLACE INTO lfs_object(oid, size, content) VALUES (?1, ?2, ?3)",
+            params![oid.as_slice(), size, content],
+        )?;
         Ok(())
     }
 
     /// Bounded prepared mappings awaiting backing-store authentication.
     pub fn prepared(&self, limit: usize) -> Result<Vec<(Vec<u8>, NativeResult)>, JournalError> {
-        let mut statement = self.connection.prepare(
+        Ok(self.connection.checked(|db| {
+        let mut statement = db.prepare(
             "SELECT prepared.oid, prepared.change_id, prepared.revision_id, prepared.view_id, prepared.application_id \
              FROM prepared_work prepared JOIN work ON work.oid = prepared.oid \
              ORDER BY work.sequence LIMIT ?1",
         )?;
-        Ok(statement
+        statement
             .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
                 Ok((
                     row.get(0)?,
                     decode_result(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
                 ))
             })?
-            .collect::<Result<_, _>>()?)
+            .collect()
+        })?)
     }
 
     /// Returns the source parent OIDs in their original order.
@@ -512,11 +618,10 @@ impl ImportJournal {
     /// Starts discovering source commits in one SQLite transaction; see
     /// [`JournalDiscovery`].
     pub fn begin_discovery(&mut self) -> Result<JournalDiscovery<'_>, JournalError> {
-        self.connection.execute_batch("BEGIN IMMEDIATE")?;
         Ok(JournalDiscovery {
-            connection: &self.connection,
+            transaction: self.connection.begin()?,
+            barrier: &self.barrier,
             scheduling_steps: &self.scheduling_steps,
-            finished: false,
         })
     }
 
@@ -543,20 +648,20 @@ impl ImportJournal {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, NativeResult)>, JournalError> {
-        let mut statement = self
-            .connection
-            .prepare(include_str!("journal/completed.sql"))?;
-        Ok(statement
-            .query_map(
-                params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        decode_result(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
-                    ))
-                },
-            )?
-            .collect::<Result<_, _>>()?)
+        Ok(self.connection.checked(|db| {
+            let mut statement = db.prepare(include_str!("journal/completed.sql"))?;
+            statement
+                .query_map(
+                    params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            decode_result(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
+                        ))
+                    },
+                )?
+                .collect()
+        })?)
     }
 
     /// Starts one SQLite transaction for a bounded group of prepared mappings.
@@ -609,19 +714,21 @@ impl ImportJournal {
     pub fn commit_preparing(&self) -> Result<(), JournalError> {
         publication_fault::before("git.journal.sqlite-commit-preparing")?;
         self.connection.execute_batch("COMMIT")?;
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.prepare")
     }
 
     /// Abandons an in-progress preparation transaction.
     pub fn rollback_preparing(&self) -> Result<(), JournalError> {
-        self.connection.execute_batch("ROLLBACK")?;
+        self.connection.rollback()?;
         Ok(())
     }
 
     /// Resets every prepared mapping to ordinary pending work after failed authentication.
     pub fn reset_prepared(&mut self) -> Result<(), JournalError> {
         self.connection.execute("DELETE FROM prepared_work", [])?;
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.prepare-reset")
     }
 
     /// Atomically promotes the supplied bounded set of prepared mappings.
@@ -630,9 +737,8 @@ impl ImportJournal {
         &mut self,
         mappings: &[(Vec<u8>, NativeResult)],
     ) -> Result<(), JournalError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.connection.begin()?;
+        let db = transaction.connection();
         let promotion_oids = mappings
             .iter()
             .map(|(oid, _)| oid.as_slice())
@@ -641,11 +747,11 @@ impl ImportJournal {
             return Err(JournalError::Corrupt("duplicate promotion mapping"));
         }
         for (oid, _) in mappings {
-            for parent in parents_for(&transaction, oid)? {
+            for parent in parents_for(db, oid)? {
                 if promotion_oids.contains(parent.as_slice()) {
                     continue;
                 }
-                let completed = transaction
+                let completed = db
                     .query_row(
                         "SELECT status = 1 FROM work WHERE oid = ?1",
                         [&parent],
@@ -658,7 +764,7 @@ impl ImportJournal {
             }
         }
         for (oid, result) in mappings {
-            let status: Option<i64> = transaction
+            let status: Option<i64> = db
                 .query_row("SELECT status FROM work WHERE oid = ?1", [oid], |row| {
                     row.get(0)
                 })
@@ -666,7 +772,7 @@ impl ImportJournal {
             match status {
                 None => return Err(JournalError::UnknownWork),
                 Some(1) => {
-                    let actual = transaction.query_row(
+                    let actual = db.query_row(
                         "SELECT change_id, revision_id, view_id, application_id FROM work WHERE oid = ?1",
                         [oid],
                         |row| decode_result(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
@@ -676,7 +782,7 @@ impl ImportJournal {
                     }
                 }
                 Some(0) => {
-                    let prepared = transaction
+                    let prepared = db
                         .query_row(
                             "SELECT change_id, revision_id, view_id, application_id FROM prepared_work WHERE oid = ?1",
                             [oid],
@@ -686,27 +792,27 @@ impl ImportJournal {
                     if prepared != Some(*result) {
                         return Err(JournalError::ConflictingCompletion);
                     }
-                    transaction.execute(
+                    db.execute(
                         "UPDATE work SET status = 1, change_id = ?2, revision_id = ?3, view_id = ?4, application_id = ?5 WHERE oid = ?1",
                         params![oid, result.change_id.as_bytes().as_slice(), result.revision_id.as_bytes().as_slice(), result.view_id.as_bytes().as_slice(), result.application_id.as_bytes().as_slice()],
                     )?;
                 }
                 Some(_) => return Err(JournalError::Corrupt("work status")),
             }
-            transaction.execute("DELETE FROM prepared_work WHERE oid = ?1", [oid])?;
+            db.execute("DELETE FROM prepared_work WHERE oid = ?1", [oid])?;
         }
         publication_fault::before("git.journal.sqlite-commit-promotion")?;
         transaction.commit()?;
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.commit")
     }
 
     /// Atomically checkpoints completion after the caller has written immutable objects.
     /// Repeating the same result is idempotent; a different result is rejected.
     pub fn complete(&mut self, oid: &[u8], result: NativeResult) -> Result<(), JournalError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status: Option<i64> = transaction
+        let transaction = self.connection.begin()?;
+        let db = transaction.connection();
+        let status: Option<i64> = db
             .query_row("SELECT status FROM work WHERE oid = ?1", [oid], |row| {
                 row.get(0)
             })
@@ -714,7 +820,7 @@ impl ImportJournal {
         match status {
             None => return Err(JournalError::UnknownWork),
             Some(1) => {
-                let actual = transaction.query_row(
+                let actual = db.query_row(
                     "SELECT change_id, revision_id, view_id, application_id FROM work WHERE oid = ?1",
                     [oid],
                     |row| decode_result(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
@@ -724,7 +830,7 @@ impl ImportJournal {
                 }
             }
             Some(0) => {
-                let incomplete: bool = transaction.query_row(
+                let incomplete: bool = db.query_row(
                     include_str!("journal/incomplete_parents.sql"),
                     [oid],
                     |row| row.get(0),
@@ -732,7 +838,7 @@ impl ImportJournal {
                 if incomplete {
                     return Err(JournalError::IncompleteParents);
                 }
-                transaction.execute(
+                db.execute(
                     "UPDATE work SET status = 1, change_id = ?2, revision_id = ?3, view_id = ?4, application_id = ?5 WHERE oid = ?1",
                     params![oid, result.change_id.as_bytes().as_slice(), result.revision_id.as_bytes().as_slice(), result.view_id.as_bytes().as_slice(), result.application_id.as_bytes().as_slice()],
                 )?;
@@ -740,57 +846,15 @@ impl ImportJournal {
             Some(_) => return Err(JournalError::Corrupt("work status")),
         }
         transaction.commit()?;
-        Ok(())
+        self.barrier
+            .finish_commit(&self.connection, "git.journal.commit")
     }
-}
-
-/// The stock VFS needs a pathname for the database and later sidecar access.
-/// The parent and its entries must remain under cooperative control: the
-/// importer lock and handoff checks do not prevent concurrent substitution.
-fn connect(
-    directory: &PrivateDirectory,
-    parent: &Path,
-    name: &std::ffi::OsStr,
-) -> Result<Connection, JournalError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let parent = PrivateDirectory::dependency_path(parent);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let check_entries = || -> io::Result<bool> {
-        directory.verify_path(&parent)?;
-        let exists = directory.has_private_file(name)?;
-        for suffix in ["-journal", "-wal", "-shm"] {
-            let mut sidecar = name.to_os_string();
-            sidecar.push(suffix);
-            directory.has_private_file(&sidecar)?;
-        }
-        Ok(exists)
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    check_entries()?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = directory;
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    publication_fault::before("git.journal.sqlite-open")?;
-    let connection = Connection::open_with_flags(parent.join(name), flags)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !check_entries()? {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "import journal vanished during open",
-        )
-        .into());
-    }
-    Ok(connection)
 }
 
 /// Adds `oid` as pending work with its ordered `parents`, inside the caller's
 /// transaction. Returns whether it was new; an existing item must have the same parents.
 fn insert_pending(
-    connection: &Connection,
+    connection: &JournalConnection,
     oid: &[u8],
     parents: &[Vec<u8>],
 ) -> Result<bool, JournalError> {
@@ -801,51 +865,56 @@ fn insert_pending(
         }
         return Ok(false);
     }
-    connection
-        .prepare_cached("INSERT INTO work(oid, status) VALUES (?1, 0)")?
-        .execute([oid])?;
-    let mut insert = connection
-        .prepare_cached("INSERT INTO work_parent(oid, position, parent_oid) VALUES (?1, ?2, ?3)")?;
-    for (position, parent) in parents.iter().enumerate() {
-        insert.execute(params![oid, position as i64, parent])?;
-    }
+    connection.execute_cached("INSERT INTO work(oid, status) VALUES (?1, 0)", [oid])?;
+    connection.checked(|db| {
+        let mut insert = db.prepare_cached(
+            "INSERT INTO work_parent(oid, position, parent_oid) VALUES (?1, ?2, ?3)",
+        )?;
+        for (position, parent) in parents.iter().enumerate() {
+            insert.execute(params![oid, position as i64, parent])?;
+        }
+        Ok(())
+    })?;
     Ok(true)
 }
 
-fn contains(connection: &Connection, oid: &[u8]) -> Result<bool, rusqlite::Error> {
-    connection
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM work WHERE oid = ?1)")?
-        .query_row([oid], |row| row.get(0))
+fn contains(connection: &JournalConnection, oid: &[u8]) -> Result<bool, rusqlite::Error> {
+    connection.checked(|db| {
+        db.prepare_cached("SELECT EXISTS (SELECT 1 FROM work WHERE oid = ?1)")?
+            .query_row([oid], |row| row.get(0))
+    })
 }
 
 fn completed_result(
-    connection: &Connection,
+    connection: &JournalConnection,
     oid: &[u8],
 ) -> Result<Option<NativeResult>, rusqlite::Error> {
-    connection
+    connection.checked(|db| db
         .prepare_cached(
             "SELECT change_id, revision_id, view_id, application_id FROM work WHERE oid = ?1 AND status = 1",
         )?
         .query_row([oid], |row| {
             decode_result(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
         })
-        .optional()
+        .optional())
 }
 
 fn missing_parents(
-    connection: &Connection,
+    connection: &JournalConnection,
     steps: &Cell<u64>,
     limit: usize,
 ) -> Result<Vec<Vec<u8>>, JournalError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let mut statement = connection.prepare_cached(include_str!("journal/missing_parents.sql"))?;
-    let missing = statement
-        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    count_steps(steps, &mut statement);
-    Ok(missing)
+    Ok(connection.checked(|db| {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = db.prepare_cached(include_str!("journal/missing_parents.sql"))?;
+        let missing = statement
+            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        count_steps(steps, &mut statement);
+        Ok(missing)
+    })?)
 }
 
 fn count_steps(steps: &Cell<u64>, statement: &mut rusqlite::CachedStatement<'_>) {
@@ -853,9 +922,16 @@ fn count_steps(steps: &Cell<u64>, statement: &mut rusqlite::CachedStatement<'_>)
     steps.set(steps.get() + u64::try_from(spent).unwrap_or(0));
 }
 
-fn parents_for(connection: &Connection, oid: &[u8]) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
-    let mut statement = connection
-        .prepare_cached("SELECT parent_oid FROM work_parent WHERE oid = ?1 ORDER BY position")?;
+fn parents_for(
+    connection: &JournalConnection,
+    oid: &[u8],
+) -> Result<Vec<Vec<u8>>, rusqlite::Error> {
+    connection.checked(|db| parents_for_db(db, oid))
+}
+
+fn parents_for_db(db: &rusqlite::Connection, oid: &[u8]) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let mut statement =
+        db.prepare_cached("SELECT parent_oid FROM work_parent WHERE oid = ?1 ORDER BY position")?;
     statement.query_map([oid], |row| row.get(0))?.collect()
 }
 
@@ -888,23 +964,23 @@ fn array<const N: usize>(bytes: Vec<u8>, name: &'static str) -> Result<[u8; N], 
 /// [`Self::commit`] rather than one synchronous commit per discovered commit. Dropping
 /// it uncommitted rolls the batch back; a later invocation discovers it again.
 pub struct JournalDiscovery<'a> {
-    connection: &'a Connection,
+    transaction: JournalTransaction<'a>,
+    barrier: &'a JournalOwnership,
     scheduling_steps: &'a Cell<u64>,
-    finished: bool,
 }
 
 impl JournalDiscovery<'_> {
     /// Adds a commit as pending work; returns whether it was new. An existing one must
     /// have the same parents.
     pub fn add_pending(&self, oid: &[u8], parents: &[Vec<u8>]) -> Result<bool, JournalError> {
-        insert_pending(self.connection, oid, parents)
+        insert_pending(self.transaction.connection(), oid, parents)
     }
 
     /// At most `limit` parents named by work that are not work yet, including the
     /// commits this discovery added.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn missing_parents(&self, limit: usize) -> Result<Vec<Vec<u8>>, JournalError> {
-        missing_parents(self.connection, self.scheduling_steps, limit)
+        missing_parents(self.transaction.connection(), self.scheduling_steps, limit)
     }
 
     /// [`ImportJournal::scheduling_steps`], counting this discovery's calls.
@@ -912,18 +988,10 @@ impl JournalDiscovery<'_> {
         self.scheduling_steps.get()
     }
 
-    pub fn commit(mut self) -> Result<(), JournalError> {
-        self.connection.execute_batch("COMMIT")?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for JournalDiscovery<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.connection.execute_batch("ROLLBACK");
-        }
+    pub fn commit(self) -> Result<(), JournalError> {
+        let db = self.transaction.connection();
+        self.transaction.commit()?;
+        self.barrier.finish_commit(db, "git.journal.discovery")
     }
 }
 
@@ -934,11 +1002,11 @@ impl Drop for JournalDiscovery<'_> {
 /// marks what is reachable ([`Self::mark_reachable`]), authenticates the completed
 /// mappings it keeps ([`Self::reachable_completed`]) and finishes with
 /// [`Self::finish`], which prunes the rest and binds the new snapshot. Dropping it
-/// unfinished rolls everything back, so a failure or a crash leaves the journal bound
-/// to its old snapshot, as it was.
+/// before COMMIT rolls back the batch. A durability error from COMMIT can be
+/// ambiguous; a fresh checked open adopts the intact old or new snapshot.
 pub struct JournalRollover<'a> {
-    connection: &'a Connection,
-    finished: bool,
+    transaction: JournalTransaction<'a>,
+    barrier: &'a JournalOwnership,
 }
 
 /// What a finished rollover changed.
@@ -951,26 +1019,27 @@ pub struct RolloverSummary {
 impl JournalRollover<'_> {
     /// Adds a tip of the new snapshot, and the commit as work.
     pub fn add_tip(&self, oid: &[u8], parents: &[Vec<u8>]) -> Result<bool, JournalError> {
-        self.connection
-            .prepare_cached("INSERT OR IGNORE INTO rollover_tip(oid) VALUES (?1)")?
-            .execute([oid])?;
-        insert_pending(self.connection, oid, parents)
+        self.transaction
+            .connection()
+            .execute_cached("INSERT OR IGNORE INTO rollover_tip(oid) VALUES (?1)", [oid])?;
+        insert_pending(self.transaction.connection(), oid, parents)
     }
 
     /// Adds a commit as pending work; returns whether it was new.
     pub fn add_pending(&self, oid: &[u8], parents: &[Vec<u8>]) -> Result<bool, JournalError> {
-        insert_pending(self.connection, oid, parents)
+        insert_pending(self.transaction.connection(), oid, parents)
     }
 
     pub fn contains(&self, oid: &[u8]) -> Result<bool, JournalError> {
-        Ok(contains(self.connection, oid)?)
+        Ok(contains(self.transaction.connection(), oid)?)
     }
 
     /// At most `limit` commits a tip reaches through journal parents that are not
     /// journal work yet.
     pub fn missing_reachable(&self, limit: usize) -> Result<Vec<Vec<u8>>, JournalError> {
-        let mut statement = self.connection.prepare_cached(
-            "WITH RECURSIVE reach(oid) AS (
+        Ok(self.transaction.connection().checked(|db| {
+            let mut statement = db.prepare_cached(
+                "WITH RECURSIVE reach(oid) AS (
                  SELECT oid FROM rollover_tip
                  UNION
                  SELECT p.parent_oid FROM work_parent p JOIN reach r ON p.oid = r.oid
@@ -978,15 +1047,16 @@ impl JournalRollover<'_> {
              SELECT r.oid FROM reach r
              WHERE NOT EXISTS (SELECT 1 FROM work w WHERE w.oid = r.oid)
              LIMIT ?1",
-        )?;
-        Ok(statement
-            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
-            .collect::<Result<_, _>>()?)
+            )?;
+            statement
+                .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?
+                .collect()
+        })?)
     }
 
     /// Records every commit a tip reaches; call once discovery is complete.
     pub fn mark_reachable(&self) -> Result<usize, JournalError> {
-        self.connection.execute_batch(
+        self.transaction.connection().execute_batch(
             "CREATE TEMP TABLE rollover_reach (oid BLOB PRIMARY KEY) WITHOUT ROWID;
              WITH RECURSIVE reach(oid) AS (
                  SELECT oid FROM rollover_tip
@@ -995,9 +1065,11 @@ impl JournalRollover<'_> {
              )
              INSERT INTO rollover_reach(oid) SELECT oid FROM reach;",
         )?;
-        let count: i64 =
-            self.connection
-                .query_row("SELECT COUNT(*) FROM rollover_reach", [], |row| row.get(0))?;
+        let count: i64 = self.transaction.connection().query_row(
+            "SELECT COUNT(*) FROM rollover_reach",
+            [],
+            |row| row.get(0),
+        )?;
         usize::try_from(count).map_err(|_| JournalError::Corrupt("reachable count"))
     }
 
@@ -1007,57 +1079,51 @@ impl JournalRollover<'_> {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, NativeResult)>, JournalError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT w.oid, w.change_id, w.revision_id, w.view_id, w.application_id
+        Ok(self.transaction.connection().checked(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT w.oid, w.change_id, w.revision_id, w.view_id, w.application_id
              FROM work w JOIN rollover_reach r ON r.oid = w.oid
              WHERE w.status = 1 AND (?1 IS NULL OR w.oid > ?1)
              ORDER BY w.oid LIMIT ?2",
-        )?;
-        Ok(statement
-            .query_map(
-                params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        decode_result(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
-                    ))
-                },
-            )?
-            .collect::<Result<_, _>>()?)
+            )?;
+            statement
+                .query_map(
+                    params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            decode_result(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
+                        ))
+                    },
+                )?
+                .collect()
+        })?)
     }
 
     /// The source parent OIDs of `oid`, in their original order.
     pub fn parents(&self, oid: &[u8]) -> Result<Vec<Vec<u8>>, JournalError> {
-        Ok(parents_for(self.connection, oid)?)
+        Ok(parents_for(self.transaction.connection(), oid)?)
     }
 
     /// Prunes every commit no tip reaches, with its prepared mapping, binds the journal
     /// to `snapshot`, and commits.
-    pub fn finish(mut self, snapshot: &[u8]) -> Result<RolloverSummary, JournalError> {
-        let pruned = self.connection.execute(
+    pub fn finish(self, snapshot: &[u8]) -> Result<RolloverSummary, JournalError> {
+        let db = self.transaction.connection();
+        let pruned = db.execute(
             "DELETE FROM work WHERE oid NOT IN (SELECT oid FROM rollover_reach)",
             [],
         )?;
-        self.connection.execute(
+        db.execute(
             "UPDATE journal_identity SET source_snapshot = ?1 WHERE singleton = 1",
             [snapshot],
         )?;
-        self.connection.execute_batch(
+        db.execute_batch(
             "DROP TABLE temp.rollover_reach;
-             DROP TABLE temp.rollover_tip;
-             COMMIT;",
+             DROP TABLE temp.rollover_tip;",
         )?;
-        self.finished = true;
+        self.transaction.commit()?;
+        self.barrier.finish_commit(db, "git.journal.rollover")?;
         Ok(RolloverSummary { pruned })
-    }
-}
-
-impl Drop for JournalRollover<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            // The temporary tables were created in the transaction, so they go with it.
-            let _ = self.connection.execute_batch("ROLLBACK");
-        }
     }
 }
 
@@ -1069,19 +1135,19 @@ impl Drop for JournalRollover<'_> {
 /// [`ImportJournal::unfinished_seeds`]). Dropping it uncommitted rolls every mapping of
 /// the batch back.
 pub struct JournalSeeding<'a> {
-    connection: &'a Connection,
-    finished: bool,
+    transaction: JournalTransaction<'a>,
+    barrier: &'a JournalOwnership,
 }
 
 impl JournalSeeding<'_> {
     /// Adds a commit as work, if new; an existing one must have the same parents.
     pub fn add_pending(&self, oid: &[u8], parents: &[Vec<u8>]) -> Result<bool, JournalError> {
-        insert_pending(self.connection, oid, parents)
+        insert_pending(self.transaction.connection(), oid, parents)
     }
 
     /// The completed mapping of `oid`, seeded or staged.
     pub fn result(&self, oid: &[u8]) -> Result<Option<NativeResult>, JournalError> {
-        Ok(completed_result(self.connection, oid)?)
+        Ok(completed_result(self.transaction.connection(), oid)?)
     }
 
     /// Completes the pending work `oid` with `result`, whose application builds on
@@ -1094,48 +1160,49 @@ impl JournalSeeding<'_> {
         result: NativeResult,
         target_view: ViewId,
     ) -> Result<(), JournalError> {
-        match completed_result(self.connection, oid)? {
+        match completed_result(self.transaction.connection(), oid)? {
             Some(existing) if existing == result => return Ok(()),
             Some(_) => return Err(JournalError::ConflictingCompletion),
             None => {}
         }
-        let updated = self
-            .connection
-            .prepare_cached(
-                "UPDATE work SET status = 1, change_id = ?2, revision_id = ?3, view_id = ?4, application_id = ?5 WHERE oid = ?1 AND status = 0",
-            )?
-            .execute(params![
+        let updated = self.transaction.connection().execute_cached(
+            "UPDATE work SET status = 1, change_id = ?2, revision_id = ?3, view_id = ?4, application_id = ?5 WHERE oid = ?1 AND status = 0",
+            params![
                 oid,
                 result.change_id.as_bytes().as_slice(),
                 result.revision_id.as_bytes().as_slice(),
                 result.view_id.as_bytes().as_slice(),
                 result.application_id.as_bytes().as_slice()
-            ])?;
+            ],
+        )?;
         if updated != 1 {
             return Err(JournalError::UnknownWork);
         }
         // A crash-left prepared mapping is only a hint; the seeded one replaces it.
-        self.connection
-            .prepare_cached("DELETE FROM prepared_work WHERE oid = ?1")?
-            .execute([oid])?;
-        self.connection
-            .prepare_cached("INSERT INTO seeded_work(oid) VALUES (?1)")?
-            .execute([oid])?;
-        let first_parent = parents_for(self.connection, oid)?.into_iter().next();
+        self.transaction
+            .connection()
+            .execute_cached("DELETE FROM prepared_work WHERE oid = ?1", [oid])?;
+        self.transaction
+            .connection()
+            .execute_cached("INSERT INTO seeded_work(oid) VALUES (?1)", [oid])?;
+        let first_parent = parents_for(self.transaction.connection(), oid)?
+            .into_iter()
+            .next();
         if let Some(parent) = first_parent {
-            match completed_result(self.connection, &parent)? {
+            match completed_result(self.transaction.connection(), &parent)? {
                 Some(parent) if parent.view_id == target_view => {}
                 Some(_) => return Err(seed_parent_view(oid)),
                 None => {
-                    self.connection
-                        .prepare_cached("INSERT INTO seed_open(oid, target_view) VALUES (?1, ?2)")?
-                        .execute(params![oid, target_view.as_bytes().as_slice()])?;
+                    self.transaction.connection().execute_cached(
+                        "INSERT INTO seed_open(oid, target_view) VALUES (?1, ?2)",
+                        params![oid, target_view.as_bytes().as_slice()],
+                    )?;
                 }
             }
         }
         // Children seeded before this commit were waiting for its view.
-        let waiting = {
-            let mut statement = self.connection.prepare_cached(
+        let waiting = self.transaction.connection().checked(|db| {
+            let mut statement = db.prepare_cached(
                 "SELECT s.oid, s.target_view FROM seed_open s
                  JOIN work_parent p ON p.oid = s.oid AND p.position = 0
                  WHERE p.parent_oid = ?1",
@@ -1144,31 +1211,23 @@ impl JournalSeeding<'_> {
                 .query_map([oid], |row| {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         for (child, target) in waiting {
             if target != result.view_id.as_bytes() {
                 return Err(seed_parent_view(&child));
             }
-            self.connection
-                .prepare_cached("DELETE FROM seed_open WHERE oid = ?1")?
-                .execute([&child])?;
+            self.transaction
+                .connection()
+                .execute_cached("DELETE FROM seed_open WHERE oid = ?1", [&child])?;
         }
         Ok(())
     }
 
-    pub fn commit(mut self) -> Result<(), JournalError> {
-        self.connection.execute_batch("COMMIT")?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for JournalSeeding<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.connection.execute_batch("ROLLBACK");
-        }
+    pub fn commit(self) -> Result<(), JournalError> {
+        let db = self.transaction.connection();
+        self.transaction.commit()?;
+        self.barrier.finish_commit(db, "git.journal.seed")
     }
 }
 
@@ -1178,11 +1237,120 @@ fn seed_parent_view(oid: &[u8]) -> JournalError {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::{fs, os::unix::fs::symlink};
 
+    fn fixture_native(seed: u8) -> NativeResult {
+        NativeResult {
+            change_id: ChangeId::from_bytes([seed; 16]),
+            revision_id: RevisionId::from_digest([seed; 32]),
+            view_id: ViewId::from_digest([seed; 32]),
+            application_id: ApplicationId::from_digest([seed; 32]),
+        }
+    }
+
+    /// SQLite steps spent finding the next commit, at most, over a whole linear history
+    /// of `commits` discovered tip first and then staged root first, as staging does.
+    fn most_scheduling_steps_per_call(commits: u32) -> (u64, u64) {
+        let directory = tempfile::tempdir().unwrap();
+        // Deferred durability: what is counted is SQLite's steps, not its syncs.
+        let mut journal =
+            ImportJournal::open_deferred(directory.path().join("import.sqlite"), b"snapshot")
+                .unwrap();
+        let oid = |n: u32| n.to_be_bytes().to_vec();
+        let parents = |n: u32| if n == 0 { vec![] } else { vec![oid(n - 1)] };
+        let mut most_discovery = 0;
+        let discovery = journal.begin_discovery().unwrap();
+        let tip = commits - 1;
+        discovery.add_pending(&oid(tip), &parents(tip)).unwrap();
+        let mut before = journal_steps(&discovery);
+        loop {
+            let missing = discovery.missing_parents(1).unwrap();
+            let after = journal_steps(&discovery);
+            most_discovery = most_discovery.max(after - before);
+            let Some(next) = missing.into_iter().next() else {
+                break;
+            };
+            let n = u32::from_be_bytes(next.try_into().unwrap());
+            discovery.add_pending(&oid(n), &parents(n)).unwrap();
+            before = journal_steps(&discovery);
+        }
+        discovery.commit().unwrap();
+
+        let mut most_ready = 0;
+        loop {
+            let before = journal.scheduling_steps();
+            let ready = journal.ready(1).unwrap();
+            most_ready = most_ready.max(journal.scheduling_steps() - before);
+            let Some(work) = ready.into_iter().next() else {
+                break;
+            };
+            let n = u32::from_be_bytes(work.oid.clone().try_into().unwrap());
+            journal
+                .complete(&work.oid, fixture_native(n as u8))
+                .unwrap();
+        }
+        assert_eq!(journal.progress().unwrap(), (commits as usize, 0));
+        (most_discovery, most_ready)
+    }
+
+    fn journal_steps(discovery: &JournalDiscovery<'_>) -> u64 {
+        discovery.scheduling_steps()
+    }
+
+    /// Finding the next commit to discover or stage reads an index, not every pending
+    /// commit: a history ten times longer costs no more per call.
+    #[test]
+    fn finding_the_next_commit_does_not_grow_with_the_history() {
+        let short = most_scheduling_steps_per_call(200);
+        let long = most_scheduling_steps_per_call(2_000);
+        assert_eq!(short, long, "steps per call grew with the history");
+        // A bound in steps, so a scan slipping back in fails here at any size.
+        assert!(long.0 <= 64 && long.1 <= 64, "{long:?}");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_and_deferred_journal_modes_cannot_share_a_live_database() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("resume.sqlite");
+        let durable = ImportJournal::open(&path, b"snapshot").unwrap();
+        assert!(matches!(
+            ImportJournal::open_deferred(&path, b"snapshot"),
+            Err(JournalError::AlreadyOwned(_))
+        ));
+        durable.close().unwrap();
+        let path = root.path().join("isolated.sqlite");
+        let deferred = ImportJournal::open_deferred(&path, b"snapshot").unwrap();
+        assert!(matches!(
+            ImportJournal::open(&path, b"snapshot"),
+            Err(JournalError::AlreadyOwned(_))
+        ));
+        deferred.close().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn isolated_deferred_journal_does_not_use_strict_vfs() {
+        use wheat_store::publication_fault::capture;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("deferred.sqlite");
+        let (result, sites) = capture(None, || {
+            let mut journal = ImportJournal::open_deferred(&path, b"snapshot")?;
+            journal.add_pending(b"root", &[])?;
+            journal.complete(b"root", fixture_native(1))
+        });
+        result.unwrap();
+        assert!(
+            !sites.iter().any(|site| site.starts_with("sqlite.strict.")),
+            "{sites:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_in_mode(path: &Path, durable: bool) -> Result<ImportJournal, JournalError> {
         if durable {
             ImportJournal::open(path, b"snapshot")
@@ -1191,6 +1359,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn journal_rejects_linked_parent_before_provisioning() {
         let root = tempfile::tempdir().unwrap();
@@ -1208,6 +1377,7 @@ mod tests {
         assert_eq!(fs::read_dir(target).unwrap().count(), 0);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn journal_rejects_linked_lock_database_and_sidecars() {
         let root = tempfile::tempdir().unwrap();
@@ -1217,7 +1387,7 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let path = parent.join("import.sqlite");
         for leaf in [
-            "import.lock",
+            "import.sqlite.lock",
             "import.sqlite",
             "import.sqlite-journal",
             "import.sqlite-wal",
@@ -1247,6 +1417,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn journal_refuses_sqlite_handoff_after_parent_replacement() {
         let root = tempfile::tempdir().unwrap();
@@ -1257,13 +1428,51 @@ mod tests {
         fs::create_dir(&parent).unwrap();
 
         assert!(matches!(
-            connect(&held, &parent, std::ffi::OsStr::new("import.sqlite")),
+            connection::open_stock(&held, &parent, std::ffi::OsStr::new("import.sqlite")),
             Err(JournalError::Io(_))
         ));
         assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
         assert_eq!(fs::read_dir(original).unwrap().count(), 0);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn journal_refuses_results_after_sqlite_suppresses_auto_checkpoint_failure() {
+        use wheat_store::publication_fault::capture;
+
+        let fixture = || {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("import.sqlite");
+            let journal = ImportJournal::open(&path, b"snapshot").unwrap();
+            journal
+                .connection
+                .execute_batch("PRAGMA wal_autocheckpoint=1")
+                .unwrap();
+            (root, path, journal)
+        };
+        let (_baseline, _, mut journal) = fixture();
+        let (result, sites) = capture(None, || journal.add_pending(b"root", &[]));
+        result.unwrap();
+        let cut = sites
+            .iter()
+            .position(|&site| site == "sqlite.strict.database.device-sync")
+            .unwrap();
+        let (_root, path, mut journal) = fixture();
+        let (result, sites) = capture(Some(cut), || journal.add_pending(b"root", &[]));
+        assert_eq!(sites[cut], "sqlite.strict.database.device-sync");
+        assert!(matches!(result, Err(JournalError::Sqlite(_))));
+        assert!(matches!(journal.ready(0), Err(JournalError::Sqlite(_))));
+        assert!(matches!(
+            journal.contains(b"root"),
+            Err(JournalError::Sqlite(_))
+        ));
+        assert!(matches!(journal.close(), Err(JournalError::Sqlite(_))));
+        // A true WAL commit preceded SQLite's discarded checkpoint error.
+        let journal = ImportJournal::open(&path, b"snapshot").unwrap();
+        assert!(journal.contains(b"root").unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn journal_opens_exact_filename_with_wal_and_requested_durability() {
         let root = tempfile::tempdir().unwrap();
@@ -1272,15 +1481,15 @@ mod tests {
             let mut journal = open_in_mode(&path, durable).unwrap();
             let connection = &journal.connection;
             let wal: String = connection
-                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .checked(|db| db.pragma_query_value(None, "journal_mode", |row| row.get(0)))
                 .unwrap();
             assert_eq!(wal, "wal");
             let sync: i64 = connection
-                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .checked(|db| db.pragma_query_value(None, "synchronous", |row| row.get(0)))
                 .unwrap();
             assert_eq!(sync, synchronous);
             let foreign_keys: i64 = connection
-                .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+                .checked(|db| db.pragma_query_value(None, "foreign_keys", |row| row.get(0)))
                 .unwrap();
             assert_eq!(foreign_keys, 1);
             assert!(path.is_file());

@@ -68,7 +68,7 @@ async fn measure_import(scratch: &Path, changes: usize, recorder: &mut Recorder)
 
     let target = RepositoriesDirectory::new(scratch.join("target"));
     std::fs::create_dir(target.root())?;
-    let content = target.open_content()?;
+    let content = target.initialize_content()?;
     let held = content.content_store();
     let started = Instant::now();
     let imported = target.import_network(&bundle, &repositories, &held).await?;
@@ -89,7 +89,7 @@ async fn measure_import(scratch: &Path, changes: usize, recorder: &mut Recorder)
             .map(|entry| ContentId::from_digest(entry.id))
             .collect::<Vec<_>>();
         ensure!(
-            held.existing_ids(&ids)?.len() == ids.len(),
+            held.observe().existing_ids(&ids)?.len() == ids.len(),
             "chunk {index} of the content list is not all in the target"
         );
     }

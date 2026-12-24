@@ -24,6 +24,10 @@ pub enum RepositoryPublicationError {
     MissingContent(wheat_core::ContentId),
     #[error("published immutable closure is incomplete at object {0}")]
     MissingObject(ObjectId),
+    #[error("object store does not provide structural publication authority")]
+    NoStructuralPublicationStore,
+    #[error(transparent)]
+    StructuralDelta(#[from] crate::StructuralDeltaError),
     #[error("invalid persisted references: {0}")]
     InvalidReferences(&'static str),
     #[error(
@@ -77,6 +81,15 @@ where
         &self,
         repository: &Repository,
     ) -> Result<RepositoryClosure, RepositoryPublicationError> {
+        let closure = self.write_closure(repository).await?;
+        self.verify_closure(&closure).await?;
+        Ok(closure)
+    }
+
+    async fn write_closure(
+        &self,
+        repository: &Repository,
+    ) -> Result<RepositoryClosure, RepositoryPublicationError> {
         repository.validate()?;
         let closure = repository.canonical_closure();
         let objects = closure
@@ -87,7 +100,6 @@ where
         self.objects
             .put_batch(&objects, PREPARE_WRITE_CONCURRENCY)
             .await?;
-        self.verify_closure(&closure).await?;
         Ok(closure)
     }
 
@@ -95,7 +107,7 @@ where
         &self,
         repository: &Repository,
     ) -> Result<RepositoryHead, RepositoryPublicationError> {
-        let closure = self.prepare(repository).await?;
+        let closure = self.write_closure(repository).await?;
         self.initialize_root(closure.state.id).await
     }
 
@@ -104,7 +116,7 @@ where
         expected: RepositoryHead,
         repository: &Repository,
     ) -> Result<RepositoryHead, RepositoryPublicationError> {
-        let closure = self.prepare(repository).await?;
+        let closure = self.write_closure(repository).await?;
         self.publish_root(expected, closure.state.id).await
     }
 
@@ -115,8 +127,8 @@ where
         let labels = wheat_core::ViewLabelManifestRecord {
             labels: Default::default(),
         };
-        let envelope = self.prepare_envelope(root, &labels).await?;
-        self.initialize_prepared_envelope(envelope).await
+        let envelope = self.stage_envelope(root, &labels).await?;
+        self.initialize_envelope(envelope).await
     }
 
     pub async fn publish_root(

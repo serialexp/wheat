@@ -8,7 +8,9 @@ use crate::remote_support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use remote_support::{Server, fails, ok, ok_json, serve_repos_dir_configured, write_config};
+use remote_support::{
+    Server, create_repos_dir, fails, ok, ok_json, serve_repos_dir_configured, write_config,
+};
 use wheat_server::access::{Access, AuthConfig, PrincipalConfig, token_hash_hex};
 use wheat_server::config::FileConfig;
 use wheat_server::server::ServerConfig;
@@ -18,10 +20,10 @@ use wheat_store::RepositoriesDirectory;
 /// through `exchange`, with `team/repo` in it.
 fn serve(root: &Path, name: &str, exchange: &Path, server: ServerConfig) -> (Server, PathBuf) {
     let repos = root.join(name);
-    fs::create_dir(&repos).unwrap();
+    let repositories = create_repos_dir(&repos).unwrap();
     tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(RepositoriesDirectory::new(&repos).create_empty("team/repo", "main"))
+        .block_on(repositories.create_empty("team/repo", "main"))
         .unwrap();
     let mut server = server;
     server.exchange_dir = Some(exchange.to_path_buf());
@@ -114,7 +116,7 @@ fn a_network_exported_by_one_server_is_imported_by_another() {
 
     // Into a server that holds nothing of it; its own `team/repo` is another network.
     let second_repos = root.path().join("second");
-    fs::create_dir(&second_repos).unwrap();
+    create_repos_dir(&second_repos).unwrap();
     let mut second_config = ServerConfig::new();
     second_config.exchange_dir = Some(exchange.clone());
     let second = serve_repos_dir_configured(&second_repos, second_config);
@@ -209,7 +211,7 @@ fn bundles_outside_the_exchange_directory_are_refused() {
 
     // Without --exchange-dir nothing is exchanged.
     let repos = root.path().join("plain");
-    fs::create_dir(&repos).unwrap();
+    create_repos_dir(&repos).unwrap();
     let plain = serve_repos_dir_configured(&repos, ServerConfig::new());
     let stderr = fails(
         root.path(),
@@ -316,7 +318,7 @@ fn deleting_a_served_repository_ends_a_move() {
     let names = names_of(exported["message"].as_str().unwrap());
 
     let second_repos = root.path().join("second");
-    fs::create_dir(&second_repos).unwrap();
+    create_repos_dir(&second_repos).unwrap();
     let mut second_config = ServerConfig::new();
     second_config.exchange_dir = Some(exchange.clone());
     let second = serve_repos_dir_configured(&second_repos, second_config);

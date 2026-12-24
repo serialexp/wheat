@@ -21,7 +21,7 @@ use wheat_store::{RepositoriesDirectory, RepositoryDirectory};
 
 /// A directory with `alice/repo` and its fork `bob/repo`.
 async fn forked() -> (tempfile::TempDir, RepositoriesDirectory) {
-    let root = tempfile::tempdir().unwrap();
+    let root = support::repositories_dir();
     let repositories = RepositoriesDirectory::new(root.path());
     repositories
         .create_empty("alice/repo", "main")
@@ -55,7 +55,7 @@ async fn a_fork_is_deleted_while_its_parent_is_served() {
 
 #[tokio::test]
 async fn the_last_repository_goes_with_its_network_once_its_holders_let_go() {
-    let root = tempfile::tempdir().unwrap();
+    let root = support::repositories_dir();
     let repositories = RepositoriesDirectory::new(root.path());
     let placed = repositories
         .create_empty("alice/repo", "main")
@@ -83,7 +83,7 @@ async fn the_last_repository_goes_with_its_network_once_its_holders_let_go() {
 
 #[tokio::test]
 async fn deleting_what_is_not_there_or_not_served_by_a_directory_says_so() {
-    let root = tempfile::tempdir().unwrap();
+    let root = support::repositories_dir();
     let registry = Registry::from_repos_dir(root.path(), RegistryLimits::default()).unwrap();
     assert!(matches!(
         registry.delete("alice/missing").await,

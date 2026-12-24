@@ -1,6 +1,6 @@
 //! Importing a network from a bundle, and adopting a standalone repository.
 
-use crate::network_support;
+use crate::{network_support, repository_directory::installed_locator};
 
 use std::{
     collections::BTreeMap,
@@ -11,11 +11,22 @@ use std::{
 
 use network_support::{Built, Fixture, built, names as listing, publish_change};
 use uuid::Uuid;
-use wheat_core::{ContentId, Repository, RepositoryLocationRecord, Tree, encode_bundle_manifest};
-use wheat_store::{
-    BundleError, ImportError, ImportLimits, PublicationStore, RepositoriesDirectoryError,
-    RepositoryDirectory, RepositoryReader, bundle_structure_directory, read_bundle_manifest,
+use wheat_core::{
+    BundleFileRecord, BundleManifestRecord, ContentId, InventoryRecord, Repository,
+    RepositoryLocationRecord, Tree, encode_bundle_content_chunk, encode_bundle_manifest,
 };
+use wheat_store::{
+    BundleError, ContentStore, ImportError, ImportLimits, PackedObjectStore, PublicationStore,
+    RepositoriesDirectory, RepositoriesDirectoryError, RepositoryDirectory, RepositoryReader,
+    bundle_structure_directory, read_bundle_manifest,
+};
+
+fn import_names(ids: &[Uuid]) -> Vec<(Uuid, String)> {
+    ids.iter()
+        .zip(["carol/one", "dave/two"])
+        .map(|(&id, name)| (id, name.to_owned()))
+        .collect()
+}
 
 /// `built()`'s network exported to a bundle in its fixture, with the names an import
 /// gives its repositories.
@@ -30,23 +41,364 @@ async fn exported() -> (Built, PathBuf, Vec<(Uuid, String)>) {
         .finish(&built.fixture.content.content_store())
         .await
         .unwrap();
-    let names = built
-        .repositories
-        .iter()
-        .zip(["carol/one", "dave/two"])
-        .map(|(repository, name)| (*repository, name.to_owned()))
-        .collect();
+    let names = import_names(&built.repositories);
     (built, bundle, names)
+}
+
+/// Assemble a wire fixture independently of export finalization. The strict
+/// no-reconstruction baseline cannot finish exporting a locator-free structure;
+/// this fixture still reaches the importer's own reconstruction boundary.
+async fn wire_fixture() -> (Built, PathBuf, Vec<(Uuid, String)>) {
+    let built = built().await;
+    let bundle = built.fixture.root().join("wire-fixture");
+    let network = built.fixture.repositories.network(built.network_id);
+    let files = network
+        .files()
+        .unwrap()
+        .into_iter()
+        .map(|file| {
+            let path = file.path;
+            let target = bundle.join("structure").join(&path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let bytes = fs::read(network.root().join(&path)).unwrap();
+            assert_eq!(bytes.len() as u64, file.len);
+            fs::write(target, &bytes).unwrap();
+            BundleFileRecord {
+                path: path
+                    .iter()
+                    .map(|part| part.to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                length: file.len,
+                digest: *blake3::hash(&bytes).as_bytes(),
+            }
+        })
+        .collect();
+    let payload = bundle.join("content");
+    let packed = PackedObjectStore::open_deferred(&payload).unwrap();
+    let source = built.fixture.content.content_store();
+    let target = packed.content_store();
+    let entries = built
+        .contents
+        .iter()
+        .map(|&id| {
+            let bytes = source.get(id).unwrap();
+            assert_eq!(target.put(&bytes).unwrap(), id);
+            InventoryRecord {
+                id: *id.as_bytes(),
+                bytes: bytes.len() as u64,
+            }
+        })
+        .collect::<Vec<_>>();
+    drop(target);
+    packed.close().unwrap();
+    // A wire content source has no working SQLite state. The exact derived
+    // leaves are not included in this fixture's payload.
+    for name in [
+        "catalog.lock",
+        "catalog-locator.sqlite3",
+        "catalog-locator.sqlite3-wal",
+        "catalog-locator.sqlite3-shm",
+        "catalog-locator.sqlite3-journal",
+    ] {
+        match fs::remove_file(payload.join("packed").join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("removing {name}: {error}"),
+        }
+    }
+    let chunk = encode_bundle_content_chunk(entries.iter().copied()).unwrap();
+    fs::create_dir(bundle.join("content.list")).unwrap();
+    fs::write(bundle.join("content.list/000000"), &chunk).unwrap();
+    let manifest = BundleManifestRecord {
+        network: built.network_id,
+        repositories: built.repositories.clone(),
+        files,
+        content_count: entries.len() as u64,
+        content_bytes: entries.iter().map(|entry| entry.bytes).sum(),
+        content_chunks: vec![*blake3::hash(&chunk).as_bytes()],
+    };
+    fs::write(
+        bundle.join("bundle.manifest"),
+        encode_bundle_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let names = import_names(&built.repositories);
+    (built, bundle, names)
+}
+
+#[tokio::test]
+async fn a_wire_install_has_a_checkpointed_locator_before_ordinary_open() {
+    let (built, bundle, names) = wire_fixture().await;
+    let target = Fixture::new();
+    let before = snapshot(&bundle);
+    let installed = target
+        .repositories
+        .import_network(&bundle, &names, &target.content.content_store())
+        .await
+        .expect("a valid locator-free wire bundle must install");
+    assert!(!installed.resumed);
+    drop(installed_locator(
+        &target.repositories.network(built.network_id).storage(),
+    ));
+    assert_holds(&target, &built, &names).await;
+    assert_eq!(snapshot(&bundle), before);
+}
+
+/// The shared store already holds one of the bundle's files, but the write that
+/// put it there never became durable. Every byte is readable; no name may say so.
+#[cfg(feature = "publication-test-faults")]
+#[tokio::test]
+async fn an_import_names_nothing_while_its_content_is_pending() {
+    use wheat_store::publication_fault::capture;
+
+    const DEVICE_FLUSH: &str = "durability.device-flush";
+
+    let (built, bundle, names) = wire_fixture().await;
+    let id = *built.contents.first().unwrap();
+    let bytes = built.fixture.content.content_store().get(id).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = RepositoriesDirectory::new(root.path().join("repos"));
+    fs::create_dir(target.root()).unwrap();
+
+    let create = |name: &str| {
+        PackedObjectStore::create_with_loose_threshold(root.path().join(name), 0).unwrap()
+    };
+    let control = create("control");
+    let (stored, sites) = capture(None, || control.content_store().put(&bytes));
+    assert_eq!(stored.unwrap(), id);
+    let terminal = sites
+        .iter()
+        .rposition(|&site| site == DEVICE_FLUSH)
+        .unwrap();
+    control.close().unwrap();
+
+    let store = create("content");
+    let content = store.content_store();
+    let (stored, _) = capture(Some(terminal), || content.put(&bytes));
+    assert!(stored.is_err(), "the last flush must fail: {stored:?}");
+    assert_eq!(content.get(id).unwrap(), bytes);
+    let refused = target.import_network(&bundle, &names, &content).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!target.network(built.network_id).root().exists());
+    for (_, name) in &names {
+        assert_eq!(target.locate(name).unwrap(), None, "{name} was published");
+    }
+    drop(content);
+    // The pending row is left for recovery at the next open. On macOS a handle that
+    // gave up on a loose write is poisoned as well, and its close reports that.
+    let closed = store.close();
+    if cfg!(target_os = "macos") {
+        assert!(closed.is_err());
+    } else {
+        closed.unwrap();
+    }
+
+    let store = PackedObjectStore::open(root.path().join("content")).unwrap();
+    let content = store.content_store();
+    target
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+    assert_installed(&target, &content, &built, &names).await;
+    drop(content);
+    store.close().unwrap();
+}
+
+#[cfg(feature = "publication-test-faults")]
+#[tokio::test]
+async fn a_crash_during_locator_rebuild_leaves_only_a_private_stage() {
+    use std::{env, process::Command};
+
+    const TEST: &str = "network_import::a_crash_during_locator_rebuild_leaves_only_a_private_stage";
+    const TARGET: &str = "WHEAT_TEST_STAGED_LOCATOR_TARGET";
+    const BUNDLE: &str = "WHEAT_TEST_STAGED_LOCATOR_BUNDLE";
+    const CUT: &str = "WHEAT_STAGED_LOCATOR_TEST_EXIT_AT";
+
+    if let Some(root) = env::var_os(TARGET) {
+        let bundle = PathBuf::from(env::var_os(BUNDLE).unwrap());
+        let manifest = read_bundle_manifest(&bundle).unwrap();
+        let target = RepositoriesDirectory::new(PathBuf::from(root));
+        let content = target.initialize_content().unwrap();
+        let result = target
+            .import_network(
+                &bundle,
+                &import_names(&manifest.repositories),
+                &content.content_store(),
+            )
+            .await;
+        panic!("import unexpectedly returned before the rebuild exit: {result:?}");
+    }
+
+    let (built, bundle, names) = wire_fixture().await;
+    let before = snapshot(&bundle);
+    for cut in [
+        "store.staged-locator.before-commit",
+        "store.staged-locator.rows-committed",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let target = RepositoriesDirectory::new(root.path().join("repos"));
+        fs::create_dir(target.root()).unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(TARGET, target.root())
+            .env(BUNDLE, &bundle)
+            .env(CUT, cut)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{cut} was not reached:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let network = target.network(built.network_id);
+        assert!(
+            !network.root().exists(),
+            "{cut}: private network was published"
+        );
+        for (_, name) in &names {
+            assert_eq!(
+                target.locate(name).unwrap(),
+                None,
+                "{cut}: {name} was published"
+            );
+        }
+        let stages = target
+            .root()
+            .join(".wheat-imports")
+            .join(built.network_id.simple().to_string());
+        let marked: Vec<_> = fs::read_dir(stages)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("stage.marker").is_file())
+            .collect();
+        let [crashed] = marked.as_slice() else {
+            panic!("{cut}: expected one marked stage, got {marked:?}");
+        };
+        let partial = crashed
+            .join("storage")
+            .join(crate::repository_directory::LOCATOR);
+        let staged = wheat_store::NetworkDirectory::new(crashed);
+        let refused = staged.open_store().unwrap_err();
+        assert!(
+            matches!(&refused, wheat_store::ObjectStoreError::Integrity(detail)
+            if detail.contains("interrupted private locator reconstruction")),
+            "{cut}: {refused:?}"
+        );
+        // Keep the old inode live so the filesystem cannot recycle its identity
+        // and obscure whether the retry replaced the partial database.
+        #[cfg(unix)]
+        let partial = fs::File::open(partial).unwrap();
+        #[cfg(not(unix))]
+        assert!(partial.is_file(), "{cut}: no private locator was created");
+
+        let store = target.open_content().unwrap();
+        let content = store.content_store();
+        let installed = target
+            .import_network(&bundle, &names, &content)
+            .await
+            .unwrap();
+        assert!(
+            !installed.resumed,
+            "{cut}: the install resumed partial authority"
+        );
+        assert!(
+            !crashed.exists(),
+            "{cut}: the owned crashed stage was not discarded"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let partial = partial.metadata().unwrap();
+            let installed =
+                fs::metadata(network.storage().join(crate::repository_directory::LOCATOR)).unwrap();
+            assert_ne!(
+                (installed.dev(), installed.ino()),
+                (partial.dev(), partial.ino()),
+                "{cut}: retry installed the partial locator"
+            );
+        }
+        drop(installed_locator(&network.storage()));
+        assert_installed(&target, &content, &built, &names).await;
+        drop(content);
+        store.close().unwrap();
+        assert_eq!(snapshot(&bundle), before, "{cut}: wire source was mutated");
+    }
+}
+
+#[tokio::test]
+async fn wire_manifest_cannot_name_locator_or_repack_authority() {
+    let (_built, bundle, names) = wire_fixture().await;
+    let target = Fixture::new();
+    let manifest = read_bundle_manifest(&bundle).unwrap();
+    // Check aliases on every platform: the wire path contract is independent
+    // of whether this particular volume folds ASCII case.
+    for path in [
+        "storage/packed/catalog-locator.sqlite3",
+        "storage/PACKED/CATALOG-LOCATOR.SQLITE3-wal",
+        "storage/packed/catalog-locator.sqlite3-shm",
+        "storage/packed/catalog-locator.sqlite3-journal",
+        "storage/packed/repack.intent",
+        "storage/packed/REPACK.INTENT/child",
+    ] {
+        let supplied = bundle_structure_directory(&bundle).join(path);
+        fs::create_dir_all(supplied.parent().unwrap()).unwrap();
+        let bytes = b"local authority must not be admitted, even with an exact wire digest";
+        fs::write(&supplied, bytes).unwrap();
+        let mut altered = manifest.clone();
+        altered.files.push(BundleFileRecord {
+            path: path.into(),
+            length: bytes.len() as u64,
+            digest: *blake3::hash(bytes).as_bytes(),
+        });
+        fs::write(
+            bundle.join("bundle.manifest"),
+            encode_bundle_manifest(&altered).unwrap(),
+        )
+        .unwrap();
+        let error = target
+            .repositories
+            .import_network(&bundle, &names, &target.content.content_store())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ImportError::InvalidPath(ref rejected) if rejected == path),
+            "{path}: {error:?}"
+        );
+        assert!(!target.repositories.root().join("networks").exists());
+        assert!(!target.repositories.root().join(".wheat-imports").exists());
+        assert_eq!(fs::read(&supplied).unwrap(), bytes);
+        fs::remove_file(supplied).unwrap();
+    }
 }
 
 /// Whether `target` holds an imported `built`: its heads, names and content, and the
 /// network validates against `target`'s content.
 async fn assert_holds(target: &Fixture, built: &Built, names: &[(Uuid, String)]) {
-    let network = target.repositories.network(built.network_id);
+    assert_installed(
+        &target.repositories,
+        &target.content.content_store(),
+        built,
+        names,
+    )
+    .await;
+}
+
+async fn assert_installed(
+    target: &RepositoriesDirectory,
+    content: &ContentStore,
+    built: &Built,
+    names: &[(Uuid, String)],
+) {
+    let network = target.network(built.network_id);
     assert_eq!(network.repositories().unwrap(), built.repositories);
     for ((repository, name), head) in names.iter().zip(&built.heads) {
         assert_eq!(
-            target.repositories.locate(name).unwrap(),
+            target.locate(name).unwrap(),
             Some(RepositoryLocationRecord {
                 network: built.network_id,
                 repository: *repository,
@@ -54,7 +406,6 @@ async fn assert_holds(target: &Fixture, built: &Built, names: &[(Uuid, String)])
         );
         assert_eq!(network.publications(*repository).read().unwrap(), *head);
     }
-    let content = target.content.content_store();
     for id in &built.contents {
         assert_eq!(
             content.get(*id).unwrap(),
@@ -62,7 +413,7 @@ async fn assert_holds(target: &Fixture, built: &Built, names: &[(Uuid, String)])
         );
     }
     let pool = network.open_store().unwrap();
-    let reader = RepositoryReader::new(&pool, &content);
+    let reader = RepositoryReader::new(&pool, content);
     for head in &built.heads {
         let state = reader.envelope(head.envelope).await.unwrap().state;
         reader.validate_complete(state).await.unwrap();
@@ -95,6 +446,9 @@ async fn an_imported_network_keeps_its_ids_heads_and_content() {
             .zip(built.heads.iter().copied())
             .collect::<Vec<_>>()
     );
+    drop(installed_locator(
+        &target.repositories.network(built.network_id).storage(),
+    ));
     assert_holds(&target, &built, &names).await;
     // Even on writable media, import must not create locks, update indexes,
     // rewrite authority, or remove source entries.
@@ -527,6 +881,38 @@ async fn an_import_that_stopped_before_the_names_is_finished_by_the_next() {
             .unwrap()
             .resumed
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_import_resume_refuses_a_visible_network_without_its_locator() {
+    let (built, bundle, names) = wire_fixture().await;
+    let target = Fixture::new();
+    let content = target.content.content_store();
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+    fs::remove_dir_all(target.repositories.root().join("names")).unwrap();
+    let network = target.repositories.network(built.network_id);
+    let locator = network.storage().join(crate::repository_directory::LOCATOR);
+    fs::remove_file(&locator).unwrap();
+    let installed = snapshot(network.root());
+    let error = target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ImportError::Io(ref error) if error.kind() == std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    for (_, name) in &names {
+        assert_eq!(target.repositories.locate(name).unwrap(), None);
+    }
+    assert!(!locator.exists());
+    assert_eq!(snapshot(network.root()), installed);
 }
 
 #[tokio::test]
@@ -967,6 +1353,7 @@ async fn an_adopted_repository_gets_a_network_of_its_own() {
         Some(placed.location)
     );
     let network = target.repositories.network(placed.location.network);
+    drop(installed_locator(&network.storage()));
     assert_eq!(
         network.repositories().unwrap(),
         [placed.location.repository]

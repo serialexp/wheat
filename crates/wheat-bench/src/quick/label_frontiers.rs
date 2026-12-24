@@ -49,7 +49,7 @@ struct Checkpoint {
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let checkpoints = context
         .scale
-        .pick(vec![1_000, 10_000, LARGEST], vec![20, 60]);
+        .pick(vec![1_000, 10_000, LARGEST], vec![10, 30]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
 
@@ -71,7 +71,7 @@ async fn measure_history(
     recorder: &mut Recorder,
 ) -> Result<Vec<Checkpoint>> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(&root.join("store"))?;
+    let scratch = Scratch::create(&root.join("store"))?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

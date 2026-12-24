@@ -59,7 +59,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     build_git_history(&git_root, &objects)?;
     recorder.wall("fixture", started.elapsed().as_secs_f64());
 
-    let scratch = Scratch::open(&context.scratch.join("wheat"))?;
+    let scratch = Scratch::create(&context.scratch.join("wheat"))?;
     let journal = context.scratch.join("import.sqlite");
     let options = StageImportOptions {
         blob_resolver: Some(&store),
@@ -90,7 +90,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     recorder.wall("stage", started.elapsed().as_secs_f64());
     recorder.peak_rss("stage", peak.take()?);
     ensure!(
-        scratch.content.contains(large.content),
+        scratch.content.observe().observed_contains(large.content),
         "the large object was not stored as itself"
     );
 

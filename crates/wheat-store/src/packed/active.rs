@@ -315,6 +315,7 @@ pub(crate) struct ActiveSegment {
     directory: Arc<PrivateDirectory>,
     name: OsString,
     file: File,
+    content_file: Option<Arc<File>>,
     state: ActivePublishedState,
     entries: Vec<SegmentIndexEntry>,
     io_buffer: Vec<u8>,
@@ -360,6 +361,7 @@ impl ActiveSegment {
             directory,
             name,
             file,
+            content_file: None,
             state,
             entries,
             io_buffer: Vec::with_capacity(IO_BUFFER_SIZE),
@@ -406,6 +408,20 @@ impl ActiveSegment {
         let length = file.metadata()?.len();
         let Scanned { state, entries } = scan(&mut file, length)?;
         Ok(Self::new(directory, name, file, state, entries))
+    }
+
+    /// A copy must end exactly at an authenticated frame (or the empty header).
+    /// Unlike recovery, this never accepts or truncates a torn suffix.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn scan_exact(
+        mut file: File,
+    ) -> Result<(ActivePublishedState, Vec<SegmentIndexEntry>), ActiveError> {
+        let length = file.metadata()?.len();
+        let Scanned { state, entries } = scan(&mut file, length)?;
+        if state.total_length != length {
+            return Err(ActiveError::Corrupt("copied log has an unverified end"));
+        }
+        Ok((state, entries))
     }
 
     pub(crate) fn state(&self) -> ActivePublishedState {
@@ -593,6 +609,55 @@ impl ActiveSegment {
     pub(crate) fn entry(&self, namespace: u8, digest: [u8; 32]) -> Option<&SegmentIndexEntry> {
         self.find_entry(namespace, digest)
             .map(|index| &self.entries[index])
+    }
+
+    pub(super) fn select_content(
+        &mut self,
+        digest: [u8; 32],
+    ) -> Result<
+        Option<(
+            SegmentIndexEntry,
+            super::content_read::SelectedSegmentContent,
+        )>,
+        ActiveError,
+    > {
+        let Some(index) = self.find_entry(super::segment::CONTENT_NAMESPACE, digest) else {
+            return Ok(None);
+        };
+        let entry = &self.entries[index];
+        let selected = super::content_read::SelectedSegmentContent::new(
+            entry,
+            &mut self.file,
+            &mut self.content_file,
+        )?;
+        Ok(Some((entry.clone(), selected)))
+    }
+
+    /// Binds a published record to its range of the held log without reading
+    /// it. Every active record is stored whole, so this is one index search.
+    pub(super) fn select_record(
+        &mut self,
+        namespace: u8,
+        digest: [u8; 32],
+    ) -> Result<
+        Option<(
+            SegmentIndexEntry,
+            super::content_read::SelectedSegmentRecord,
+        )>,
+        ActiveError,
+    > {
+        let Some(index) = self.find_entry(namespace, digest) else {
+            return Ok(None);
+        };
+        let entry = &self.entries[index];
+        let range = super::content_read::ContentRange::select(
+            &mut self.file,
+            &mut self.content_file,
+            entry.offset,
+            entry.stored_length,
+        )?;
+        let selected = super::content_read::SelectedSegmentRecord::whole(entry, range)?;
+        Ok(Some((entry.clone(), selected)))
     }
 
     /// Reads through the index verified when this active segment was created,

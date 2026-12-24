@@ -1,0 +1,62 @@
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.journal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.journal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.journal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.journal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.database.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.database.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777233 witness_inode=9034952 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE complete_many: wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE complete_many: wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.database.base-sync" device=16777233 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.database.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777233 witness_inode=9034952 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777233 witness_inode=9034952 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777233 witness_inode=9034952 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777233 witness_inode=9034952 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.journal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.journal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.journal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.journal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.database.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.database.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777252 witness_inode=253763 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE complete_many: wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE complete_many: wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.wal.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.wal.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite::vfs::methods: strict SQLite file sync site="sqlite.strict.database.base-sync" device=16777252 flags=2 delegated_flags=2 code=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.database.device-sync" device=16777252 witness_inode=253763 success=true
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777252 witness_inode=253763 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777252 witness_inode=253763 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777252 witness_inode=253763 success=true
+DEBUG wheat_git::journal::connection: import journal WAL adoption busy=0 log=0 checkpointed=0
+TRACE wheat_store::strict_sqlite: strict SQLite device sync site="sqlite.strict.delete.device-sync" device=16777252 witness_inode=253763 success=true

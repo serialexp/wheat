@@ -1,8 +1,12 @@
 //! Joining two envelopes that grew apart from shared history.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use async_trait::async_trait;
+use object_store::memory::InMemory;
 use wheat_core::*;
 use wheat_store::*;
 
@@ -35,6 +39,10 @@ struct CountingStore<S> {
 
 #[async_trait]
 impl<S: ImmutableObjectStore> ImmutableObjectStore for CountingStore<S> {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -63,7 +71,7 @@ impl<S: ImmutableObjectStore> ImmutableObjectStore for CountingStore<S> {
 
 struct Stores {
     dir: tempfile::TempDir,
-    objects: CountingStore<LooseObjectStore>,
+    objects: CountingStore<ObjectStoreAdapter>,
     content: ContentStore,
     /// Change ids come from a counter, so the maps keyed by them have the same shape on
     /// every run. Like UUIDv7 ids they grow with creation order, which is the canonical
@@ -81,10 +89,9 @@ impl Stores {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let objects = CountingStore {
-            inner: LooseObjectStore::with_durability(
-                dir.path().join("objects"),
-                Durability::Deferred,
-            ),
+            // In memory: a loose store would sync each record of the shared history on
+            // its own.
+            inner: ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects"),
             reads: AtomicUsize::new(0),
         };
         let content = ContentStore::new(dir.path().join("content"));
@@ -96,7 +103,7 @@ impl Stores {
         }
     }
 
-    fn reader(&self) -> RepositoryReader<'_, CountingStore<LooseObjectStore>> {
+    fn reader(&self) -> RepositoryReader<'_, CountingStore<ObjectStoreAdapter>> {
         RepositoryReader::new(&self.objects, &self.content)
     }
 

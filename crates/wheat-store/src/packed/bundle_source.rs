@@ -29,7 +29,7 @@ use super::{
 use crate::{
     ContentStore, ContentStoreError, Durability, ObjectStoreError,
     codec::{self, Codec, EnvelopeHeader},
-    content_store::{ContentBackend, StoredContent, codec_error, envelope_file_error},
+    content_store::{ContentReadBackend, StoredContent, codec_error, envelope_file_error},
     directory_fs::Directory,
 };
 
@@ -69,6 +69,7 @@ struct Scratch {
     db: Connection,
     _file: NamedTempFile,
     handles: VecDeque<(usize, File)>,
+    handle_limit: usize,
     #[cfg(test)]
     work: Work,
 }
@@ -86,14 +87,15 @@ struct Work {
 }
 
 impl Scratch {
-    fn new() -> Result<Self, CatalogError> {
+    fn new(handle_limit: usize) -> Result<Self, CatalogError> {
         let file = NamedTempFile::new()?;
         let db = Connection::open(file.path())?;
         db.execute_batch(SCHEMA)?;
         Ok(Self {
             db,
             _file: file,
-            handles: VecDeque::with_capacity(SEGMENT_HANDLES),
+            handles: VecDeque::with_capacity(handle_limit),
+            handle_limit,
             #[cfg(test)]
             work: Work::default(),
         })
@@ -106,7 +108,7 @@ impl Scratch {
     }
 
     fn evict_if_full(&mut self) {
-        if self.handles.len() == SEGMENT_HANDLES {
+        if self.handles.len() == self.handle_limit {
             self.handles.pop_front();
         }
     }
@@ -150,19 +152,44 @@ impl BundleSource {
         content: &Directory,
         path: PathBuf,
     ) -> Result<ContentStore, ObjectStoreError> {
-        let source = Self::index(content).map_err(|error| match error {
-            CatalogError::Io(error) => ObjectStoreError::Io(error),
-            CatalogError::Database(error) => ObjectStoreError::Backend(error.to_string()),
-            error => ObjectStoreError::Integrity(error.to_string()),
-        })?;
-        Ok(ContentStore::with_backend(
+        Self::open_with_handle_limit(content, path, SEGMENT_HANDLES)
+    }
+
+    /// Export validation holds a second packed reader; leave its descriptors room.
+    pub(crate) fn open_for_validation(
+        content: &Directory,
+        path: PathBuf,
+    ) -> Result<ContentStore, ObjectStoreError> {
+        Self::open_with_handle_limit(content, path, 2)
+    }
+
+    fn open_with_handle_limit(
+        content: &Directory,
+        path: PathBuf,
+        handle_limit: usize,
+    ) -> Result<ContentStore, ObjectStoreError> {
+        let source =
+            Self::index_with_handle_limit(content, handle_limit).map_err(|error| match error {
+                CatalogError::Io(error) => ObjectStoreError::Io(error),
+                CatalogError::Database(error) => ObjectStoreError::Backend(error.to_string()),
+                error => ObjectStoreError::Integrity(error.to_string()),
+            })?;
+        Ok(ContentStore::with_read_backend(
             path,
             Arc::new(source),
             Durability::Deferred,
         ))
     }
 
+    #[cfg(all(test, unix))]
     fn index(content: &Directory) -> Result<Self, CatalogError> {
+        Self::index_with_handle_limit(content, SEGMENT_HANDLES)
+    }
+
+    fn index_with_handle_limit(
+        content: &Directory,
+        handle_limit: usize,
+    ) -> Result<Self, CatalogError> {
         let packed = content.child(OsStr::new("packed"))?;
         for unfinished in [SESSION_FILE, REPACK_INTENT_FILE, NEXT_ACTIVE_FILE] {
             if packed.contains(OsStr::new(unfinished))? {
@@ -216,12 +243,12 @@ impl BundleSource {
             Err(error) => return Err(error.into()),
         };
 
-        let mut scratch = Scratch::new()?;
+        let mut scratch = Scratch::new(handle_limit)?;
         // One private build transaction, not a durable commit per row or segment.
         let transaction = scratch.db.transaction()?;
         let mut insert = transaction.prepare(INSERT)?;
         for (index, source) in descriptors.iter().enumerate() {
-            if scratch.handles.len() == SEGMENT_HANDLES {
+            if scratch.handles.len() == handle_limit {
                 scratch.handles.pop_front();
             }
             let reader = SegmentReader::open(open_segment(&segments, source)?)?;
@@ -269,7 +296,7 @@ impl BundleSource {
             }
             // Retain only the file. Drop this segment's authenticated entry arrays
             // before reading the next segment, even if its descriptor stays cached.
-            scratch.handles.push_back((index, reader.into_file()));
+            scratch.handles.push_back((index, reader.into_file()?));
             #[cfg(test)]
             {
                 scratch.work.peak_handles = scratch.work.peak_handles.max(scratch.handles.len());
@@ -367,11 +394,7 @@ impl BundleSource {
     }
 }
 
-impl ContentBackend for BundleSource {
-    fn put_many(&self, _: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "bundle source is read-only").into())
-    }
-
+impl ContentReadBackend for BundleSource {
     fn get_stored(&self, id: ContentId) -> Result<StoredContent, ContentStoreError> {
         if let Some(stored) = self.read_packed(id)? {
             return Ok(stored);
@@ -451,7 +474,8 @@ mod tests {
     const RECORDS: usize = 512;
 
     fn bytes(segment: usize, record: usize) -> [u8; 8] {
-        ((segment * RECORDS + record) as u64).to_le_bytes()
+        let text = format!("{:08}", segment * RECORDS + record);
+        text.into_bytes().try_into().unwrap()
     }
 
     fn fixture(segments: usize) -> (tempfile::TempDir, Vec<PhysicalSegmentDescriptor>) {
@@ -557,6 +581,25 @@ mod tests {
         assert_eq!(scratch.work.reopened, SEGMENTS);
         assert_eq!(scratch.work.range_reads, 2 * SEGMENTS);
         assert_eq!(scratch.work.range_bytes, 2 * SEGMENTS * 8);
+    }
+
+    #[test]
+    fn export_validation_reuses_a_small_segment_cache() {
+        let (dir, _) = fixture(SEGMENTS);
+        let held = Directory::open(dir.path()).unwrap();
+        let source = BundleSource::index_with_handle_limit(&held, 2).unwrap();
+        for segment in 0..SEGMENTS {
+            let raw = bytes(segment, 0);
+            let StoredContent::Verified(blob) = source.get_stored(ContentId::of(&raw)).unwrap()
+            else {
+                panic!("expected a verified range");
+            };
+            assert_eq!(blob.bytes(), raw);
+        }
+        let scratch = source.scratch();
+        assert_eq!(scratch.work.peak_handles, 2);
+        assert_eq!(scratch.work.authenticated, SEGMENTS);
+        assert_eq!(scratch.work.range_reads, SEGMENTS);
     }
 
     #[test]

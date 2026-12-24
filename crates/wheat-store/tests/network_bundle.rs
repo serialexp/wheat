@@ -1,15 +1,13 @@
 //! Exporting a fork network as a bundle: structure apart from content.
 
-use crate::network_support;
+use crate::network_support::{Fixture, built, files_under, names};
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use network_support::{built, files_under, names};
 use uuid::Uuid;
-use wheat_core::ContentId;
+use wheat_core::{ContentId, decode_repository_head};
 use wheat_store::{
-    BundleError, ContentStore, ExportLimits, NetworkDirectory, PackedObjectStore, PublicationStore,
-    RepositoryDirectoryError, RepositoryReader, bundle_content_directory,
+    BundleError, ContentStore, ExportLimits, NetworkDirectory, RepositoryDirectoryError,
     bundle_structure_directory, read_bundle_content_chunk, read_bundle_manifest,
 };
 
@@ -45,9 +43,15 @@ async fn an_exported_network_has_its_structure_every_head_and_its_content_once()
     let manifest = export.finish(&source).await.unwrap();
 
     // Nothing a running store keeps is left in it, and nothing else is beside it.
-    for name in files_under(&bundle) {
+    let wire_files = || {
+        let mut files = files_under(&bundle);
+        files.sort();
+        files
+    };
+    let before = wire_files();
+    for name in &before {
         assert!(
-            name != "catalog.lock" && !name.ends_with(".sqlite3"),
+            name != "catalog.lock" && !name.starts_with("catalog-locator.sqlite3"),
             "{name} is in the bundle"
         );
     }
@@ -72,29 +76,43 @@ async fn an_exported_network_has_its_structure_every_head_and_its_content_once()
     assert_eq!(manifest.content_count, 4);
     assert_eq!(manifest.content_bytes, bytes);
 
-    // The content is in the bundle's own store.
-    let content = PackedObjectStore::open(bundle_content_directory(&bundle)).unwrap();
-    let held = content.content_store();
-    for id in &built.contents {
-        assert_eq!(held.get(*id).unwrap(), source.get(*id).unwrap());
-    }
-    drop(held);
-    content.close().unwrap();
-
-    // The structure is the network: it opens, with the heads the source has.
+    // The wire structure carries the same heads. The import fixture checks
+    // reachable structure and content through the verified bundle reader;
+    // don't open either wire store as an ordinary writable store here.
+    assert!(
+        manifest
+            .files
+            .iter()
+            .all(|file| !file.path.contains("catalog-locator.sqlite3"))
+    );
     let copy = NetworkDirectory::new(bundle_structure_directory(&bundle));
     assert_eq!(copy.repositories().unwrap(), built.repositories);
     for (repository, head) in built.repositories.iter().zip(&built.heads) {
-        assert_eq!(copy.publications(*repository).read().unwrap(), *head);
+        let bytes = fs::read(copy.head(*repository)).unwrap();
+        let actual = decode_repository_head(&bytes).unwrap();
+        assert_eq!(actual.generation, head.generation);
+        assert_eq!(actual.envelope, head.envelope);
     }
-    let pool = copy.open_store().unwrap();
-    let pool_content = pool.content_store();
-    let reader = RepositoryReader::new(&pool, &pool_content);
-    for head in &built.heads {
-        reader.envelope(head.envelope).await.unwrap();
+
+    // Exercise the read-only wire reader on this exact export, which must remain
+    // locator-free even after its logical content has been consumed.
+    let target = Fixture::new();
+    let names = built
+        .repositories
+        .iter()
+        .zip(["target/one", "target/two"])
+        .map(|(&id, name)| (id, name.to_owned()))
+        .collect::<Vec<_>>();
+    let content = target.content.content_store();
+    target
+        .repositories
+        .import_network(&bundle, &names, &content)
+        .await
+        .unwrap();
+    for id in &built.contents {
+        assert_eq!(content.get(*id).unwrap(), source.get(*id).unwrap());
     }
-    drop(pool_content);
-    pool.close().unwrap();
+    assert_eq!(wire_files(), before);
 }
 
 #[tokio::test]

@@ -246,6 +246,10 @@ struct Pool {
 
 #[async_trait]
 impl ImmutableObjectStore for Pool {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.objects.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,

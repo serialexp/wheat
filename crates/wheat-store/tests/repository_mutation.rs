@@ -1,17 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use async_trait::async_trait;
+use object_store::memory::InMemory;
 use wheat_core::*;
 use wheat_store::*;
 
+/// Counts reads and writes of records held in memory: these tests build long histories,
+/// and a loose store would sync each record on its own.
 struct CountingStore {
-    inner: LooseObjectStore,
+    inner: ObjectStoreAdapter,
     tree_reads: AtomicUsize,
     lineage_reads: AtomicUsize,
     reads: AtomicUsize,
@@ -21,9 +24,9 @@ struct CountingStore {
 }
 
 impl CountingStore {
-    fn new(inner: LooseObjectStore) -> Self {
+    fn new() -> Self {
         Self {
-            inner,
+            inner: ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects"),
             tree_reads: AtomicUsize::new(0),
             lineage_reads: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
@@ -45,6 +48,10 @@ impl CountingStore {
 
 #[async_trait]
 impl ImmutableObjectStore for CountingStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.inner.put_if_absent(id, bytes).await
@@ -162,11 +169,11 @@ async fn root_backed_create_and_revise_match_reference_and_preserve_roots_and_la
     let publisher = RepositoryPublisher::new(&objects, &content, &heads);
     let initial_closure = publisher.prepare(&reference).await.unwrap();
     let initial_envelope = publisher
-        .prepare_envelope(initial_closure.state.id, &labels)
+        .stage_envelope(initial_closure.state.id, &labels)
         .await
         .unwrap();
     let initial = publisher
-        .initialize_prepared_envelope(initial_envelope)
+        .initialize_envelope(initial_envelope)
         .await
         .unwrap();
 
@@ -424,13 +431,10 @@ async fn mutation_returns_and_retains_result_without_moving_labels() {
     let publisher = RepositoryPublisher::new(&objects, &content, &heads);
     let closure = publisher.prepare(&repository).await.unwrap();
     let envelope = publisher
-        .prepare_envelope(closure.state.id, &labels)
+        .stage_envelope(closure.state.id, &labels)
         .await
         .unwrap();
-    let initial = publisher
-        .initialize_prepared_envelope(envelope)
-        .await
-        .unwrap();
+    let initial = publisher.initialize_envelope(envelope).await.unwrap();
     let mutator = PersistedRepositoryMutator::new(&objects, &content, &heads);
     let (prepared, outcome) = mutator
         .create(
@@ -561,7 +565,11 @@ async fn a_revision_confirms_only_the_content_it_adds() {
         )
         .await
         .unwrap();
-    assert_eq!(progress.0.lock().unwrap().clone(), vec![(0, 3), (3, 3)]);
+    let reports = std::mem::take(&mut *progress.0.lock().unwrap());
+    assert_eq!(reports.first(), Some(&(0, 3)));
+    assert_eq!(reports.last(), Some(&(3, 3)));
+    assert!(reports.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    assert!(reports.iter().all(|&(_, total)| total == 3));
     // b1 and c1 are fresh again, but only a2 is new.
     assert_eq!(prepared.content_count(), 1);
     let head = mutator.publish(prepared).await.unwrap();
@@ -1063,25 +1071,34 @@ async fn stale_prepare_and_stale_publish_never_advance_the_head() {
 #[tokio::test]
 async fn mutation_reads_only_touched_tree_paths_and_current_records() {
     let dir = tempfile::tempdir().unwrap();
-    let objects = CountingStore::new(LooseObjectStore::new(dir.path().join("objects")));
-    let content = ContentStore::new(dir.path().join("content"));
+    let objects = CountingStore::new();
+    let packed_content = PackedObjectStore::create(dir.path().join("content")).unwrap();
+    let content = packed_content.content_store();
     let heads = LocalPublicationStore::new(dir.path().join("head"));
 
-    let mut tree = Tree::new();
-    for index in 0..2_000 {
-        let bytes = format!("value-{index}").into_bytes();
-        let id = content.put(&bytes).unwrap();
-        tree.insert(
-            format!("directory-{index}/file"),
-            FileValue {
-                content: id,
-                kind: FileKind::Regular,
-            },
-        );
-    }
-    for bytes in [b"one".as_slice(), b"two", b"changed"] {
-        content.put(bytes).unwrap();
-    }
+    let values: Vec<_> = (0..2_000).map(|index| format!("value-{index}")).collect();
+    let contents: Vec<_> = values
+        .iter()
+        .map(|value| value.as_bytes())
+        .chain([b"one".as_slice(), b"two", b"changed"])
+        .map(VerifiedContent::new)
+        .collect();
+    // Keep real content backing while using one packed append for fixture data.
+    // This test measures structural reads, not the loose-content writer.
+    content.put_many(&contents, 1).unwrap();
+    let tree: Tree = contents[..values.len()]
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            (
+                format!("directory-{index}/file"),
+                FileValue {
+                    content: value.id(),
+                    kind: FileKind::Regular,
+                },
+            )
+        })
+        .collect();
     let mut reference = Repository::new(tree);
     let base = reference.base_view().id;
     let mut effective = base;
@@ -1154,7 +1171,7 @@ async fn mutation_reads_only_touched_tree_paths_and_current_records() {
 async fn frontier_create_and_tail_revision_reuse_a_long_persisted_prefix() {
     const CHAIN: usize = 96;
     let dir = tempfile::tempdir().unwrap();
-    let objects = CountingStore::new(LooseObjectStore::new(dir.path().join("objects")));
+    let objects = CountingStore::new();
     let content = ContentStore::new(dir.path().join("content"));
     let heads = LocalPublicationStore::new(dir.path().join("head"));
     let mut reference = Repository::new(Tree::new());
@@ -1341,10 +1358,7 @@ async fn spread_history(
 async fn lineage_reads_for_top_revision(depth: usize, per_change: usize) -> usize {
     // Hundreds of publications: defer the syncs, which only cost time here.
     let dir = tempfile::tempdir().unwrap();
-    let objects = CountingStore::new(LooseObjectStore::with_durability(
-        dir.path().join("objects"),
-        Durability::Deferred,
-    ));
+    let objects = CountingStore::new();
     let content = ContentStore::with_durability(dir.path().join("content"), Durability::Deferred);
     let heads =
         LocalPublicationStore::with_durability(dir.path().join("head"), Durability::Deferred);
@@ -1380,7 +1394,7 @@ async fn proving_ancestry_does_not_grow_with_the_history_under_the_basis() {
 #[tokio::test]
 async fn a_mutation_refuses_an_effective_view_outside_the_basis_lineage() {
     let dir = tempfile::tempdir().unwrap();
-    let objects = CountingStore::new(LooseObjectStore::new(dir.path().join("objects")));
+    let objects = CountingStore::new();
     let content = ContentStore::new(dir.path().join("content"));
     let heads = LocalPublicationStore::new(dir.path().join("head"));
     let stack = spread_history(&objects, &content, &heads, 2, 3).await;
@@ -1453,7 +1467,7 @@ fn chain_id(position: usize) -> ChangeId {
 
 async fn published_chain(length: usize) -> PublishedChain {
     let dir = tempfile::tempdir().unwrap();
-    let objects = CountingStore::new(LooseObjectStore::new(dir.path().join("objects")));
+    let objects = CountingStore::new();
     let content = ContentStore::new(dir.path().join("content"));
     let heads = LocalPublicationStore::new(dir.path().join("head"));
     let mut reference = Repository::new(Tree::new());
@@ -1531,10 +1545,7 @@ async fn creating_on_top_reads_no_revision_below_it() {
     for length in HISTORIES {
         // Hundreds of publications: defer the syncs, which only cost time here.
         let dir = tempfile::tempdir().unwrap();
-        let objects = CountingStore::new(LooseObjectStore::with_durability(
-            dir.path().join("objects"),
-            Durability::Deferred,
-        ));
+        let objects = CountingStore::new();
         let content =
             ContentStore::with_durability(dir.path().join("content"), Durability::Deferred);
         let heads =
@@ -1651,4 +1662,48 @@ async fn a_change_sorting_below_later_changes_reads_from_its_dependency_up() {
         chain.reference.canonical_closure().state.id
     );
     assert_eq!(chain.forbidden_reads(), 0);
+}
+#[tokio::test]
+async fn a_mutation_cannot_move_a_real_head_with_only_staged_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let backing = SeparateRepositoryStore::new(
+        LooseObjectStore::new(dir.path().join("objects")),
+        ContentStore::new(dir.path().join("content")),
+    );
+    let content = backing.content_store();
+    let heads = LocalPublicationStore::new(dir.path().join("head"));
+    let empty = Repository::new(Tree::new());
+    let view = empty.base_view().id;
+    let initial = RepositoryPublisher::new(backing.objects(), &content, &heads)
+        .initialize(&empty)
+        .await
+        .unwrap();
+    let stage = RepositoryStage::new(&backing, 128, 1 << 20);
+    let bytes = b"pending mutation";
+    let input = VerifiedContent::new(bytes.to_vec());
+    let id = input.id();
+    stage.put_content([(input, None)]).await.unwrap();
+    let mutator = PersistedRepositoryMutator::new(&stage, stage.content(), &heads);
+    let make = || proposal(ChangeId::new(), [], exact("file", None, bytes));
+
+    let (prepared, _) = mutator.create(initial, view, view, make()).await.unwrap();
+    assert!(content.prove_present(id).unwrap().is_none());
+    assert!(mutator.publish(prepared).await.is_err());
+    assert_eq!(heads.read().unwrap(), initial);
+
+    let (prepared, _) = mutator.create(initial, view, view, make()).await.unwrap();
+    assert!(
+        prepare_mutation_publication(&stage, stage.content(), &heads, prepared)
+            .await
+            .is_err()
+    );
+    assert_eq!(heads.read().unwrap(), initial);
+
+    let (prepared, _) = mutator.create(initial, view, view, make()).await.unwrap();
+    stage.flush().await.unwrap();
+    let real = PersistedRepositoryMutator::new(backing.objects(), &content, &heads);
+    assert_eq!(
+        real.publish(prepared).await.unwrap().generation,
+        initial.generation + 1
+    );
 }

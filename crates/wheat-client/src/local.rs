@@ -165,7 +165,7 @@ pub fn initialize(root: &Path) -> Result<()> {
     }
     verified_path::verify_directory(&directory, root)?;
     let heads = LocalPublicationStore::new(root.join("repository.head"));
-    let objects = PackedObjectStore::open(root.join("storage"))?;
+    let objects = PackedObjectStore::create(root.join("storage"))?;
     let content = objects.content_store();
     runtime()?.block_on(async {
         let publisher = RepositoryPublisher::new(&objects, &content, &heads);
@@ -174,10 +174,8 @@ pub fn initialize(root: &Path) -> Result<()> {
         let closure = publisher.prepare(&repository).await?;
         let labels = wheat_core::ViewLabelManifestRecord::new([("main", base)])
             .map_err(wheat_store::ObjectStoreError::from)?;
-        let envelope = publisher
-            .prepare_envelope(closure.state.id, &labels)
-            .await?;
-        publisher.initialize_prepared_envelope(envelope).await
+        let envelope = publisher.stage_envelope(closure.state.id, &labels).await?;
+        publisher.initialize_envelope(envelope).await
     })?;
     Ok(())
 }

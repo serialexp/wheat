@@ -10,7 +10,9 @@ use serde_json::Value;
 use wheat_server::server::ServerConfig;
 use wheat_store::RepositoriesDirectory;
 
-use crate::remote_support::{git, serve_repos_dir_configured, workspace_store, write_config};
+use crate::remote_support::{
+    create_repos_dir, git, serve_repos_dir_configured, workspace_store, write_config,
+};
 
 mod checker;
 mod fixtures;
@@ -624,8 +626,8 @@ const PARENT: &str = "team/repo";
 const FORK: &str = "fork/repo";
 
 fn create_repository(path: &Path) -> Result<()> {
-    tokio::runtime::Runtime::new()?
-        .block_on(RepositoriesDirectory::new(path).create_empty(PARENT, "main"))?;
+    let repositories = create_repos_dir(path)?;
+    tokio::runtime::Runtime::new()?.block_on(repositories.create_empty(PARENT, "main"))?;
     Ok(())
 }
 
@@ -701,14 +703,13 @@ fn bundle_import(audit: &mut Audit) -> Result<()> {
     setup_bundle(&fixture)?;
     bundle_child(&fixture.root, "bundle-export")?;
     let target = fixture.root.join("target");
-    fs::create_dir(&target)?;
+    let repositories = create_repos_dir(&target)?;
     audit.run(
         "bundle-import",
         &fixture.root,
         &[&target, &fixture.root.join("exchange"), &fixture.stores],
         &child_command("bundle-import")?,
     )?;
-    let repositories = RepositoriesDirectory::new(&target);
     ensure!(
         repositories.locate(PARENT)?.is_some() && repositories.locate(FORK)?.is_some(),
         "network was not imported"

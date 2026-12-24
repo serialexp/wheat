@@ -1,9 +1,9 @@
 //! Durable publication catalog for immutable and active packed segments.
 //!
 //! `catalog.head` and the newest verified frame of the active segment's log are
-//! authority. SQLite is disposable derived state and is rebuilt from the
-//! authenticated immutable chain plus the active segment whenever its combined
-//! checkpoint disagrees.
+//! authority for packed entries: their SQLite rows can be rebuilt from the
+//! authenticated immutable chain and active segment. The same database holds
+//! authoritative pending loose-file intents, which cannot be rebuilt that way.
 
 use std::{
     borrow::Cow,
@@ -13,11 +13,14 @@ use std::{
     io::{self, Read, Write},
     ops::{Deref, DerefMut},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use tracing::debug_span;
 use wheat_core::{
@@ -30,11 +33,13 @@ use wheat_core::{
 use super::{
     active::{ActiveError, ActivePublishedState, ActiveSegment, ActiveWrite, ActiveWritten},
     bulk::{BulkSegment, FinalizedBulk},
+    content_read::{SelectedSegmentContent, SelectedSegmentRecord},
     segment::{
         CheckedRecord, MAX_SEGMENT_PAYLOAD_BYTES, METADATA_NAMESPACE, PreparedSegmentRecord,
         SealedSegment, SegmentBuilder, SegmentError, SegmentReader, SegmentRecord, VerifiedPayload,
         claimed_object_count, prepare_delta_record, prepare_record, verify_payload,
     },
+    settlement::SettledRoot,
     trace::PackedStoreTraceCounters,
 };
 #[cfg(test)]
@@ -42,8 +47,26 @@ use std::fs;
 
 use crate::{Durability, directory_fs::PrivateDirectory};
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "catalog_strict_matrix_tests.rs"]
+mod catalog_strict_matrix_tests;
+#[path = "catalog_locator.rs"]
+mod locator;
 #[path = "loose_index.rs"]
 mod loose_index;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "catalog_open_recovery_tests.rs"]
+mod open_recovery_tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "staged_locator.rs"]
+pub(super) mod staged_locator;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "catalog_strict_tests.rs"]
+mod strict_tests;
+use locator::open_stock_locator;
+#[cfg(target_os = "macos")]
+use locator::open_strict;
+pub(super) use locator::{LocatorConnection, Synchronous};
 pub(crate) use loose_index::LooseKind;
 #[path = "collect.rs"]
 mod collect;
@@ -58,10 +81,13 @@ pub(super) const CATALOG_HEAD_FILE: &str = "catalog.head";
 pub(super) const CATALOG_LOCK_FILE: &str = "catalog.lock";
 /// The locator index, with its journal, WAL and shared-memory sidecars beside it.
 pub(super) const LOCATOR_FILE: &str = "catalog-locator.sqlite3";
+const LOCATOR_WAL_FILE: &str = "catalog-locator.sqlite3-wal";
+/// A private copy with this marker must not be opened through ordinary recovery.
+pub(super) const STAGED_LOCATOR_MARKER: &str = "catalog-locator.sqlite3.staged-rebuild";
 const LOCATOR_FILES: [&str; 4] = [
     LOCATOR_FILE,
     "catalog-locator.sqlite3-journal",
-    "catalog-locator.sqlite3-wal",
+    LOCATOR_WAL_FILE,
     "catalog-locator.sqlite3-shm",
 ];
 pub(super) const SEGMENTS_DIRECTORY: &str = "segments";
@@ -78,7 +104,7 @@ pub(super) const REPACK_INTENT_FILE: &str = "repack.intent";
 // PhysicalCatalogSnapshotV1: fixed fields plus fixed-size V1 segment descriptors.
 pub(super) const MAX_SNAPSHOT_BYTES: u64 =
     4 + 2 + 8 + 4 + wheat_core::MAX_PHYSICAL_CATALOG_SEGMENTS as u64 * (8 + 8 + 32 + 8) + 8 + 32;
-const DEFAULT_ACTIVE_TARGET_BYTES: u64 = super::active::ACTIVE_SEGMENT_TARGET_BYTES;
+pub(super) const DEFAULT_ACTIVE_TARGET_BYTES: u64 = super::active::ACTIVE_SEGMENT_TARGET_BYTES;
 
 #[derive(Debug, Error)]
 pub(crate) enum CatalogError {
@@ -102,6 +128,8 @@ pub(crate) enum CatalogError {
     /// for the append. [`SharedCatalog`] retries the read once it is done.
     #[error("the locator needs repair, which waits for the append in progress")]
     AppendInFlight,
+    #[error("sealed segment is not yet authenticated for publication")]
+    ColdSealed(ColdSealed),
     #[error("packed catalog lock is poisoned: a holder panicked")]
     LockPoisoned,
     #[error("repack requires durable storage without pending deferred writes")]
@@ -112,7 +140,7 @@ pub(crate) enum CatalogError {
     RepackStaleAuthority,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SealedSource {
     path: String,
     generation: u64,
@@ -127,6 +155,37 @@ impl SealedSource {
                 .strip_prefix("segments/")
                 .expect("sealed source in segments"),
         )
+    }
+}
+
+/// An exact immutable file selected under the catalog writer; the file can be
+/// authenticated without the writer, even if a repack later unlinks it.
+#[derive(Debug)]
+pub(crate) struct ColdSealed {
+    source: SealedSource,
+    file: File,
+}
+
+impl ColdSealed {
+    fn authenticate(self) -> Result<(SealedSource, SegmentReader), CatalogError> {
+        let reader = SegmentReader::open(self.file)?;
+        if reader.id().0 != self.source.segment {
+            return Err(CatalogError::Corrupt(
+                "segment identity disagrees with catalog",
+            ));
+        }
+        Ok((self.source, reader))
+    }
+}
+
+pub(super) enum AdmissionError<E> {
+    Catalog(CatalogError),
+    Other(E),
+}
+
+impl<E> From<CatalogError> for AdmissionError<E> {
+    fn from(error: CatalogError) -> Self {
+        Self::Catalog(error)
     }
 }
 
@@ -203,34 +262,50 @@ type LocatorRow = (u16, u64, u8, u64, u64, String);
 enum ReadMode {
     /// The verified logical payload, refused above `max` bytes before it is read.
     Payload { max: usize },
+    /// Bind a whole content record to its file and entry without decoding.
+    SelectContent,
+    /// Bind a metadata record to the bounded sources that rebuild it, without
+    /// reading or decoding any of them.
+    SelectMetadata,
     /// Only the logical length from the authenticated index entry; no payload is read.
-    Length,
+    Length { admitted: bool },
+}
+
+impl ReadMode {
+    fn admits(self) -> bool {
+        matches!(
+            self,
+            Self::SelectContent | Self::SelectMetadata | Self::Length { admitted: true }
+        )
+    }
 }
 
 /// A keyed catalog read's result, shaped by its [`ReadMode`].
 enum Found {
     Payload(VerifiedPayload),
+    SelectedContent(SelectedSegmentContent),
+    SelectedMetadata(SelectedSegmentRecord),
     Length(u64),
 }
 
 /// A key's authenticated index entry, carrying its payload only in [`ReadMode::Payload`].
 struct Authority {
     entry: SegmentIndexEntry,
-    payload: Option<VerifiedPayload>,
+    payload: Option<Found>,
 }
 
 impl Found {
     fn into_payload(self) -> VerifiedPayload {
         match self {
             Self::Payload(payload) => payload,
-            Self::Length(_) => unreachable!("a payload read returns a payload"),
+            _ => unreachable!("a payload read returns a payload"),
         }
     }
 
     fn into_length(self) -> u64 {
         match self {
             Self::Length(length) => length,
-            Self::Payload { .. } => unreachable!("a length read returns a length"),
+            _ => unreachable!("a length read returns a length"),
         }
     }
 }
@@ -297,15 +372,24 @@ impl<'a> ValidatedContentGeneration<'a> {
 pub(crate) struct PackedCatalog {
     held_catalogs: PrivateDirectory,
     held_segments: Arc<PrivateDirectory>,
-    index: Connection,
     /// A second connection to the locator, for appends: an [`AppendJob`] takes it
-    /// and writes its rows while `index` serves reads.
-    append_index: Option<Connection>,
+    /// and writes its rows while `index` serves reads. This drops before `index`.
+    append_index: Option<LocatorConnection>,
+    index: LocatorConnection,
     /// Between [`Self::begin_append`] and [`Self::finish_append`].
     append_in_flight: bool,
+    /// A synced, indexed frame not yet published because WAL restart was busy.
+    append_pending: Option<PendingAppend>,
+    loose_admissions: Option<Arc<LooseAdmissions>>,
     generation: Option<u64>,
     head: Option<[u8; 32]>,
     content_generation: PhysicalContentGeneration,
+    /// Changes whenever a published record can move or go away: a repack or
+    /// collection replaces the sealed segments, or loose files are retired.
+    /// Appends and seals only add, and leave it alone. Process-local: a caller
+    /// compares it between two admissions of one walk.
+    representation_epoch: u64,
+    /// Sorted by generation, then sequence.
     sealed_sources: Vec<SealedSource>,
     /// The sum of `sealed_sources`' stored lengths, kept with them.
     sealed_bytes: u64,
@@ -313,6 +397,7 @@ pub(crate) struct PackedCatalog {
     active: ActiveSegment,
     bulk: Option<DeferredBulk>,
     durability: Durability,
+    settled: Option<SettledRoot>,
     active_target_bytes: u64,
     max_segment_entries: usize,
     max_segment_payload_bytes: u64,
@@ -320,6 +405,8 @@ pub(crate) struct PackedCatalog {
     head_flushed: bool,
     poisoned: bool,
     trace: Option<Arc<PackedStoreTraceCounters>>,
+    #[cfg(test)]
+    prepare_write_calls: usize,
     #[cfg(test)]
     sealed_authentications: usize,
     #[cfg(test)]
@@ -337,18 +424,56 @@ pub(crate) struct PackedCatalog {
     /// The directories from `root` up to `/` exist from an earlier open but were not
     /// synced by this one; the first write syncs them (see [`Self::prepare_write`]).
     ancestors_pending: bool,
-    /// Dropped after the locator's connections, so the marker goes only once
-    /// everything else is closed.
+    /// Removed only after both checked locator closes report success.
     session: Session,
-    /// The process-exclusive lock, dropped last: no other open sees this one's
-    /// marker or starts before it is gone.
+    /// The process-exclusive lock is dropped after the locator and session.
     _lock: File,
 }
 
 /// Removes the session marker when the catalog that wrote it closes or drops.
 struct Session {
     root: Arc<PrivateDirectory>,
-    clean: bool,
+    clean: Arc<AtomicBool>,
+    loose_admissions: Option<Arc<LooseAdmissions>>,
+}
+
+// At most this many loose write batches can be between their durable intent
+// and settlement while holding no catalog lock. Never allocate per row or
+// hold the catalog mutex across payload I/O or an await.
+const MAX_LOOSE_ADMISSIONS: usize = 16;
+
+#[derive(Default)]
+struct LooseAdmissions {
+    active: AtomicUsize,
+    abandoned: AtomicBool,
+}
+
+pub(super) struct LooseAdmission {
+    state: Option<Arc<LooseAdmissions>>,
+    unsafely_abandoned: bool,
+}
+
+impl LooseAdmission {
+    pub(super) fn expects_settlement(&mut self) {
+        self.unsafely_abandoned = true;
+    }
+
+    /// All rows owned by this lease have been settled. A returned error or
+    /// cancellation without settlement leaves recovery to a checked reopen.
+    pub(super) fn finish(&mut self) {
+        self.unsafely_abandoned = false;
+    }
+}
+
+impl Drop for LooseAdmission {
+    fn drop(&mut self) {
+        if let Some(state) = &self.state {
+            if self.unsafely_abandoned {
+                state.abandoned.store(true, Ordering::Release);
+            }
+            state.active.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 impl Session {
@@ -369,9 +494,14 @@ impl Session {
             unclean,
             Self {
                 root: Arc::new(root),
-                clean: true,
+                clean: Arc::new(AtomicBool::new(true)),
+                loose_admissions: None,
             },
         ))
+    }
+
+    fn set_clean(&self, clean: bool) {
+        self.clean.store(clean, Ordering::Relaxed);
     }
 }
 
@@ -542,10 +672,11 @@ mod session_tests {
         let catalogs = root
             .create_directory(OsStr::new(CATALOGS_DIRECTORY))
             .unwrap();
-        let current = Some((1, [1; 32]));
+        let installed = (1, [1; 32]);
+        let current = Some(installed);
         let encoded = encode_repack_intent(&RepackIntent {
             old: None,
-            new: catalog_ref(current.unwrap()),
+            new: catalog_ref(installed),
         })
         .unwrap();
         let unrelated = scratch.path().join("unrelated");
@@ -629,12 +760,15 @@ mod session_tests {
     #[test]
     fn sealing_and_abandoned_staging_use_the_held_segments_directory() {
         let scratch = tempfile::tempdir().unwrap();
-        let mut catalog = PackedCatalog::open(scratch.path(), Durability::Durable).unwrap();
+        let root = scratch.path().join("packed");
+        let mut catalog =
+            PackedCatalog::create_test(&root, Durability::Durable, DEFAULT_ACTIVE_TARGET_BYTES)
+                .unwrap();
         let payload = wheat_core::VerifiedContent::new(b"held segment".as_slice());
         catalog
             .put_records(&[CheckedRecord::content(payload)])
             .unwrap();
-        let segments = scratch.path().join(SEGMENTS_DIRECTORY);
+        let segments = root.join(SEGMENTS_DIRECTORY);
         let abandoned = SegmentBuilder::in_catalog(Arc::clone(&catalog.held_segments)).unwrap();
         let displaced = scratch.path().join("original");
         fs::rename(&segments, &displaced).unwrap();
@@ -657,10 +791,10 @@ mod session_tests {
     #[test]
     fn an_unclean_close_leaves_the_session_marker() {
         let root = tempfile::tempdir().unwrap();
-        let (unclean, mut session) =
+        let (unclean, session) =
             Session::begin(PrivateDirectory::open(root.path(), false).unwrap()).unwrap();
         assert!(!unclean);
-        session.clean = false;
+        session.set_clean(false);
         drop(session);
         assert!(root.path().join(SESSION_FILE).is_file());
         let (unclean, session) =
@@ -674,7 +808,12 @@ mod session_tests {
 impl Drop for Session {
     fn drop(&mut self) {
         // A marker that cannot be removed only makes the next open check the locator.
-        if self.clean {
+        if self.clean.load(Ordering::Relaxed)
+            && !self
+                .loose_admissions
+                .as_ref()
+                .is_some_and(|state| state.abandoned.load(Ordering::Acquire))
+        {
             let _ = self.root.unlink(OsStr::new(SESSION_FILE));
         }
     }
@@ -731,6 +870,68 @@ impl SharedCatalog {
             _writer: writer.map_err(|_| CatalogError::LockPoisoned)?,
             catalog: self.lock()?,
         })
+    }
+
+    /// An admission window may yield a cold sealed file for authentication.
+    /// Retry under the writer, caching its reader only if the source is still live.
+    pub(super) fn admit<T, E>(
+        &self,
+        map_catalog: impl Fn(CatalogError) -> E,
+        mut select: impl FnMut(&mut PackedCatalog) -> Result<T, AdmissionError<E>>,
+    ) -> Result<T, E> {
+        let mut authenticated: Option<(SealedSource, SegmentReader)> = None;
+        loop {
+            let selected = {
+                let _hold;
+                let mut catalog = self.exclusive().map_err(&map_catalog)?;
+                _hold = tracing::debug_span!("publication_catalog_exclusive").entered();
+                if let Some((source, reader)) = authenticated.take() {
+                    let present = catalog
+                        .sealed_sources
+                        .binary_search_by_key(&(source.generation, source.sequence), |selected| {
+                            (selected.generation, selected.sequence)
+                        })
+                        .is_ok_and(|index| catalog.sealed_sources[index] == source);
+                    if !present {
+                        return Err(map_catalog(
+                            io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sealed segment changed during publication validation",
+                            )
+                            .into(),
+                        ));
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        catalog.sealed_readers.entry(source.segment)
+                    {
+                        entry.insert(reader);
+                        #[cfg(test)]
+                        {
+                            catalog.sealed_authentications += 1;
+                        }
+                    }
+                }
+                select(&mut catalog)
+            };
+            match selected {
+                Err(AdmissionError::Catalog(CatalogError::ColdSealed(cold))) => {
+                    authenticated = Some(cold.authenticate().map_err(&map_catalog)?);
+                }
+                Err(AdmissionError::Catalog(error)) => return Err(map_catalog(error)),
+                Err(AdmissionError::Other(error)) => return Err(error),
+                Ok(value) => return Ok(value),
+            }
+        }
+    }
+
+    /// Nonblocking probe for a payload-read observer in a single-store test.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_writer_held(&self) -> bool {
+        match self.writer.try_lock() {
+            Ok(_) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("packed writer was poisoned"),
+        }
     }
 
     /// The catalog between appends' steps. Only for reads: an append may be in
@@ -850,7 +1051,7 @@ impl AddedRecord {
 struct AppendJob<'a> {
     durability: Durability,
     write: ActiveWrite<'a>,
-    index: Connection,
+    index: LocatorConnection,
     catalog_head: CatalogHead,
     locator_rows: u64,
     #[cfg(test)]
@@ -862,9 +1063,19 @@ struct AppendJob<'a> {
 /// How far an [`AppendJob`] got: the segment write's outcome, then the locator
 /// row count after indexing what it added, or the indexing error.
 struct AppendOutcome {
-    index: Connection,
+    index: LocatorConnection,
     written: ActiveWritten,
     indexed: Result<u64, CatalogError>,
+}
+
+struct PendingAppend {
+    written: ActiveWritten,
+    locator_rows: u64,
+}
+
+fn is_wal_budget_busy(error: &CatalogError) -> bool {
+    matches!(error, CatalogError::Database(rusqlite::Error::SqliteFailure(status, _))
+        if status.code == rusqlite::ffi::ErrorCode::DatabaseBusy)
 }
 
 impl AppendJob<'_> {
@@ -873,7 +1084,7 @@ impl AppendJob<'_> {
         let Self {
             durability,
             write,
-            mut index,
+            index,
             catalog_head,
             locator_rows,
             #[cfg(test)]
@@ -905,7 +1116,7 @@ impl AppendJob<'_> {
                 "test failure after the synced append",
             )),
             Some((state, added)) => debug_span!("packed_append_index").in_scope(|| {
-                index_appended_entries(&mut index, added, catalog_head, state, locator_rows)
+                index_appended_entries(&index, added, catalog_head, state, locator_rows)
             }),
         };
         #[cfg(test)]
@@ -988,7 +1199,45 @@ pub(crate) enum RepackFailpoint {
     AfterHead,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Creation<'a> {
+    /// The whole store, which the catalog's directory is in.
+    Existing(&'a PrivateDirectory),
+    /// The catalog's directory alone, without a store around it.
+    #[cfg(test)]
+    ExistingCatalog,
+    OwnedStorage(&'a super::creation::FreshStore<'a>),
+    #[cfg(test)]
+    OwnedCatalog,
+}
+
 impl PackedCatalog {
+    #[cfg(test)]
+    pub(crate) fn create_test(
+        root: impl AsRef<Path>,
+        durability: Durability,
+        target: u64,
+    ) -> Result<Self, CatalogError> {
+        let root = root.as_ref();
+        let parent = PrivateDirectory::open(
+            root.parent()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+            false,
+        )?;
+        let directory = parent.create_directory(
+            root.file_name()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+        )?;
+        Self::open_held_with_target(
+            root,
+            directory,
+            durability,
+            target,
+            None,
+            Creation::OwnedCatalog,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn open(
         root: impl AsRef<Path>,
@@ -1005,15 +1254,27 @@ impl PackedCatalog {
         trace: Option<Arc<PackedStoreTraceCounters>>,
     ) -> Result<Self, CatalogError> {
         let root = root.as_ref();
-        let directory = PrivateDirectory::provision_without_sync(root)?;
-        Self::open_held_with_target(root, directory, durability, active_target_bytes, trace)
+        let directory = if cfg!(target_os = "macos") && durability == Durability::Durable {
+            PrivateDirectory::open(root, false)?
+        } else {
+            PrivateDirectory::provision_without_sync(root)?
+        };
+        Self::open_held_with_target(
+            root,
+            directory,
+            durability,
+            active_target_bytes,
+            trace,
+            Creation::ExistingCatalog,
+        )
     }
 
-    pub(crate) fn open_held(
+    pub(super) fn open_held(
         root: &Path,
         directory: PrivateDirectory,
         durability: Durability,
         trace: Option<Arc<PackedStoreTraceCounters>>,
+        creation: Creation<'_>,
     ) -> Result<Self, CatalogError> {
         Self::open_held_with_target(
             root,
@@ -1021,6 +1282,7 @@ impl PackedCatalog {
             durability,
             DEFAULT_ACTIVE_TARGET_BYTES,
             trace,
+            creation,
         )
     }
 
@@ -1030,9 +1292,73 @@ impl PackedCatalog {
         durability: Durability,
         active_target_bytes: u64,
         trace: Option<Arc<PackedStoreTraceCounters>>,
+        creation: Creation<'_>,
     ) -> Result<Self, CatalogError> {
-        let lock = directory.write_file(OsStr::new(CATALOG_LOCK_FILE), true)?;
+        let strict = cfg!(target_os = "macos") && durability == Durability::Durable;
+        let lock_name = OsStr::new(CATALOG_LOCK_FILE);
+        let new = match creation {
+            Creation::Existing(_) => false,
+            #[cfg(test)]
+            Creation::ExistingCatalog => false,
+            Creation::OwnedStorage(fresh) => {
+                fresh.verify_links(&directory)?;
+                true
+            }
+            #[cfg(test)]
+            Creation::OwnedCatalog => true,
+        };
+        // Don't even create a witness lock in an unadmitted existing store.
+        // open_strict rechecks state under the held writer lock before SQLite.
+        #[cfg(target_os = "macos")]
+        if strict && !new && !directory.has_private_file(OsStr::new(LOCATOR_FILE))? {
+            return Err(missing_locator_error(&directory)?);
+        }
+        let lock = if new {
+            directory.create_read_write(lock_name)?
+        } else {
+            directory.write_file(lock_name, !strict)?
+        };
         try_lock_exclusive(&lock)?;
+        if directory
+            .regular_file_len(OsStr::new(STAGED_LOCATOR_MARKER))?
+            .is_some()
+        {
+            return Err(CatalogError::Corrupt(
+                "interrupted private locator reconstruction",
+            ));
+        }
+        let settled = match creation {
+            Creation::Existing(storage) => SettledRoot::open(storage, &directory, durability)?,
+            #[cfg(test)]
+            Creation::ExistingCatalog => SettledRoot::open(&directory, &directory, durability)?,
+            Creation::OwnedStorage(_) => SettledRoot::create(durability),
+            #[cfg(test)]
+            Creation::OwnedCatalog => SettledRoot::create(durability),
+        };
+        // On Darwin the locator is also the loose namespace ledger. Check it
+        // before provisioning anything or touching independent recovery state.
+        #[cfg(target_os = "macos")]
+        let strict = if strict {
+            let unclean = directory.has_private_file(OsStr::new(SESSION_FILE))?;
+            if let Creation::OwnedStorage(fresh) = creation {
+                fresh.verify(&directory, root)?;
+            }
+            if new {
+                directory.names(|name, _, is_file| {
+                    if name == lock_name && is_file {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "fresh packed directory has other entries",
+                        ))
+                    }
+                })?;
+            }
+            Some(open_strict(&directory, root, &lock, unclean, new)?)
+        } else {
+            None
+        };
         let (held_segments, segments_created) =
             directory.ensure_child(OsStr::new(SEGMENTS_DIRECTORY))?;
         let (held_catalogs, catalogs_created) =
@@ -1041,7 +1367,7 @@ impl PackedCatalog {
         let (unclean, mut session) = Session::begin(directory)?;
         // A failed open may have left recovery half completed, just as if the
         // process exited there. Do not let error unwinding erase this evidence.
-        session.clean = false;
+        session.set_clean(false);
         // A new store's directories are synced at once. After a crash, recovery below
         // may write, and an open that created the directories may have crashed before
         // syncing them. Otherwise nothing is written yet, and a read-only command
@@ -1051,8 +1377,8 @@ impl PackedCatalog {
             sync_created_ancestors(&session.root, durability)?;
         }
 
-        // Recovery is deliberately completed under the writer lock before the
-        // disposable locator is opened or trusted.
+        // Recover the independent physical authority under the writer lock.
+        // The locator's pending loose intents are recovered separately.
         #[cfg(test)]
         CATALOG_BEFORE_AUTHORITY.with(|hook| {
             if let Some(hook) = hook.take() {
@@ -1107,7 +1433,20 @@ impl PackedCatalog {
             &mut before_retiring,
         )?;
 
-        let (index, append_index) = open_locator(&session.root, root, durability, unclean)?;
+        let open_stock = || open_stock_locator(&session.root, root, durability, unclean);
+        #[cfg(target_os = "macos")]
+        let (mut index, mut append_index) = match strict {
+            Some(locators) => locators,
+            None => open_stock()?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (mut index, mut append_index) = open_stock()?;
+        index.track_close(&session.clean, Some(&session.root));
+        append_index.track_close(&session.clean, None);
+        let loose_admissions = index
+            .is_strict()
+            .then(|| Arc::new(LooseAdmissions::default()));
+        session.loose_admissions.clone_from(&loose_admissions);
         let sealed_sources = authority.as_ref().map_or_else(Vec::new, authority_sources);
         let sealed_bytes = stored_length_sum(&sealed_sources)?;
         let mut catalog = Self {
@@ -1117,17 +1456,21 @@ impl PackedCatalog {
             index,
             append_index: Some(append_index),
             append_in_flight: false,
+            append_pending: None,
+            loose_admissions,
             generation: durable_head.map(|(generation, _)| generation),
             head: durable_head.map(|(_, digest)| digest),
             content_generation: authority
                 .as_ref()
                 .map_or_else(no_content_generation, |snapshot| snapshot.content),
+            representation_epoch: 0,
             sealed_sources,
             sealed_bytes,
             sealed_readers: HashMap::new(),
             active,
             bulk: None,
             durability,
+            settled,
             active_target_bytes,
             max_segment_entries: super::segment::MAX_SEGMENT_ENTRIES,
             max_segment_payload_bytes: MAX_SEGMENT_PAYLOAD_BYTES,
@@ -1135,6 +1478,8 @@ impl PackedCatalog {
             head_flushed,
             poisoned: false,
             trace,
+            #[cfg(test)]
+            prepare_write_calls: 0,
             #[cfg(test)]
             sealed_authentications: 0,
             #[cfg(test)]
@@ -1153,19 +1498,17 @@ impl PackedCatalog {
             session,
         };
         let authority = (durable_head, catalog.active.state());
-        let checkpoint = catalog.read_checkpoint();
-        let checkpoint_valid = checkpoint
-            .as_ref()
-            .is_ok_and(|(head, active, _)| (*head, *active) == authority);
-        if !checkpoint_valid {
-            catalog.rebuild_index()?;
-        } else {
-            catalog.locator_rows = checkpoint.expect("validated checkpoint").2;
-            if catalog.recount_locator_rows()? != catalog.locator_rows {
-                catalog.rebuild_index()?;
+        match catalog.read_checkpoint() {
+            Ok(Some((head, active, rows))) if (head, active) == authority => {
+                catalog.locator_rows = rows;
+                if catalog.recount_locator_rows()? != rows {
+                    catalog.rebuild_index()?;
+                }
             }
+            Err(error) if catalog.index.is_strict() => return Err(error),
+            _ => catalog.rebuild_index()?,
         }
-        catalog.session.clean = true;
+        catalog.session.set_clean(true);
         Ok(catalog)
     }
 
@@ -1179,14 +1522,14 @@ impl PackedCatalog {
     }
 
     #[cfg(test)]
-    pub(crate) fn open_with_test_limits(
+    pub(crate) fn create_with_test_limits(
         root: impl AsRef<Path>,
         durability: Durability,
         active_target_bytes: u64,
         max_segment_entries: usize,
         max_segment_payload_bytes: u64,
     ) -> Result<Self, CatalogError> {
-        let mut catalog = Self::open_with_target(root, durability, active_target_bytes, None)?;
+        let mut catalog = Self::create_test(root, durability, active_target_bytes)?;
         assert!(max_segment_entries <= super::segment::MAX_SEGMENT_ENTRIES);
         assert!(max_segment_payload_bytes <= MAX_SEGMENT_PAYLOAD_BYTES);
         catalog.max_segment_entries = max_segment_entries;
@@ -1232,6 +1575,11 @@ impl PackedCatalog {
         self.repack_failpoint = Some(failpoint);
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_locator_poison(&self) -> Option<rusqlite::Error> {
+        self.index.check_status().err()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_locator_rows(&self) -> u64 {
         self.locator_rows
@@ -1239,23 +1587,40 @@ impl PackedCatalog {
 
     #[cfg(test)]
     pub(crate) fn test_checkpoint_locator_rows(&self) -> Result<u64, CatalogError> {
-        Ok(self.read_checkpoint()?.2)
+        Ok(self
+            .read_checkpoint()?
+            .ok_or(CatalogError::Corrupt("locator checkpoint not built"))?
+            .2)
     }
 
     #[cfg(test)]
     pub(crate) fn test_counts(&self) -> Result<(u64, u64, u64), CatalogError> {
-        let locator = self
-            .index
-            .query_row("SELECT count(*) FROM locator", [], |row| row.get(0))?;
-        let sources = self
-            .index
-            .query_row("SELECT count(*) FROM physical_source", [], |row| row.get(0))?;
+        let locator = self.recount_locator_rows()?;
+        let sources = self.index.checked(|db| {
+            db.query_row("SELECT count(*) FROM physical_source", [], |row| row.get(0))
+        })?;
         let mut catalogs = 0;
         self.held_catalogs.names(|_, _, _| {
             catalogs += 1;
             Ok(())
         })?;
         Ok((locator, sources, catalogs))
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_prepare_write_calls(&self) -> usize {
+        self.prepare_write_calls
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_seal_active(&mut self) -> Result<(), CatalogError> {
+        self.seal_active()
+    }
+
+    /// Runs `sql` against the locator behind the catalog's back.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_damage_locator(&self, sql: &str) -> Result<usize, CatalogError> {
+        Ok(self.index.checked(|db| db.execute(sql, []))?)
     }
 
     #[cfg(test)]
@@ -1266,14 +1631,16 @@ impl PackedCatalog {
     #[cfg(test)]
     pub(crate) fn test_reject_locator_rewrite(&self, digest: [u8; 32]) -> Result<(), CatalogError> {
         let digest = hex(&digest);
-        self.index.execute_batch(&format!(
-            "CREATE TRIGGER preserve_existing_locator_update BEFORE UPDATE ON locator \
+        self.index.checked(|db| {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER preserve_existing_locator_update BEFORE UPDATE ON locator \
              WHEN OLD.digest = x'{digest}' \
              BEGIN SELECT RAISE(ABORT, 'existing locator updated'); END; \
              CREATE TRIGGER preserve_existing_locator_delete BEFORE DELETE ON locator \
              WHEN OLD.digest = x'{digest}' \
              BEGIN SELECT RAISE(ABORT, 'existing locator deleted'); END;"
-        ))?;
+            ))
+        })?;
         Ok(())
     }
 
@@ -1310,6 +1677,13 @@ impl PackedCatalog {
     /// the first write of an open that did not sync them: anything this store writes
     /// is only as durable as the directories holding it.
     pub(crate) fn prepare_write(&mut self) -> Result<(), CatalogError> {
+        #[cfg(test)]
+        {
+            self.prepare_write_calls += 1;
+        }
+        self.index.check_status()?;
+        self.check_abandoned_loose()?;
+        self.resume_append()?;
         if self.ancestors_pending {
             sync_created_ancestors(&self.session.root, self.durability)?;
             self.ancestors_pending = false;
@@ -1317,12 +1691,53 @@ impl PackedCatalog {
         Ok(())
     }
 
+    fn check_abandoned_loose(&self) -> Result<(), CatalogError> {
+        if self
+            .loose_admissions
+            .as_ref()
+            .is_some_and(|state| state.abandoned.load(Ordering::Acquire))
+        {
+            return Err(CatalogError::Poisoned);
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_loose_batch(&mut self) -> Result<LooseAdmission, CatalogError> {
+        self.prepare_write()?;
+        if let Some(state) = &self.loose_admissions {
+            // The catalog lock serializes admission; only lease drops can
+            // race this check, and they only decrease the active count.
+            if state.active.load(Ordering::Acquire) >= MAX_LOOSE_ADMISSIONS {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+            }
+        }
+        Ok(self.track_loose_batch())
+    }
+
+    /// Synchronous retirement is a continuation of the head change that
+    /// admitted it. It stays under the catalog lock and must not recheck WAL
+    /// pressure or the cap on batches that run outside the lock.
+    pub(super) fn track_loose_retirement(&self) -> Result<LooseAdmission, CatalogError> {
+        self.check_abandoned_loose()?;
+        Ok(self.track_loose_batch())
+    }
+
+    fn track_loose_batch(&self) -> LooseAdmission {
+        if let Some(state) = &self.loose_admissions {
+            state.active.fetch_add(1, Ordering::Relaxed);
+        }
+        LooseAdmission {
+            state: self.loose_admissions.clone(),
+            unsafely_abandoned: false,
+        }
+    }
+
     /// Prepares the `records` this catalog lacks, for [`Self::next_append`].
     fn begin_durable_put<'a>(
         &mut self,
         records: &[CheckedRecord<'a>],
     ) -> Result<DurablePut<'a>, CatalogError> {
-        if self.poisoned {
+        if self.poisoned && self.append_pending.is_none() {
             return Err(CatalogError::Poisoned);
         }
         self.prepare_write()?;
@@ -1471,7 +1886,12 @@ impl PackedCatalog {
         &mut self,
         records: Vec<PreparedSegmentRecord<'a>>,
     ) -> Result<AppendJob<'a>, CatalogError> {
-        assert!(!self.append_in_flight, "one append at a time");
+        self.index.check_status()?;
+        self.index.retry_wal_budget()?;
+        assert!(
+            !self.append_in_flight && self.append_pending.is_none(),
+            "one append at a time"
+        );
         let intended_generation = self
             .active
             .state()
@@ -1518,9 +1938,53 @@ impl PackedCatalog {
     fn finish_append(&mut self, outcome: AppendOutcome) -> Result<(), CatalogError> {
         self.append_index = Some(outcome.index);
         self.append_in_flight = false;
-        self.active.finish_append(outcome.written)?;
-        self.locator_rows = outcome.indexed?;
+        if self.index.is_strict() && outcome.written.appended().is_some() {
+            // Do not publish a synced but ambiguously indexed frame in memory.
+            // Keep its verified bytes for recovery instead. The primary mutex
+            // gives us a cooperative reader gap for WAL checkpoint/restart.
+            self.index.check_status()?;
+            let locator_rows = outcome.indexed?;
+            if let Err(error) = self.index.enforce_wal_budget() {
+                if is_wal_budget_busy(&error) {
+                    // A reader prevented WAL restart after a checked commit.
+                    // Retain the verified frame, but keep it invisible until the
+                    // budget clears: even a caller's contains shortcut must not
+                    // acknowledge the uncompleted put.
+                    self.append_pending = Some(PendingAppend {
+                        written: outcome.written,
+                        locator_rows,
+                    });
+                }
+                return Err(error);
+            }
+            self.active.finish_append(outcome.written)?;
+            self.locator_rows = locator_rows;
+        } else {
+            // For an unsuccessful segment write, let ActiveSegment truncate
+            // the failed frame and return the original file error.
+            self.active.finish_append(outcome.written)?;
+            self.locator_rows = outcome.indexed?;
+        }
         self.finish_writer();
+        Ok(())
+    }
+
+    /// Retries WAL backpressure before a write. A parked append is published
+    /// exactly once, only if the retry clears the outstanding checkpoint.
+    fn resume_append(&mut self) -> Result<(), CatalogError> {
+        if let Err(error) = self.index.retry_wal_budget() {
+            if !is_wal_budget_busy(&error) {
+                // A fatal retry error is not resumable. Retain the on-disk
+                // frame for recovery and keep the catalog and session poisoned.
+                self.append_pending = None;
+            }
+            return Err(error);
+        }
+        if let Some(pending) = self.append_pending.take() {
+            self.active.finish_append(pending.written)?;
+            self.locator_rows = pending.locator_rows;
+            self.finish_writer();
+        }
         Ok(())
     }
 
@@ -1582,15 +2046,16 @@ impl PackedCatalog {
                 trace.deferred_append_duration(append_started.elapsed());
             }
             let transaction_started = Instant::now();
-            let transaction = self.index.transaction()?;
-            insert_source_entries(&transaction, &bulk.source, std::slice::from_ref(&entry))?;
-            #[cfg(test)]
-            if self.deferred_failpoint == Some(DeferredFailpoint::IndexCommit) {
-                return Err(CatalogError::Corrupt(
-                    "test deferred index transaction failure",
-                ));
-            }
-            transaction.commit()?;
+            self.index.transaction(|index| {
+                insert_source_entries(index, &bulk.source, std::slice::from_ref(&entry))?;
+                #[cfg(test)]
+                if self.deferred_failpoint == Some(DeferredFailpoint::IndexCommit) {
+                    return Err(CatalogError::Corrupt(
+                        "test deferred index transaction failure",
+                    ));
+                }
+                Ok(())
+            })?;
             if let Some(trace) = &self.trace {
                 trace.deferred_index_transaction();
                 trace.deferred_index_transaction_duration(transaction_started.elapsed());
@@ -1620,6 +2085,7 @@ impl PackedCatalog {
     }
 
     pub(super) fn finalize_bulk(&mut self) -> Result<(), CatalogError> {
+        self.index.check_status()?;
         if self.poisoned {
             return Err(CatalogError::Poisoned);
         }
@@ -1673,21 +2139,23 @@ impl PackedCatalog {
             ));
         }
         let new_source = format!("segments/{segment_name}");
-        let transaction = self.index.transaction()?;
-        transaction.execute(
-            "UPDATE physical_source SET path=?1 WHERE path=?2",
-            params![new_source, old_source],
-        )?;
-        // Records buffered into compressed blocks were indexed with placeholder
-        // locations when they were put; their places are known only now.
-        insert_source_entries(&transaction, &new_source, &finalized.block_entries)?;
-        write_checkpoint(
-            &transaction,
-            Some((generation, digest)),
-            self.active.state(),
-            self.locator_rows,
-        )?;
-        transaction.commit()?;
+        self.index.transaction(|index| {
+            index.checked(|db| {
+                db.execute(
+                    "UPDATE physical_source SET path=?1 WHERE path=?2",
+                    params![new_source, old_source],
+                )
+            })?;
+            // Records buffered into compressed blocks were indexed with placeholder
+            // locations when they were put; their places are known only now.
+            insert_source_entries(index, &new_source, &finalized.block_entries)?;
+            write_checkpoint(
+                index,
+                Some((generation, digest)),
+                self.active.state(),
+                self.locator_rows,
+            )
+        })?;
         self.generation = Some(generation);
         self.head = Some(digest);
         self.push_sealed(SealedSource {
@@ -1721,6 +2189,37 @@ impl PackedCatalog {
             .map(Found::into_payload))
     }
 
+    /// Binds a published metadata record to its physical sources for
+    /// structural admission. The caller reads, decodes and hashes it after it
+    /// releases the catalog.
+    pub(super) fn select_metadata(
+        &mut self,
+        digest: [u8; 32],
+    ) -> Result<Option<SelectedSegmentRecord>, CatalogError> {
+        Ok(self
+            .read_traced(METADATA_NAMESPACE, digest, ReadMode::SelectMetadata)?
+            .map(|found| match found {
+                Found::SelectedMetadata(record) => record,
+                _ => unreachable!("a selection returns a held metadata record"),
+            }))
+    }
+
+    pub(super) fn select_content(
+        &mut self,
+        digest: [u8; 32],
+    ) -> Result<Option<SelectedSegmentContent>, CatalogError> {
+        Ok(self
+            .read_traced(
+                super::segment::CONTENT_NAMESPACE,
+                digest,
+                ReadMode::SelectContent,
+            )?
+            .map(|found| match found {
+                Found::SelectedContent(content) => content,
+                _ => unreachable!("a selection returns a held content record"),
+            }))
+    }
+
     /// The logical length of a record, from its authenticated index entry. The payload
     /// is not read, so callers that only need sizes do not pay for the bytes.
     pub(crate) fn logical_length(
@@ -1729,8 +2228,21 @@ impl PackedCatalog {
         digest: [u8; 32],
     ) -> Result<Option<u64>, CatalogError> {
         Ok(self
-            .read_traced(namespace, digest, ReadMode::Length)?
+            .read_traced(namespace, digest, ReadMode::Length { admitted: false })?
             .map(Found::into_length))
+    }
+
+    pub(super) fn contains_admitted_content(
+        &mut self,
+        digest: [u8; 32],
+    ) -> Result<bool, CatalogError> {
+        Ok(self
+            .read_traced(
+                super::segment::CONTENT_NAMESPACE,
+                digest,
+                ReadMode::Length { admitted: true },
+            )?
+            .is_some())
     }
 
     fn read_traced(
@@ -1756,16 +2268,21 @@ impl PackedCatalog {
         digest: [u8; 32],
         mode: ReadMode,
     ) -> Result<Option<Found>, CatalogError> {
+        self.index.check_status()?;
+        if mode.admits() {
+            return self.read_published(namespace, digest, mode);
+        }
         let bulk_hit = match (self.bulk.as_mut(), mode) {
-            (None, _) => None,
             (Some(bulk), ReadMode::Payload { max }) => bulk
                 .segment
                 .lookup_bounded(namespace, digest, max)?
                 .map(Found::Payload),
-            (Some(bulk), ReadMode::Length) => bulk
+            (Some(bulk), ReadMode::Length { .. }) => bulk
                 .segment
                 .logical_length(namespace, digest)
                 .map(Found::Length),
+            // No bulk, or a selection, which `read_published` answered.
+            _ => None,
         };
         if let Some(found) = bulk_hit {
             if let Some(trace) = &self.trace {
@@ -1773,25 +2290,14 @@ impl PackedCatalog {
             }
             return Ok(Some(found));
         }
-        if self.append_in_flight {
+        if self.append_in_flight || self.append_pending.is_some() {
             return self.read_beside_append(namespace, digest, mode);
         }
         for attempt in 0..2 {
-            let location = (|| -> Result<Option<LocatorRow>, CatalogError> {
-                let mut lookup = self.index.prepare_cached(LOOKUP)?;
-                Ok(lookup
-                    .query_row(params![namespace, digest.as_slice()], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })
-                    .optional()?)
-            })();
+            let location = self.lookup_locator(namespace, digest);
+            if self.index.is_strict() && location.is_err() {
+                return location.map(|_| None);
+            }
             if let Ok(location) = location {
                 if location.is_none()
                     && self
@@ -1799,6 +2305,7 @@ impl PackedCatalog {
                         .is_some()
                 {
                     if attempt == 0 {
+                        self.prepare_write()?;
                         self.rebuild_index()?;
                         continue;
                     }
@@ -1820,13 +2327,68 @@ impl PackedCatalog {
             } else if attempt != 0 {
                 return location.map(|_| None);
             }
+            self.prepare_write()?;
             self.rebuild_index()?;
         }
         unreachable!()
     }
 
-    /// A keyed read while an [`AppendJob`] runs. The locator may already hold rows
-    /// of the records being appended, which the active segment has not published:
+    /// The read of every admitting mode: one indexed locator lookup, then the
+    /// exact source it names, checked against that source's authenticated index.
+    ///
+    /// This never repairs. A locator that cannot be read, or that disagrees with
+    /// its source, refuses the admission, and a missing row is a missing record:
+    /// scanning the segments for it, or rebuilding the locator, costs time
+    /// proportional to the store while every other user waits. Diagnostic reads
+    /// ([`Self::read_keyed`]) and reopening the store repair it.
+    fn read_published(
+        &mut self,
+        namespace: u8,
+        digest: [u8; 32],
+        mode: ReadMode,
+    ) -> Result<Option<Found>, CatalogError> {
+        let Some(location) = self.lookup_locator(namespace, digest)? else {
+            return Ok(None);
+        };
+        // An append commits its locator rows before it publishes its frame.
+        // Until then the record is absent, not in conflict.
+        if location.5 == ACTIVE_FILE
+            && (self.append_in_flight || self.append_pending.is_some())
+            && self.active.entry(namespace, digest).is_none()
+        {
+            return Ok(None);
+        }
+        // Rows of a deferred bulk precede its publication in the same way.
+        if self
+            .bulk
+            .as_ref()
+            .is_some_and(|bulk| bulk.source == location.5)
+        {
+            return Ok(None);
+        }
+        let found = self.read_authoritative_location(namespace, digest, Some(&location), mode)?;
+        if let Some(trace) = &self.trace {
+            trace.catalog_locator_hit();
+        }
+        Ok(found)
+    }
+
+    /// The live sealed source a locator names, in O(log segments).
+    fn sealed_source_index(&self, path: &str) -> Option<usize> {
+        let name = path.strip_prefix(SEGMENTS_DIRECTORY)?.strip_prefix('/')?;
+        let mut parts = name.splitn(3, '-');
+        let generation: u64 = parts.next()?.parse().ok()?;
+        let sequence: u64 = parts.next()?.parse().ok()?;
+        self.sealed_sources
+            .binary_search_by_key(&(generation, sequence), |source| {
+                (source.generation, source.sequence)
+            })
+            .ok()
+            .filter(|&index| self.sealed_sources[index].path == path)
+    }
+
+    /// A keyed read while an [`AppendJob`] runs or its frame awaits WAL restart.
+    /// The locator may already hold rows that the active segment has not published:
     /// they read as absent, as they are until the append finishes. Where the
     /// normal path would repair the locator, this returns
     /// [`CatalogError::AppendInFlight`] instead.
@@ -1837,7 +2399,7 @@ impl PackedCatalog {
         mode: ReadMode,
     ) -> Result<Option<Found>, CatalogError> {
         let found = |authority: Authority| match authority.payload {
-            Some(payload) => Found::Payload(payload),
+            Some(payload) => payload,
             None => Found::Length(authority.entry.logical_length),
         };
         if let Some(authority) =
@@ -1845,24 +2407,13 @@ impl PackedCatalog {
         {
             return Ok(Some(found(authority)));
         }
-        let location = self
-            .index
-            .prepare_cached(LOOKUP)
-            .and_then(|mut lookup| {
-                lookup
-                    .query_row(params![namespace, digest.as_slice()], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(|_| CatalogError::AppendInFlight)?;
+        let location = self.lookup_locator(namespace, digest).map_err(|error| {
+            if self.index.is_strict() {
+                error
+            } else {
+                CatalogError::AppendInFlight
+            }
+        })?;
         match location {
             Some(location) if location.5 != ACTIVE_FILE => {
                 match self.read_authoritative_location(namespace, digest, Some(&location), mode) {
@@ -1880,6 +2431,27 @@ impl PackedCatalog {
                 None => Ok(None),
             },
         }
+    }
+
+    fn lookup_locator(
+        &self,
+        namespace: u8,
+        digest: [u8; 32],
+    ) -> Result<Option<LocatorRow>, CatalogError> {
+        Ok(self.index.checked(|db| {
+            db.prepare_cached(LOOKUP)?
+                .query_row(params![namespace, digest.as_slice()], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .optional()
+        })?)
     }
 
     fn read_authoritative_location(
@@ -1928,7 +2500,7 @@ impl PackedCatalog {
         }
         // The source's reader verified the payload as it read it.
         Ok(Some(match payload {
-            Some(payload) => Found::Payload(payload),
+            Some(payload) => payload,
             None => Found::Length(entry.logical_length),
         }))
     }
@@ -1949,12 +2521,30 @@ impl PackedCatalog {
                     .lookup_entry_bounded(namespace, digest, max)?
                     .map(|(entry, bytes)| Authority {
                         entry,
-                        payload: Some(bytes),
+                        payload: Some(Found::Payload(bytes)),
                     }),
-                ReadMode::Length => self.active.entry(namespace, digest).map(|entry| Authority {
-                    entry: entry.clone(),
-                    payload: None,
-                }),
+                ReadMode::SelectContent => {
+                    self.active
+                        .select_content(digest)?
+                        .map(|(entry, selected)| Authority {
+                            entry,
+                            payload: Some(Found::SelectedContent(selected)),
+                        })
+                }
+                ReadMode::SelectMetadata => {
+                    self.active
+                        .select_record(namespace, digest)?
+                        .map(|(entry, selected)| Authority {
+                            entry,
+                            payload: Some(Found::SelectedMetadata(selected)),
+                        })
+                }
+                ReadMode::Length { .. } => {
+                    self.active.entry(namespace, digest).map(|entry| Authority {
+                        entry: entry.clone(),
+                        payload: None,
+                    })
+                }
             };
             if let Some(found) = found {
                 return Ok(Some(found));
@@ -1966,9 +2556,7 @@ impl PackedCatalog {
 
         let requested_index = match requested_source {
             Some(path) => Some(
-                self.sealed_sources
-                    .iter()
-                    .position(|source| source.path == path)
+                self.sealed_source_index(path)
                     .ok_or(CatalogError::Corrupt("non-canonical locator source path"))?,
             ),
             None => None,
@@ -1978,16 +2566,11 @@ impl PackedCatalog {
         for index in start..end {
             let source = &self.sealed_sources[index];
             if !self.sealed_readers.contains_key(&source.segment) {
-                let file = self.held_segments.read_file(source.leaf())?;
-                if file.metadata()?.len() != source.stored_length {
-                    return Err(CatalogError::Corrupt("authoritative source length"));
+                let cold = self.hold_cold_sealed(source)?;
+                if mode.admits() {
+                    return Err(CatalogError::ColdSealed(cold));
                 }
-                let reader = SegmentReader::open(file)?;
-                if reader.id().0 != source.segment {
-                    return Err(CatalogError::Corrupt(
-                        "segment identity disagrees with catalog",
-                    ));
-                }
+                let (_, reader) = cold.authenticate()?;
                 #[cfg(test)]
                 {
                     self.sealed_authentications += 1;
@@ -2003,9 +2586,25 @@ impl PackedCatalog {
                     .lookup_entry_bounded(namespace, digest, max)?
                     .map(|(entry, bytes)| Authority {
                         entry: entry.clone(),
-                        payload: Some(bytes),
+                        payload: Some(Found::Payload(bytes)),
                     }),
-                ReadMode::Length => reader.entry(namespace, digest).map(|entry| Authority {
+                ReadMode::SelectContent => {
+                    reader
+                        .select_content(digest)?
+                        .map(|(entry, selected)| Authority {
+                            entry,
+                            payload: Some(Found::SelectedContent(selected)),
+                        })
+                }
+                ReadMode::SelectMetadata => {
+                    reader
+                        .select_record(namespace, digest)?
+                        .map(|(entry, selected)| Authority {
+                            entry: entry.clone(),
+                            payload: Some(Found::SelectedMetadata(selected)),
+                        })
+                }
+                ReadMode::Length { .. } => reader.entry(namespace, digest).map(|entry| Authority {
                     entry: entry.clone(),
                     payload: None,
                 }),
@@ -2018,9 +2617,11 @@ impl PackedCatalog {
     }
 
     fn seal_active(&mut self) -> Result<(), CatalogError> {
+        self.index.check_status()?;
         if self.active.state().object_count == 0 {
             return Ok(());
         }
+        self.index.retry_wal_budget()?;
         // From this point onward a returned filesystem, sync, publication, or
         // derived-index error may have left durable state behind.
         self.poison_writer();
@@ -2080,23 +2681,27 @@ impl PackedCatalog {
                 "test SQLite failure after catalog head",
             ));
         }
-        let transaction = self.index.transaction()?;
-        // The old locator rows pointed at ACTIVE_FILE; drop them and rebuild
-        // from the fresh sealed reader since the block-compressed segment has
-        // different offsets/codecs than the per-record active file.
-        transaction.execute(
-            "DELETE FROM locator WHERE source_id IN \
-             (SELECT id FROM physical_source WHERE path=?1)",
-            params![ACTIVE_FILE],
-        )?;
-        transaction.execute(
-            "DELETE FROM physical_source WHERE path=?1",
-            params![ACTIVE_FILE],
-        )?;
-        if let Some(reader) = self.sealed_readers.get(&sealed.id.0) {
-            insert_source_entries(&transaction, &sealed_source, reader.authenticated_entries())?;
-        }
-        transaction.commit()?;
+        self.index.transaction(|index| {
+            // The old locator rows pointed at ACTIVE_FILE; drop them and rebuild
+            // from the fresh sealed reader with its new offsets and codecs.
+            index.checked(|db| {
+                db.execute(
+                    "DELETE FROM locator WHERE source_id IN \
+                 (SELECT id FROM physical_source WHERE path=?1)",
+                    params![ACTIVE_FILE],
+                )
+            })?;
+            index.checked(|db| {
+                db.execute(
+                    "DELETE FROM physical_source WHERE path=?1",
+                    params![ACTIVE_FILE],
+                )
+            })?;
+            if let Some(reader) = self.sealed_readers.get(&sealed.id.0) {
+                insert_source_entries(index, &sealed_source, reader.authenticated_entries())?;
+            }
+            Ok(())
+        })?;
         #[cfg(test)]
         let fail_during_retirement = self.seal_failpoint == Some(SealFailpoint::DuringRetirement);
         #[cfg(not(test))]
@@ -2169,16 +2774,17 @@ impl PackedCatalog {
     /// preflight; execution binds this exact active state before doing work.
     fn poison_writer(&mut self) {
         self.poisoned = true;
-        self.session.clean = false;
+        self.session.set_clean(false);
     }
 
     fn finish_writer(&mut self) {
         self.poisoned = false;
-        self.session.clean = true;
+        self.session.set_clean(true);
     }
 
     /// Re-establish the selected head's durability before deleting recovered store state.
     pub(super) fn ensure_recovery_authority(&mut self) -> Result<(), CatalogError> {
+        self.index.check_status()?;
         if self.poisoned {
             return Err(CatalogError::Corrupt("poisoned catalog writer"));
         }
@@ -2190,6 +2796,7 @@ impl PackedCatalog {
     }
 
     pub(crate) fn physical_authority(&self) -> Result<CatalogPhysicalAuthority, CatalogError> {
+        self.index.check_status()?;
         if self.durability != Durability::Durable || self.bulk.is_some() || self.poisoned {
             return Err(CatalogError::RepackUnsupported);
         }
@@ -2259,6 +2866,19 @@ impl PackedCatalog {
         Ok((segments, bytes, records))
     }
 
+    pub(super) fn settled(&self) -> Option<SettledRoot> {
+        self.settled
+    }
+
+    pub(super) fn representation_epoch(&self) -> u64 {
+        self.representation_epoch
+    }
+
+    pub(super) fn advance_representation(&mut self) {
+        // One step per repack, collection or retirement: u64 cannot wrap.
+        self.representation_epoch += 1;
+    }
+
     pub(crate) fn content_generation(&self) -> PhysicalContentGeneration {
         self.content_generation
     }
@@ -2308,6 +2928,7 @@ impl PackedCatalog {
         if self.durability != Durability::Durable || self.bulk.is_some() || self.poisoned {
             return Err(CatalogError::RepackUnsupported);
         }
+        self.prepare_write()?;
         if self.physical_authority()? != expected_authority {
             return Err(CatalogError::RepackStaleAuthority);
         }
@@ -2636,6 +3257,7 @@ impl PackedCatalog {
         self.content_generation = replacement_content;
         self.sealed_readers = new_readers;
         self.sealed_bytes = stored_length_sum(&new_sources)?;
+        self.advance_representation();
         let old_sources = std::mem::replace(&mut self.sealed_sources, new_sources);
         self.rebuild_index()?;
         for source in old_sources {
@@ -2723,51 +3345,49 @@ impl PackedCatalog {
     fn rebuild_index(&mut self) -> Result<(), CatalogError> {
         self.load_sealed_readers()?;
         let catalog_head = self.generation.zip(self.head);
-        let transaction = self.index.transaction()?;
-        transaction.execute("DELETE FROM locator", [])?;
-        transaction.execute("DELETE FROM physical_source", [])?;
-        for source in &self.sealed_sources {
-            let reader = self
-                .sealed_readers
-                .get(&source.segment)
-                .ok_or(CatalogError::Corrupt(
-                    "sealed descriptor lacks cached reader",
-                ))?;
-            insert_source_entries(&transaction, &source.path, reader.authenticated_entries())?;
-        }
-        insert_source_entries(&transaction, ACTIVE_FILE, self.active.entries())?;
-        if self.durability != Durability::Durable {
-            // A crash this index did not survive intact may also have lost loose-file
-            // rows, which only a durable store syncs; open lists the directories again.
-            transaction.execute(
-                "UPDATE checkpoint SET loose_recorded=0 WHERE singleton=1",
-                [],
-            )?;
-        }
-        let locator_rows = locator_count(&transaction)?;
-        write_checkpoint(
-            &transaction,
-            catalog_head,
-            self.active.state(),
-            locator_rows,
-        )?;
-        transaction.commit()?;
+        let locator_rows = self.index.transaction(|index| {
+            index.checked(|db| db.execute("DELETE FROM locator", []))?;
+            index.checked(|db| db.execute("DELETE FROM physical_source", []))?;
+            for source in &self.sealed_sources {
+                let reader =
+                    self.sealed_readers
+                        .get(&source.segment)
+                        .ok_or(CatalogError::Corrupt(
+                            "sealed descriptor lacks cached reader",
+                        ))?;
+                insert_source_entries(index, &source.path, reader.authenticated_entries())?;
+            }
+            insert_source_entries(index, ACTIVE_FILE, self.active.entries())?;
+            if self.durability != Durability::Durable {
+                // Deferred loose rows might not survive a crash; open lists the directories again.
+                index.checked(|db| {
+                    db.execute(
+                        "UPDATE checkpoint SET loose_recorded=0 WHERE singleton=1",
+                        [],
+                    )
+                })?;
+            }
+            let locator_rows = index
+                .checked(locator_count)
+                .map_err(CatalogError::from)
+                .and_then(u64_value)?;
+            write_checkpoint(index, catalog_head, self.active.state(), locator_rows)?;
+            Ok(locator_rows)
+        })?;
         self.locator_rows = locator_rows;
         Ok(())
     }
 
     fn index_active_and_checkpoint(&mut self) -> Result<(), CatalogError> {
-        let entries = self.active.entries();
-        let transaction = self.index.transaction()?;
-        insert_source_entries(&transaction, ACTIVE_FILE, entries)?;
-        write_checkpoint(
-            &transaction,
-            self.generation.zip(self.head),
-            self.active.state(),
-            self.locator_rows,
-        )?;
-        transaction.commit()?;
-        Ok(())
+        self.index.transaction(|index| {
+            insert_source_entries(index, ACTIVE_FILE, self.active.entries())?;
+            write_checkpoint(
+                index,
+                self.generation.zip(self.head),
+                self.active.state(),
+                self.locator_rows,
+            )
+        })
     }
 
     /// Closes the derived SQLite index explicitly before releasing the packed-store lock.
@@ -2781,17 +3401,26 @@ impl PackedCatalog {
                 "test failure before deferred bulk finalization",
             ));
         }
+        self.check_abandoned_loose()?;
+        if self.append_pending.is_some() || self.index.wal_budget_pending() {
+            self.index.check_status()?;
+            self.resume_append()?;
+        }
         self.finalize_bulk()?;
         let Self {
             held_catalogs: _,
             held_segments: _,
+            settled: _,
             _lock,
             index,
             append_index,
             append_in_flight: _,
+            append_pending: _,
+            loose_admissions: _,
             generation: _,
             head: _,
             content_generation: _,
+            representation_epoch: _,
             sealed_sources: _,
             sealed_bytes: _,
             sealed_readers: _,
@@ -2805,6 +3434,8 @@ impl PackedCatalog {
             head_flushed: _,
             poisoned: _,
             trace: _,
+            #[cfg(test)]
+                prepare_write_calls: _,
             #[cfg(test)]
                 sealed_authentications: _,
             #[cfg(test)]
@@ -2820,24 +3451,14 @@ impl PackedCatalog {
             #[cfg(test)]
                 repack_failpoint: _,
             ancestors_pending: _,
-            mut session,
+            session,
         } = self;
 
         // `index` closes last: the last connection to close folds the write-ahead
         // log into the database.
-        let close = |connection: Connection| {
-            connection.close().map_err(|(connection, error)| {
-                drop(connection);
-                CatalogError::Database(error)
-            })
-        };
-        let append_closed = append_index.map_or(Ok(()), close);
-        let index_closed = close(index);
+        let append_closed = append_index.map_or(Ok(()), LocatorConnection::close);
+        let index_closed = index.close();
         let closed = append_closed.and(index_closed);
-        if closed.is_err() {
-            // Not a clean close: the next open checks the locator.
-            session.clean = false;
-        }
         drop(session);
         drop(active);
         drop(_lock);
@@ -2849,11 +3470,26 @@ impl PackedCatalog {
             trace.locator_recount();
         }
         let started = Instant::now();
-        let count = locator_count(&self.index);
+        let count = self
+            .index
+            .checked(locator_count)
+            .map_err(CatalogError::from)
+            .and_then(u64_value);
         if let Some(trace) = &self.trace {
             trace.locator_recount_duration(started.elapsed());
         }
         count
+    }
+
+    fn hold_cold_sealed(&self, source: &SealedSource) -> Result<ColdSealed, CatalogError> {
+        let file = self.held_segments.read_file(source.leaf())?;
+        if file.metadata()?.len() != source.stored_length {
+            return Err(CatalogError::Corrupt("authoritative source length"));
+        }
+        Ok(ColdSealed {
+            source: source.clone(),
+            file,
+        })
     }
 
     fn load_sealed_readers(&mut self) -> Result<(), CatalogError> {
@@ -2880,39 +3516,92 @@ impl PackedCatalog {
         Ok(())
     }
 
-    fn read_checkpoint(&self) -> Result<CatalogCheckpoint, CatalogError> {
-        let row = self.index.query_row(
+    fn read_checkpoint(&self) -> Result<Option<CatalogCheckpoint>, CatalogError> {
+        read_locator_checkpoint(&self.index).map(|(checkpoint, _)| checkpoint)
+    }
+}
+
+fn read_locator_checkpoint(
+    index: &LocatorConnection,
+) -> Result<(Option<CatalogCheckpoint>, bool), CatalogError> {
+    type RawCheckpoint = (
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+    );
+    let row: RawCheckpoint = index.checked(|db| {
+        db.query_row(
             "SELECT catalog_generation,catalog_digest,active_generation,active_id,\
-             active_object_count,active_payload_bytes,active_total_length,locator_count \
-             FROM checkpoint WHERE singleton=1",
+             active_object_count,active_payload_bytes,active_total_length,locator_count,\
+             loose_recorded FROM checkpoint WHERE singleton=1",
             [],
             |row| {
                 Ok((
-                    row.get::<_, Option<i64>>(0)?,
-                    row.get::<_, Option<Vec<u8>>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
                 ))
             },
-        )?;
-        let catalog = match (row.0, row.1) {
-            (None, None) => None,
-            (Some(generation), Some(digest)) => Some((u64_value(generation)?, digest32(digest)?)),
-            _ => return Err(CatalogError::Corrupt("locator catalog checkpoint")),
+        )
+    })?;
+    let loose_recorded = match row.8 {
+        0 => false,
+        1 => true,
+        _ => return Err(CatalogError::Corrupt("locator loose_recorded checkpoint")),
+    };
+    let (generation, id, object_count, payload_bytes, total_length) =
+        match (row.2, row.3, row.4, row.5, row.6) {
+            (
+                Some(generation),
+                Some(id),
+                Some(object_count),
+                Some(payload_bytes),
+                Some(total_length),
+            ) => (generation, id, object_count, payload_bytes, total_length),
+            (None, None, None, None, None) if row.0.is_none() && row.1.is_none() && row.7 == 0 => {
+                return Ok((None, loose_recorded));
+            }
+            _ => return Err(CatalogError::Corrupt("locator active checkpoint")),
         };
-        let active = ActivePublishedState {
-            generation: u64_value(row.2)?,
-            id: SegmentId(digest32(row.3)?),
-            object_count: u64_value(row.4)?,
-            payload_bytes: u64_value(row.5)?,
-            total_length: u64_value(row.6)?,
-        };
-        Ok((catalog, active, u64_value(row.7)?))
+    let catalog = match (row.0, row.1) {
+        (None, None) => None,
+        (Some(generation), Some(digest)) => Some((u64_value(generation)?, digest32(digest)?)),
+        _ => return Err(CatalogError::Corrupt("locator catalog checkpoint")),
+    };
+    let active = ActivePublishedState {
+        generation: u64_value(generation)?,
+        id: SegmentId(digest32(id)?),
+        object_count: u64_value(object_count)?,
+        payload_bytes: u64_value(payload_bytes)?,
+        total_length: u64_value(total_length)?,
+    };
+    Ok((Some((catalog, active, u64_value(row.7)?)), loose_recorded))
+}
+
+#[cfg(target_os = "macos")]
+fn missing_locator_error(root: &PrivateDirectory) -> io::Result<CatalogError> {
+    for sidecar in &LOCATOR_FILES[1..] {
+        if root.has_private_file(OsStr::new(sidecar))? {
+            return Ok(CatalogError::Corrupt(
+                "locator database missing with sidecar",
+            ));
+        }
     }
+    Ok(CatalogError::Corrupt(
+        "established locator database missing",
+    ))
 }
 
 /// Orders `inventory` (sorted by key) so every planned delta base precedes its
@@ -3080,11 +3769,17 @@ fn active_was_sealed(
             "segment identity disagrees with catalog",
         ));
     }
-    let sealed = reader.authenticated_entries();
-    Ok(sealed.len() == active.entries().len()
-        && sealed.iter().zip(active.entries()).all(|(sealed, logged)| {
+    Ok(same_segment_keys(
+        reader.authenticated_entries(),
+        active.entries(),
+    ))
+}
+
+fn same_segment_keys(sealed: &[SegmentIndexEntry], active: &[SegmentIndexEntry]) -> bool {
+    sealed.len() == active.len()
+        && sealed.iter().zip(active).all(|(sealed, logged)| {
             (sealed.namespace, sealed.digest) == (logged.namespace, logged.digest)
-        }))
+        })
 }
 
 /// The block-compressed replacement need not equal the active segment's byte
@@ -3127,131 +3822,6 @@ fn retire_active(
     }
     *active = replacement;
     Ok(())
-}
-
-fn open_locator(
-    directory: &PrivateDirectory,
-    parent: &Path,
-    durability: Durability,
-    check: bool,
-) -> Result<(Connection, Connection), CatalogError> {
-    let (index, sync) = match open_index(directory, parent, durability, check) {
-        Ok((index, created)) => (index, created),
-        // A failed boundary check is not a broken, disposable database. Only
-        // database/schema failures enter recovery, and recovery rechecks every
-        // entry before touching any of them.
-        Err(CatalogError::Database(_) | CatalogError::Corrupt(_)) => {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            directory.verify_path(parent)?;
-            validate_index_files(directory, parent)?;
-            remove_index_files(directory)?;
-            (open_index(directory, parent, durability, false)?.0, true)
-        }
-        Err(error) => return Err(error),
-    };
-    if sync && durability == Durability::Durable {
-        directory.sync()?;
-    }
-    let (append_index, _) = connect_index(directory, parent, durability)?;
-    Ok((index, append_index))
-}
-
-/// `quick_check` reads the whole database. Only an open after a session that
-/// ended without closing asks for it.
-fn open_index(
-    directory: &PrivateDirectory,
-    parent: &Path,
-    durability: Durability,
-    check: bool,
-) -> Result<(Connection, bool), CatalogError> {
-    let (connection, created) = connect_index(directory, parent, durability)?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == 0 {
-        connection.execute_batch(SCHEMA)?;
-    } else if version != SCHEMA_VERSION {
-        return Err(CatalogError::Corrupt("locator schema version"));
-    }
-    if check {
-        #[cfg(test)]
-        TEST_LOCATOR_CHECKS.set(TEST_LOCATOR_CHECKS.get() + 1);
-        let integrity: String = tracing::debug_span!("locator_quick_check")
-            .in_scope(|| connection.query_row("PRAGMA quick_check", [], |row| row.get(0)))?;
-        if integrity != "ok" {
-            return Err(CatalogError::Corrupt("locator database integrity"));
-        }
-    }
-    Ok((connection, created))
-}
-
-/// Validate the exact entries SQLite may use. The result is whether the main
-/// file is already present. Other targets retain the pathname backend.
-fn validate_index_files(directory: &PrivateDirectory, parent: &Path) -> io::Result<bool> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let _ = parent;
-        let main_exists = directory.has_private_file(OsStr::new(LOCATOR_FILE))?;
-        for name in &LOCATOR_FILES[1..] {
-            directory.has_private_file(OsStr::new(name))?;
-        }
-        Ok(main_exists)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = directory;
-        Ok(parent.join(LOCATOR_FILE).exists())
-    }
-}
-
-/// The stock VFS needs a pathname and may touch sidecars later, not just at
-/// open. The catalog lock keeps Wheat writers out; these checks do not defend
-/// against arbitrary concurrent substitutions by non-cooperating writers.
-fn connect_index(
-    directory: &PrivateDirectory,
-    parent: &Path,
-    durability: Durability,
-) -> Result<(Connection, bool), CatalogError> {
-    let existed = validate_index_files(directory, parent)?;
-    use rusqlite::OpenFlags;
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let (parent, flags) = {
-        let sqlite_parent = PrivateDirectory::dependency_path(parent);
-        directory.verify_path(&sqlite_parent)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        (sqlite_parent, flags)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let (parent, flags) = (parent, OpenFlags::default());
-    let connection = Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        directory.verify_path(&parent)?;
-        if !validate_index_files(directory, &parent)? {
-            return Err(
-                io::Error::new(io::ErrorKind::NotFound, "locator vanished during open").into(),
-            );
-        }
-    }
-    // Write-ahead logging lets one connection read while another commits.
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    // The locator is derived: an open whose checkpoint disagrees with the
-    // segments rebuilds it. So commits need not survive a power loss, and in
-    // write-ahead-log mode `NORMAL` makes them without a sync.
-    connection.pragma_update(
-        None,
-        "synchronous",
-        match durability {
-            Durability::Durable => "NORMAL",
-            Durability::Deferred => "OFF",
-        },
-    )?;
-    connection.pragma_update(None, "temp_store", "MEMORY")?;
-    connection.pragma_update(None, "cache_size", -8192)?;
-    Ok((connection, !existed))
 }
 
 fn stored_length_sum(sources: &[SealedSource]) -> Result<u64, CatalogError> {
@@ -3449,57 +4019,45 @@ fn parse_lower_hex_digest(text: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-fn remove_index_files(directory: &PrivateDirectory) -> Result<(), CatalogError> {
-    for name in LOCATOR_FILES {
-        match directory.unlink(OsStr::new(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
 fn insert_source_entries(
-    transaction: &Transaction<'_>,
+    index: &LocatorConnection,
     source: &str,
     entries: &[SegmentIndexEntry],
 ) -> Result<(), CatalogError> {
-    transaction.execute(
-        "INSERT INTO physical_source(path) VALUES(?1) ON CONFLICT(path) DO NOTHING",
-        [source],
-    )?;
-    let source_id: i64 = transaction.query_row(
-        "SELECT id FROM physical_source WHERE path=?1",
-        [source],
-        |row| row.get(0),
-    )?;
-    let mut insert = transaction.prepare_cached(
-        "INSERT INTO locator(namespace,digest,kind,offset,codec,stored_length,logical_length,source_id) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(namespace,digest) DO UPDATE SET \
-         kind=excluded.kind,offset=excluded.offset,codec=excluded.codec,\
-         stored_length=excluded.stored_length,logical_length=excluded.logical_length,\
-         source_id=excluded.source_id",
-    )?;
-    for entry in entries {
-        insert.execute(params![
-            entry.namespace,
-            entry.digest.as_slice(),
-            entry.kind,
-            entry.offset,
-            entry.codec,
-            entry.stored_length,
-            entry.logical_length,
-            source_id
-        ])?;
-    }
+    index.checked(|db| {
+        db.execute(
+            "INSERT INTO physical_source(path) VALUES(?1) ON CONFLICT(path) DO NOTHING",
+            [source],
+        )
+    })?;
+    let source_id: i64 = index.checked(|db| {
+        db.query_row(
+            "SELECT id FROM physical_source WHERE path=?1",
+            [source],
+            |row| row.get(0),
+        )
+    })?;
+    index.checked(|db| {
+        let mut insert = db.prepare_cached(
+            "INSERT INTO locator(namespace,digest,kind,offset,codec,stored_length,logical_length,source_id) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(namespace,digest) DO UPDATE SET \
+             kind=excluded.kind,offset=excluded.offset,codec=excluded.codec,\
+             stored_length=excluded.stored_length,logical_length=excluded.logical_length,\
+             source_id=excluded.source_id",
+        )?;
+        for entry in entries {
+            insert.execute(params![entry.namespace, entry.digest.as_slice(), entry.kind, entry.offset,
+                entry.codec, entry.stored_length, entry.logical_length, source_id])?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
 /// Adds the locator rows of an append's new entries and moves the checkpoint to
 /// the active segment's new `state`. Returns the new row count.
 fn index_appended_entries(
-    index: &mut Connection,
+    index: &LocatorConnection,
     entries: &[SegmentIndexEntry],
     catalog_head: CatalogHead,
     state: ActivePublishedState,
@@ -3509,44 +4067,49 @@ fn index_appended_entries(
         .ok()
         .and_then(|added| locator_rows.checked_add(added))
         .ok_or(CatalogError::Corrupt("locator count overflow"))?;
-    let transaction = index.transaction()?;
-    insert_source_entries(&transaction, ACTIVE_FILE, entries)?;
-    write_checkpoint(&transaction, catalog_head, state, locator_rows)?;
-    transaction.commit()?;
-    Ok(locator_rows)
+    index.transaction(|index| {
+        insert_source_entries(index, ACTIVE_FILE, entries)?;
+        write_checkpoint(index, catalog_head, state, locator_rows)?;
+        Ok(locator_rows)
+    })
 }
 
-fn locator_count(connection: &Connection) -> Result<u64, CatalogError> {
-    let count: i64 = connection.query_row("SELECT count(*) FROM locator", [], |row| row.get(0))?;
-    u64_value(count)
+fn locator_count(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("SELECT count(*) FROM locator", [], |row| row.get(0))
 }
 
 fn write_checkpoint(
-    transaction: &Transaction<'_>,
+    index: &LocatorConnection,
     catalog: Option<(u64, [u8; 32])>,
     active: ActivePublishedState,
     locator_rows: u64,
 ) -> Result<(), CatalogError> {
-    let (generation, digest) = match catalog {
+    let (catalog_generation, digest) = match catalog {
         Some((generation, digest)) => (Some(i64_value(generation)?), Some(digest)),
         None => (None, None),
     };
     let locator_count = i64_value(locator_rows)?;
-    transaction.execute(
-        "UPDATE checkpoint SET catalog_generation=?1,catalog_digest=?2,active_generation=?3,\
+    let generation = i64_value(active.generation)?;
+    let object_count = i64_value(active.object_count)?;
+    let payload_bytes = i64_value(active.payload_bytes)?;
+    let total_length = i64_value(active.total_length)?;
+    index.checked(|db| {
+        db.execute(
+            "UPDATE checkpoint SET catalog_generation=?1,catalog_digest=?2,active_generation=?3,\
          active_id=?4,active_object_count=?5,active_payload_bytes=?6,active_total_length=?7,\
          locator_count=?8 WHERE singleton=1",
-        params![
-            generation,
-            digest.as_ref().map(|value| value.as_slice()),
-            i64_value(active.generation)?,
-            active.id.0.as_slice(),
-            i64_value(active.object_count)?,
-            i64_value(active.payload_bytes)?,
-            i64_value(active.total_length)?,
-            locator_count,
-        ],
-    )?;
+            params![
+                catalog_generation,
+                digest.as_ref().map(|value| value.as_slice()),
+                generation,
+                active.id.0.as_slice(),
+                object_count,
+                payload_bytes,
+                total_length,
+                locator_count,
+            ],
+        )
+    })?;
     Ok(())
 }
 

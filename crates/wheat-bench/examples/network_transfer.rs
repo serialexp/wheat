@@ -186,7 +186,7 @@ mod transfer {
             .collect::<Vec<_>>();
         let target = RepositoriesDirectory::new(destination);
         fs::create_dir(target.root())?;
-        let store = target.open_content()?;
+        let store = target.initialize_content()?;
         let held = store.content_store();
         diagnostic_marker(c"wheat_transfer_begin")?;
         let started = Instant::now();
@@ -214,7 +214,7 @@ mod transfer {
                 .map(|entry| ContentId::from_digest(entry.id))
                 .collect::<Vec<_>>();
             ensure!(
-                held.existing_ids(&ids)?.len() == ids.len(),
+                held.observe().existing_ids(&ids)?.len() == ids.len(),
                 "missing imported content"
             );
         }

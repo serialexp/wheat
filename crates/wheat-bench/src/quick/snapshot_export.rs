@@ -8,8 +8,8 @@
 //! times the files of another and compares.
 //!
 //! Last, the large repository is exported again into a sink that holds every
-//! content of the first export, as an archive taking a snapshot a day does, with the
-//! source's content deleted first: that export must read and write no content.
+//! content of the first export, as an archive taking a snapshot a day does, from a
+//! source with no content: that export must read and write no content.
 //!
 //! Both have the same number of changes. Every view keeps a list of all its files
 //! (its content set), so growing files and changes together would grow the bytes with
@@ -30,9 +30,9 @@ use wheat_core::{
     RevisionMetadata, Tree,
 };
 use wheat_store::{
-    MemorySnapshotSink, NativeSnapshot, PublicationStore, RepositoryPublisher, RepositoryReader,
-    SnapshotError, SnapshotId, SnapshotLimits, SnapshotSink, export_snapshot, export_snapshot_to,
-    restore_snapshot,
+    ContentStore, MemorySnapshotSink, NativeSnapshot, PublicationStore, RepositoryPublisher,
+    RepositoryReader, SnapshotError, SnapshotId, SnapshotLimits, SnapshotSink, export_snapshot,
+    export_snapshot_to, restore_snapshot,
 };
 
 use super::{
@@ -107,7 +107,7 @@ async fn measure_size(
     step: &str,
     recorder: &mut Recorder,
 ) -> Result<PerItem> {
-    let scratch = Scratch::open(&root.join("source"))?;
+    let scratch = Scratch::create(&root.join("source"))?;
     let started = Instant::now();
     build(&scratch, files, changes).await?;
     recorder.wall(&format!("{step}.build"), started.elapsed().as_secs_f64());
@@ -164,7 +164,7 @@ async fn measure_size(
     let expected = scratch.heads.read()?;
     let mut walls = Vec::with_capacity(SAMPLES);
     for sample in 0..SAMPLES {
-        let target = Scratch::open(&root.join(format!("restored{sample}")))?;
+        let target = Scratch::create(&root.join(format!("restored{sample}")))?;
         let started = Instant::now();
         let head = restore_snapshot(
             &snapshot,
@@ -180,8 +180,8 @@ async fn measure_size(
     let restore = measure::median(walls);
     recorder.wall(&format!("{step}.restore"), restore);
 
-    // Again, into a sink holding every content, with the source's content gone:
-    // reading any would fail.
+    // Again, into a sink holding every content, from an empty content store: reading
+    // any would fail.
     let sink = HoldingSink {
         held: snapshot
             .manifest
@@ -192,16 +192,10 @@ async fn measure_size(
         memory: MemorySnapshotSink::default(),
         written: AtomicUsize::new(0),
     };
-    std::fs::remove_dir_all(root.join("source").join("content"))?;
+    let no_content = ContentStore::new(root.join("no-content"));
     let started = Instant::now();
-    let id = export_snapshot_to(
-        &scratch.objects,
-        &scratch.content,
-        &scratch.heads,
-        &sink,
-        limits,
-    )
-    .await?;
+    let id =
+        export_snapshot_to(&scratch.objects, &no_content, &scratch.heads, &sink, limits).await?;
     recorder.wall(
         &format!("{step}.held_export"),
         started.elapsed().as_secs_f64(),

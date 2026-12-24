@@ -5,7 +5,9 @@ use crate::support;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use object_store::memory::InMemory;
 use wheat_core::{
     ApplicationContext, ContentId, ObjectId, Repository, RepositoryEnvelopeId, Tree,
     ViewLabelManifestRecord,
@@ -14,7 +16,7 @@ use wheat_protocol::*;
 use wheat_server::registry::Registry;
 use wheat_server::server::{ServerConfig, run_until};
 use wheat_store::{
-    ContentStore, Durability, ImmutableObjectStore, LocalPublicationStore, LooseObjectStore,
+    ContentStore, ImmutableObjectStore, LocalPublicationStore, ObjectStoreAdapter,
     RepositoryPublisher, RepositoryReader, SeparateRepositoryStore,
 };
 
@@ -29,7 +31,7 @@ const REPO: &str = "test/repo";
 struct Served {
     addr: SocketAddr,
     _shutdown: tokio::sync::oneshot::Sender<()>,
-    objects: LooseObjectStore,
+    objects: ObjectStoreAdapter,
     content: ContentStore,
     /// The envelope one change before the head. It is in the store, but no head
     /// points at it.
@@ -44,7 +46,7 @@ struct Served {
 /// Writes the repository's objects and an envelope for them without labels.
 /// Returns the envelope and every object it reaches.
 async fn record(
-    publisher: &RepositoryPublisher<'_, LooseObjectStore, LocalPublicationStore>,
+    publisher: &RepositoryPublisher<'_, ObjectStoreAdapter, LocalPublicationStore>,
     repository: &Repository,
 ) -> (RepositoryEnvelopeId, HashSet<ObjectId>) {
     let closure = publisher.prepare(repository).await.unwrap();
@@ -62,10 +64,8 @@ async fn record(
 }
 
 async fn serve_history(changes: usize) -> Served {
-    // A scratch store that skips syncs: the history is written one object at a
-    // time, and a synced store would spend minutes on it.
     let dir = tempfile::tempdir().unwrap();
-    let objects = scratch_store(&dir);
+    let objects = scratch_store();
     let content = ContentStore::new(dir.path().join("content"));
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     let publisher = RepositoryPublisher::new(&objects, &content, &heads);
@@ -153,12 +153,14 @@ fn unknown_envelope() -> RepositoryEnvelopeId {
     RepositoryEnvelopeId::from_digest(*ContentId::of(b"elsewhere").as_bytes())
 }
 
-fn scratch_store(dir: &tempfile::TempDir) -> LooseObjectStore {
-    LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred)
+/// In memory: the history is written one object at a time, and a loose store would
+/// sync each on its own.
+fn scratch_store() -> ObjectStoreAdapter {
+    ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects")
 }
 
 /// Every object of `closure` is in `objects`.
-async fn assert_complete(objects: &LooseObjectStore, closure: &HashSet<ObjectId>) {
+async fn assert_complete(objects: &ObjectStoreAdapter, closure: &HashSet<ObjectId>) {
     let ids: Vec<ObjectId> = closure.iter().copied().collect();
     let present = objects.exists_many(&ids).await.unwrap();
     let missing: Vec<_> = ids
@@ -218,8 +220,7 @@ fn expect_error(message: WheatProtocolMessage, op_id: u64, code: u16) -> ErrorOu
 async fn a_clone_arrives_whole_in_the_push() {
     let served = serve_history(120).await;
     let mut ws = served.session().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clone = scratch_store(&dir);
+    let clone = scratch_store();
 
     let fetched = fetch_objects(&mut ws, 1, &clone, served.head, None).await;
     assert!(
@@ -241,8 +242,7 @@ async fn a_clone_arrives_whole_in_the_push() {
 async fn a_fetch_after_one_change_sends_only_what_changed() {
     let served = serve_history(120).await;
     let mut ws = served.session().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clone = scratch_store(&dir);
+    let clone = scratch_store();
 
     // Any envelope in the store may be fetched, not just the head.
     let first = fetch_objects(&mut ws, 1, &clone, served.earlier, None).await;
@@ -263,8 +263,7 @@ async fn a_fetch_after_one_change_sends_only_what_changed() {
 async fn pushed_objects_the_client_lost_are_pulled() {
     let served = serve_history(120).await;
     let mut ws = served.session().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clone = scratch_store(&dir);
+    let clone = scratch_store();
 
     let fetched =
         fetch_objects_keeping(&mut ws, 1, &clone, served.head, None, |n| n % 3 != 0).await;

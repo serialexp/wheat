@@ -39,7 +39,7 @@ const READS_PER_PAGE: f64 = (PAGE * 6 + 40) as f64;
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let checkpoints = context
         .scale
-        .pick(vec![1_000, 5_000, LARGEST], vec![100, 300]);
+        .pick(vec![1_000, 5_000, LARGEST], vec![20, 60]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
     recorder.parameter("page", PAGE);
@@ -64,7 +64,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
 
 async fn measure_pages(root: &Path, checkpoints: &[usize], recorder: &mut Recorder) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

@@ -1,0 +1,48 @@
+# File (under crates/)	Scope	Expression	Why this observation is safe
+# Read-only sites only; acknowledgement and dependency decisions must use checked proofs.
+wheat-bench/examples/network_transfer.rs	transfer::import	held.observe().existing_ids(&ids)	Post-import benchmark assertion; does not suppress copying.
+wheat-bench/src/quick/import_lfs.rs	run	scratch.content.observe().observed_contains(large.content)	Post-staging benchmark assertion, not stage admission.
+wheat-bench/src/quick/network_import.rs	measure_import	held.observe().existing_ids(&ids)	Post-import benchmark assertion; does not suppress copying.
+wheat-client/src/edit_move.rs	place_path	store.observe().logical_length(value.content)	Sizes input against the edit placement budget.
+wheat-client/src/edit_move.rs	captured	store.observe().logical_length(value.content)	Selects eager or stored representation for edit replay.
+wheat-client/src/edit_move.rs	<Replaying as ContentSource>::logical_length	self.store.observe().logical_length(id)	Supplies length to the edit budget; replay confirms separately.
+wheat-client/src/materialization.rs	value_preimage	content.logical_length(value.content)	Bounds the preimage read; payload identity checked separately.
+wheat-client/src/materialization.rs	materializable_length	content.logical_length(value.content)	Sizes local materialization, not stored dependency admission.
+wheat-client/src/workspace.rs	author_from_workspace	store.observe().logical_length(value.content)	Selects edit strategy against the input size budget.
+wheat-core/src/edit_application.rs	apply_edits	source.logical_length(id)	Checks edit input budget; does not confirm a dependency.
+wheat-core/src/repository.rs	Repository::resolve_conflict	context.content.logical_length(value.content)	Checks edit input budget before exact conflict resolution.
+wheat-git/src/export.rs	write_tree	content.observe().logical_length(file.content)	Sizes read/streaming work; source bytes are verified separately.
+wheat-remote/src/lib.rs	push_blob	content.observe().logical_length(id)	Sizes the local source to select eager or streamed sending.
+wheat-store/src/blame.rs	version	reader.content.observe().logical_length(id)	Bounds blame input before resolving it.
+wheat-store/src/browse.rs	RepositoryBrowser::read_file	self.reader.content.observe().logical_length(value.content)	Sizes the read for display.
+wheat-store/src/content_io.rs	<ContentStore as ContentIo>::known_length	self.observe().logical_length(id)	Read-only size forwarded to edit budgets.
+wheat-store/src/content_manifest.rs	ContentStore::chunk_manifest	self.observe().logical_length(id)	Selects an on-disk representation to read.
+wheat-store/src/content_presence.rs	ContentObservation::observed_contains	self.0.observed_contains(id)	Delegates the public diagnostic view to the store.
+wheat-store/src/content_presence.rs	ContentObservation::logical_length	self.0.logical_length(id)	Delegates the public diagnostic view to the store.
+wheat-store/src/content_presence.rs	ContentObservation::existing_ids	self.0.existing_ids(ids)	Delegates the public diagnostic view to the store.
+wheat-store/src/content_repack.rs	chunked_envelope	source.observe().logical_length(id)	Selects representation for reading the source.
+wheat-store/src/content_store.rs	ContentReadBackend::logical_length	stored.logical_length()	Returns metadata from an already-read record.
+wheat-store/src/content_store.rs	resolve	stored.logical_length()	Sizes a record already fetched for delta resolution.
+wheat-store/src/content_store.rs	ContentStore::logical_length	backend.logical_length(id)	Backend diagnostic forwarding, not write admission.
+wheat-store/src/content_store.rs	ContentStore::observed_contains	backend.logical_length(id)	Backend diagnostic forwarding, not write admission.
+wheat-store/src/content_store.rs	ContentStore::observed_contains	Self::contains_in(&root, id)	Inspects a loose record for the diagnostic API.
+wheat-store/src/content_store.rs	ContentStore::existing_ids	backend.existing_ids(candidates)	Backend diagnostic forwarding, not write admission.
+wheat-store/src/content_store.rs	ContentStore::existing_ids	Self::contains_in(&root, *id)	Inspects loose records for the diagnostic API.
+wheat-store/src/content_store.rs	ContentStore::existing_ids	self.observed_contains(*id)	Per-ID observation fallback for a backend without a bulk read.
+wheat-store/src/content_store.rs	ContentStore::require_observed	self.observe().existing_ids(ids)	Lookup for semantic replay and progress; publication admission reads and settles separately.
+wheat-store/src/content_stream.rs	ContentReader::open	stored.logical_length()	Sizes the already-read record for streaming reads.
+wheat-store/src/network_bundle.rs	copy_content	source.observe().logical_length(id)	Selects streaming versus eager source read; copy checks bytes.
+wheat-store/src/network_import.rs	Adder::flush	self.source.observe().logical_length(id)	Sizes the source whose content is copied and authenticated.
+wheat-store/src/packed/catalog.rs	SharedCatalog::logical_length	catalog.logical_length(namespace, digest)	Reads an index for the catalog length API.
+wheat-store/src/packed/catalog.rs	PackedCatalog::read_keyed	bulk.segment.logical_length(namespace, digest)	Queries the selected segment index for its length.
+wheat-store/src/packed/store.rs	PackedEngine::prove_catalog_content	reader.logical_length(id)	Only queries the settled generation selected under the exclusive catalog lease; no loose or overlay visibility.
+wheat-store/src/packed/store.rs	<PackedEngine as ContentReadBackend>::logical_length	reader.logical_length(id)	Reads generation metadata for the backend diagnostic view.
+wheat-store/src/packed/store.rs	<PackedEngine as ContentReadBackend>::logical_length	self.catalog.logical_length(CONTENT_NAMESPACE, *id.as_bytes())	Reads catalog metadata for the backend diagnostic view.
+wheat-store/src/provenance.rs	PathHistory::placement_steps	content.logical_length(value.content)	Supplies the placement budget for a historical edit.
+wheat-store/src/provenance.rs	PathHistory::placement_steps	content.logical_length(*replacement)	Supplies the placement budget for a historical replacement.
+wheat-store/src/repository_mutation.rs	PersistedRepositoryMutator::resolve_conflict	self.content.logical_length(value.content)	Checks edit input budget before exact conflict resolution.
+wheat-store/src/repository_store.rs	<StagedContent as ContentReadBackend>::logical_length	self.stored.observe().logical_length(id)	Diagnostic fallback below the staged overlay.
+wheat-store/src/repository_store.rs	<StagedContent as ContentReadBackend>::existing_ids	self.stored.observe().existing_ids(candidates)	Diagnostic inventory below the staged overlay.
+wheat-store/src/repository_store.rs	<PendingContent as ContentReadBackend>::logical_length	self.below.observe().logical_length(id)	Diagnostic fallback below pending content.
+wheat-store/src/repository_store.rs	<PendingContent as ContentReadBackend>::existing_ids	self.below.observe().existing_ids(candidates)	Diagnostic inventory below pending content.
+wheat-store/src/snapshot.rs	exact_closure_inventory	content.observe().logical_length(id)	Measures and enumerates the snapshot representation.

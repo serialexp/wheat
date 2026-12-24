@@ -363,7 +363,14 @@ fn scan_shard(
     })
 }
 
-fn loose_id(prefix: u8, text: &str) -> Option<[u8; 32]> {
+/// The canonical shard prefix of a typed loose file.
+pub(super) fn loose_prefix(shard: &OsStr) -> Option<u8> {
+    let text = shard.to_str()?;
+    (text.len() == 2 && is_lower_hex(text.as_bytes()))
+        .then(|| u8::from_str_radix(text, 16).expect("validated lowercase hex"))
+}
+
+pub(super) fn loose_id(prefix: u8, text: &str) -> Option<[u8; 32]> {
     if text.len() != 62 || !is_lower_hex(text.as_bytes()) {
         return None;
     }
@@ -378,13 +385,9 @@ fn visit_loose_shards(
     mut visit: impl FnMut(u8, &PrivateDirectory) -> io::Result<()>,
 ) -> io::Result<()> {
     root.names(|name, is_dir, _| {
-        let Some(text) = name
-            .to_str()
-            .filter(|text| is_dir && text.len() == 2 && is_lower_hex(text.as_bytes()))
-        else {
+        let Some(prefix) = is_dir.then(|| loose_prefix(name)).flatten() else {
             return Ok(());
         };
-        let prefix = u8::from_str_radix(text, 16).expect("validated lowercase hex");
         let Some(shard) = if_present(root.open_child(name))? else {
             return Ok(());
         };
@@ -420,6 +423,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    use super::super::catalog::DEFAULT_ACTIVE_TARGET_BYTES;
     use super::*;
     use crate::Durability;
     use std::fs;
@@ -428,8 +432,12 @@ mod tests {
     fn bootstrap_only_cleans_writer_temporaries_in_valid_typed_shards() {
         let fixture = tempfile::tempdir().unwrap();
         let loose = LooseDirectories::of(fixture.path()).unwrap();
-        let mut catalog =
-            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        let mut catalog = PackedCatalog::create_test(
+            fixture.path().join("packed"),
+            Durability::Deferred,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         let id = [0xab; 32];
         let object = loose.path(LooseKind::Object, &id);
         let content = loose.path(LooseKind::Content, &id);
@@ -493,8 +501,12 @@ mod tests {
 
         let fixture = tempfile::tempdir().unwrap();
         let loose = LooseDirectories::of(fixture.path()).unwrap();
-        let mut catalog =
-            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        let mut catalog = PackedCatalog::create_test(
+            fixture.path().join("packed"),
+            Durability::Deferred,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         let id = [0xab; 32];
         let outside = fixture.path().join("outside");
         let outside_shard = outside.join("ab");
@@ -516,8 +528,9 @@ mod tests {
         assert_eq!(fs::read(&temporary).unwrap(), b"keep");
         assert!(catalog.loose_ids(LooseKind::Object).unwrap().is_empty());
 
+        let mut admission = catalog.admit_loose_batch().unwrap();
         catalog
-            .intend_loose_writes(LooseKind::Object, &[id])
+            .intend_loose_writes(LooseKind::Object, &[id], &mut admission)
             .unwrap();
         assert!(loose.reconcile(&mut catalog, Durability::Deferred).is_err());
         assert_eq!(fs::read(&temporary).unwrap(), b"keep");
@@ -585,13 +598,18 @@ mod tests {
         let Some(foreign) = foreign else { return };
         let foreign = tempfile::tempdir_in(foreign).unwrap();
         let loose = LooseDirectories::of(foreign.path()).unwrap();
-        let mut catalog =
-            PackedCatalog::open(store.path().join("packed"), Durability::Durable).unwrap();
+        let mut catalog = PackedCatalog::create_test(
+            store.path().join("packed"),
+            Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         // Bootstrap only, then leave a pending row naming an absent kind root.
         loose.reconcile(&mut catalog, Durability::Durable).unwrap();
         let id = [0x45; 32];
+        let mut admission = catalog.admit_loose_batch().unwrap();
         catalog
-            .intend_loose_writes(LooseKind::Content, &[id])
+            .intend_loose_writes(LooseKind::Content, &[id], &mut admission)
             .unwrap();
         assert!(loose.reconcile(&mut catalog, Durability::Durable).is_err());
         assert_eq!(catalog.pending_loose().unwrap(), [(LooseKind::Content, id)]);
@@ -601,8 +619,12 @@ mod tests {
     fn indexed_reconcile_scans_each_affected_shard_once() {
         let fixture = tempfile::tempdir().unwrap();
         let loose = LooseDirectories::of(fixture.path()).unwrap();
-        let mut catalog =
-            PackedCatalog::open(fixture.path().join("packed"), Durability::Deferred).unwrap();
+        let mut catalog = PackedCatalog::create_test(
+            fixture.path().join("packed"),
+            Durability::Deferred,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         loose.reconcile(&mut catalog, Durability::Deferred).unwrap();
 
         const PER_SHARD: usize = 128;
@@ -629,8 +651,9 @@ mod tests {
             }
         }
         pending.push([0xff; 32]); // The shard itself is missing.
+        let mut admission = catalog.admit_loose_batch().unwrap();
         catalog
-            .intend_loose_writes(LooseKind::Object, &pending)
+            .intend_loose_writes(LooseKind::Object, &pending, &mut admission)
             .unwrap();
 
         let mut unindexed = [0x12; 32];

@@ -4,28 +4,29 @@ use wheat_store::{ContentStoreError, ImmutableObjectStore, PackedObjectStore};
 #[tokio::test]
 async fn metadata_and_content_share_segments_without_namespace_confusion() {
     let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("storage");
     let bytes = DirectoryNode::default().canonical_bytes();
     let id = ObjectId::of_canonical_bytes(&bytes);
     let content_id = ContentId::of(&bytes);
     {
-        let objects = PackedObjectStore::open(root.path()).unwrap();
+        let objects = PackedObjectStore::create(&storage).unwrap();
         let content = objects.content_store();
         objects.put_batch(&[(id, bytes.clone())], 1).await.unwrap();
         content.put(&bytes).unwrap();
         assert_eq!(objects.get(id).await.unwrap().canonical_bytes, bytes);
         assert_eq!(content.get(content_id).unwrap(), bytes);
     }
-    let objects = PackedObjectStore::open(root.path()).unwrap();
+    let objects = PackedObjectStore::open(&storage).unwrap();
     assert_eq!(objects.get(id).await.unwrap().canonical_bytes, bytes);
     assert_eq!(objects.content_store().get(content_id).unwrap(), bytes);
-    assert!(!root.path().join("loose-content").exists());
+    assert!(!storage.join("loose-content").exists());
     assert_eq!(
-        std::fs::read_dir(root.path().join("packed/segments"))
+        std::fs::read_dir(storage.join("packed/segments"))
             .unwrap()
             .count(),
         0
     );
-    assert!(root.path().join("packed/active.segment").is_file());
+    assert!(storage.join("packed/active.segment").is_file());
 }
 
 #[test]
@@ -88,7 +89,8 @@ async fn deferred_batches_share_one_pack_and_reopen_after_consuming_close() {
 #[test]
 fn large_content_uses_standalone_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open_with_loose_threshold(root.path(), 16).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(root.path().join("storage"), 16).unwrap();
     let content = objects.content_store();
     let id = content.put(&[9; 17]).unwrap();
     assert!(content.path(id).is_file());
@@ -99,7 +101,9 @@ fn large_content_uses_standalone_fallback() {
 fn bounded_content_reads_cover_active_packed_and_loose_backends() {
     for threshold in [usize::MAX, 0] {
         let root = tempfile::tempdir().unwrap();
-        let objects = PackedObjectStore::open_with_loose_threshold(root.path(), threshold).unwrap();
+        let objects =
+            PackedObjectStore::create_with_loose_threshold(root.path().join("storage"), threshold)
+                .unwrap();
         let content = objects.content_store();
         let bytes = vec![11; 4096];
         let id = content.put(&bytes).unwrap();
@@ -174,7 +178,9 @@ fn logical_length_covers_every_packed_location_without_reading_payloads() {
 
     // Loose fallback for content over the threshold.
     let loose_root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open_with_loose_threshold(loose_root.path(), 16).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(loose_root.path().join("storage"), 16)
+            .unwrap();
     let content = objects.content_store();
     let loose = content.put(&[15; 17]).unwrap();
     assert!(content.path(loose).is_file());
@@ -211,7 +217,9 @@ fn a_packed_content_read_hashes_its_bytes_once() {
     assert_eq!(hashed, length, "active segment");
 
     let loose_root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open_with_loose_threshold(loose_root.path(), 16).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(loose_root.path().join("storage"), 16)
+            .unwrap();
     let content = objects.content_store();
     let loose = content.put(&[23; 4096]).unwrap();
     let (hashed, length) = hashed_by_get(&content, loose);
@@ -221,7 +229,8 @@ fn a_packed_content_read_hashes_its_bytes_once() {
 #[tokio::test]
 async fn large_metadata_uses_standalone_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open_with_loose_threshold(root.path(), 1).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(root.path().join("storage"), 1).unwrap();
     let bytes = DirectoryNode::default().canonical_bytes();
     let id = ObjectId::of_canonical_bytes(&bytes);
 
@@ -236,14 +245,15 @@ async fn large_metadata_uses_standalone_fallback() {
 #[tokio::test]
 async fn open_removes_crashed_writes_leftovers_and_nothing_else() {
     let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("storage");
     let bytes = DirectoryNode::default().canonical_bytes();
     let id = ObjectId::of_canonical_bytes(&bytes);
     {
-        let objects = PackedObjectStore::open(root.path()).unwrap();
+        let objects = PackedObjectStore::create(&storage).unwrap();
         objects.put_batch(&[(id, bytes.clone())], 1).await.unwrap();
     }
-    let packed = root.path().join("packed");
-    let generations = root.path().join("content-generations");
+    let packed = storage.join("packed");
+    let generations = storage.join("content-generations");
     let write = |path: std::path::PathBuf| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"leftover").unwrap();
@@ -265,7 +275,7 @@ async fn open_removes_crashed_writes_leftovers_and_nothing_else() {
         write(generations.join("07/shard-000000.pack")),
     ];
 
-    let objects = PackedObjectStore::open(root.path()).unwrap();
+    let objects = PackedObjectStore::open(&storage).unwrap();
 
     for path in &leftovers {
         assert!(!path.exists(), "{} was left", path.display());

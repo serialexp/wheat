@@ -16,7 +16,7 @@ use support::{
 };
 
 fn stores(root: &std::path::Path) -> (PackedObjectStore, ContentStore, LocalPublicationStore) {
-    let objects = PackedObjectStore::open(root.join("storage")).unwrap();
+    let objects = PackedObjectStore::create(root.join("storage")).unwrap();
     let content = objects.content_store();
     (
         objects,

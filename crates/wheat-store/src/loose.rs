@@ -152,6 +152,12 @@ pub enum ObjectStoreError {
 
 #[async_trait]
 pub trait ImmutableObjectStore: Send + Sync {
+    /// The write destination's structural authority, if any. A read-through
+    /// overlay can forward this capability but cannot vouch for its own buffer.
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        None
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -197,6 +203,10 @@ pub trait ImmutableObjectStore: Send + Sync {
 // store handle (a batch, a stage, a walk) takes a borrowed store or a shared one alike.
 #[async_trait]
 impl<T: ImmutableObjectStore + ?Sized> ImmutableObjectStore for &T {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        (**self).structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -228,6 +238,10 @@ impl<T: ImmutableObjectStore + ?Sized> ImmutableObjectStore for &T {
 
 #[async_trait]
 impl<T: ImmutableObjectStore + ?Sized> ImmutableObjectStore for std::sync::Arc<T> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        (**self).structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -259,6 +273,10 @@ impl<T: ImmutableObjectStore + ?Sized> ImmutableObjectStore for std::sync::Arc<T
 
 #[async_trait]
 impl ImmutableObjectStore for Box<dyn ImmutableObjectStore> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        (**self).structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -328,17 +346,20 @@ impl LooseObjectStore {
         create: bool,
         use_root: impl FnOnce(&PrivateDirectory) -> T,
     ) -> io::Result<T> {
-        let root = match &self.held {
+        Ok(use_root(&self.open_root(create)?))
+    }
+
+    fn open_root(&self, create: bool) -> io::Result<PrivateDirectory> {
+        match &self.held {
             Some((parent, name)) if create => {
-                parent.provision_child(name, self.durability == Durability::Durable)?
+                parent.provision_child(name, self.durability == Durability::Durable)
             }
-            Some((parent, name)) => parent.open_child(name)?,
+            Some((parent, name)) => parent.open_child(name),
             None if create && self.durability == Durability::Deferred => {
-                PrivateDirectory::provision_without_sync(&self.root)?
+                PrivateDirectory::provision_without_sync(&self.root)
             }
-            None => PrivateDirectory::open(&self.root, create)?,
-        };
-        Ok(use_root(&root))
+            None => PrivateDirectory::open(&self.root, create),
+        }
     }
 
     pub async fn put(&self, canonical_bytes: &[u8]) -> Result<ObjectId, ObjectStoreError> {
@@ -428,21 +449,26 @@ impl LooseObjectStore {
     }
 
     fn read_existing(&self, id: ObjectId) -> Result<Vec<u8>, ObjectStoreError> {
+        Self::decode_file(id, self.open_existing(id)?)
+    }
+
+    /// Holds an object's file without reading it. [`Self::verify_file`] can then
+    /// check it after a caller has released the lock it was selected under.
+    pub(crate) fn open_existing(&self, id: ObjectId) -> Result<fs::File, ObjectStoreError> {
         let encoded = id.to_string();
-        let file = match self
+        match self
             .with_root(false, |root| {
                 root.open_child(OsStr::new(&encoded[..2]))?
                     .read_file(OsStr::new(&encoded[2..]))
             })
             .and_then(std::convert::identity)
         {
-            Ok(file) => file,
+            Ok(file) => Ok(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ObjectStoreError::Missing(id));
+                Err(ObjectStoreError::Missing(id))
             }
-            Err(error) => return Err(ObjectStoreError::Io(error)),
-        };
-        Self::decode_file(id, file)
+            Err(error) => Err(ObjectStoreError::Io(error)),
+        }
     }
 
     pub(crate) fn verify_file(
@@ -454,6 +480,8 @@ impl LooseObjectStore {
 
     fn decode_file(id: ObjectId, mut file: fs::File) -> Result<Vec<u8>, ObjectStoreError> {
         let physical_length = file.metadata()?.len();
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        crate::packed::observe_loose_metadata_decode(physical_length);
         codec::read_envelope_file(&mut file, physical_length, codec::HARD_LOGICAL_RECORD_BYTES)
             .map_err(|error| match error {
                 codec::EnvelopeFileError::Codec(error) => ObjectStoreError::InvalidEnvelope {
@@ -483,6 +511,10 @@ impl LooseObjectStore {
 
 #[async_trait]
 impl ImmutableObjectStore for LooseObjectStore {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        (self.durability == Durability::Durable).then_some(self)
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -513,26 +545,38 @@ impl ImmutableObjectStore for LooseObjectStore {
         let result = (|| -> Result<(), ObjectStoreError> {
             file.write_all(&body)?;
             self.durability.sync_file(&file)?;
-            match parent.install(temp, leaf) {
-                Ok(()) => {}
+            let incumbent = match parent.install(temp, leaf) {
+                Ok(()) => None,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     match parent.read_file(leaf) {
                         Ok(existing) => {
-                            Self::verify_existing(existing, id, canonical_bytes)?;
+                            Self::verify_existing(existing.try_clone()?, id, canonical_bytes)?;
                             parent.unlink(temp)?;
+                            Some(existing)
                         }
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             parent.install(temp, leaf)?;
+                            None
                         }
                         Err(error) => return Err(error.into()),
                     }
                 }
                 Err(error) => return Err(error.into()),
-            }
+            };
             if self.durability == Durability::Durable {
-                parent.sync()?;
-                #[cfg(target_os = "macos")]
-                crate::durability::full_sync(&file)?;
+                if let Some(incumbent) = incumbent.as_ref() {
+                    let barrier = crate::PublicationBarrier::new(
+                        "store.loose-structure.observed",
+                        incumbent,
+                    )?;
+                    barrier.sync_witness_file()?;
+                    barrier.sync_private_ancestors(&parent)?;
+                    barrier.finish()?.acknowledge();
+                } else {
+                    parent.sync()?;
+                    #[cfg(target_os = "macos")]
+                    crate::durability::full_sync(&file)?;
+                }
             }
             Ok(())
         })();
@@ -609,3 +653,5 @@ fn is_lower_hex(byte: &u8) -> bool {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "loose_publication_tests.rs"]
 mod publication_tests;
+#[path = "loose_structural_admission.rs"]
+mod structural_admission;

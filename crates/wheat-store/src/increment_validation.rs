@@ -26,10 +26,10 @@ use wheat_core::{
 
 use crate::{
     ChangeMapDelta, ChangeMapDeltaLimits, ChangeMapStore, CollectionError, ConflictSetStore,
-    ContentSetDelta, ContentSetDeltaLimits, ContentSetStore, ContentStoreError,
-    ImmutableObjectStore, ObjectStoreError, ProjectedCommitSetDelta, ProjectedCommitSetStore,
-    RepositoryPublicationError, RepositoryReader, RetainedSetDelta, RetainedSetDeltaLimits,
-    RetainedSetStore, StoredObject, ViewLineageMapStore, radix,
+    ContentSetDelta, ContentSetDeltaLimits, ContentSetStore, ImmutableObjectStore,
+    ObjectStoreError, ProjectedCommitSetDelta, ProjectedCommitSetStore, RepositoryPublicationError,
+    RepositoryReader, RetainedSetDelta, RetainedSetDeltaLimits, RetainedSetStore, StoredObject,
+    ViewLineageMapStore, radix,
     repository_verify::CachedObjects,
     semantic_checks::{Checks, Membership, Retained, invalid},
     verification_scratch::VerificationScratch,
@@ -247,12 +247,22 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     /// member and label it adds keeps the store's invariants. The work follows what was
     /// added, not the size of the history, and an increment needing more reads than
     /// `budget` allows for what it adds is refused.
-    #[tracing::instrument(level = "debug", skip_all)]
     pub async fn validate_increment(
         &self,
         old: RepositoryEnvelopeId,
         new: RepositoryEnvelopeId,
         budget: IncrementBudget,
+    ) -> Result<IncrementReport> {
+        self.validate_increment_mode(old, new, budget, true).await
+    }
+
+    #[tracing::instrument(name = "validate_increment", level = "debug", skip_all)]
+    pub(crate) async fn validate_increment_mode(
+        &self,
+        old: RepositoryEnvelopeId,
+        new: RepositoryEnvelopeId,
+        budget: IncrementBudget,
+        allow_provisional: bool,
     ) -> Result<IncrementReport> {
         let old = self.envelope(old).await?;
         let new = self.envelope(new).await?;
@@ -261,7 +271,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         let mut report = IncrementReport::default();
         if old.state != new.state {
             report = self
-                .validate_state_increment(&old_state, new_state, Some(budget))
+                .validate_state_increment(&old_state, new_state, Some(budget), allow_provisional)
                 .await?;
         }
         report.labels = self
@@ -273,13 +283,21 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     /// Validates envelope `new` with no trusted envelope before it, as a clone does:
     /// the increment from a state holding only `new`'s base view, so every other
     /// retained object is new and checked by the same steps as an ordinary increment.
-    #[tracing::instrument(level = "debug", skip_all)]
     pub async fn validate_bootstrap(&self, new: RepositoryEnvelopeId) -> Result<IncrementReport> {
+        self.validate_bootstrap_mode(new, true).await
+    }
+
+    #[tracing::instrument(name = "validate_bootstrap", level = "debug", skip_all)]
+    async fn validate_bootstrap_mode(
+        &self,
+        new: RepositoryEnvelopeId,
+        allow_provisional: bool,
+    ) -> Result<IncrementReport> {
         // Every object is new, so radix nodes are read many times over, as in full
         // validation; read through the same per-run cache.
         let cached = CachedObjects::for_validation(self.objects);
         RepositoryReader::new(&cached, self.content)
-            .bootstrap(new)
+            .bootstrap(new, allow_provisional)
             .await
     }
 
@@ -298,13 +316,49 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
                 self.validate_bootstrap(new).await?;
             }
             Arrival::Forced => {
-                self.validate_envelope(new).await?;
+                self.validate_envelope_for_publication(new, |_| {}).await?;
             }
         }
         Ok(())
     }
 
-    async fn bootstrap(&self, new: RepositoryEnvelopeId) -> Result<IncrementReport> {
+    /// Validate arrival using real destination admission, not an overlay. A
+    /// caller importing objects must finish storing them before calling this.
+    pub async fn validate_admitted_arrival(
+        &self,
+        new: RepositoryEnvelopeId,
+        arrival: Arrival,
+    ) -> Result<()> {
+        let objects = crate::structural_admission::AdmittedObjects::new(self.objects)?;
+        let reader = RepositoryReader::new(&objects, self.content);
+        match arrival {
+            Arrival::Extends(old) => {
+                reader
+                    .validate_increment_mode(old, new, IncrementBudget::STANDARD, false)
+                    .await?;
+            }
+            Arrival::Bootstrap => {
+                reader.validate_bootstrap_mode(new, false).await?;
+            }
+            Arrival::Forced => {
+                reader
+                    .validate_envelope_mode(
+                        new,
+                        crate::repository_verify::CompleteValidation::Durable,
+                        |_| {},
+                    )
+                    .await?;
+            }
+        }
+        objects.finish()?;
+        Ok(())
+    }
+
+    async fn bootstrap(
+        &self,
+        new: RepositoryEnvelopeId,
+        allow_provisional: bool,
+    ) -> Result<IncrementReport> {
         let new = self.envelope(new).await?;
         let new_state = self.state(new.state).await?;
         let sets = RetainedSetStore::new(self.objects);
@@ -332,7 +386,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
             return Err(invalid("base view not retained"));
         }
         let mut report = self
-            .validate_state_increment(&empty, new_state, None)
+            .validate_state_increment(&empty, new_state, None, allow_provisional)
             .await?;
         let no_labels = ViewLabelManifestRecord {
             labels: BTreeMap::new(),
@@ -352,8 +406,9 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         old: &RepositoryStateRecord,
         new: RepositoryStateRecord,
         budget: Option<IncrementBudget>,
+        allow_provisional: bool,
     ) -> Result<IncrementReport> {
-        let delta = self.state_delta(old, &new).await?;
+        let delta = self.state_delta(old, &new, allow_provisional).await?;
         let mut report = IncrementReport {
             changes: delta.changes.len(),
             views: delta.views.len(),
@@ -435,6 +490,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         &self,
         old: &RepositoryStateRecord,
         new: &RepositoryStateRecord,
+        allow_provisional: bool,
     ) -> Result<StateDelta> {
         if old.base_view != new.base_view {
             return Err(invalid("publication changes repository base view"));
@@ -453,7 +509,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         let applications = self
             .added_retained(old.retained_applications, new.retained_applications)
             .await?;
-        let content = self.added_content(old, new).await?;
+        let content = self.added_content(old, new, allow_provisional).await?;
         self.validate_projected_commits(old, new).await?;
         self.validate_new_changes(old, new, &changes).await?;
         let edges = self.new_lineage_edges(old, new).await?;
@@ -571,12 +627,12 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     }
 
     /// Step 7: the members the new aggregate content set adds, each present in the
-    /// content store. Existence is read from stored metadata: content was checked
-    /// against its ID when it was stored.
+    /// content store or in verified inputs the caller will flush before publication.
     async fn added_content(
         &self,
         old: &RepositoryStateRecord,
         new: &RepositoryStateRecord,
+        allow_provisional: bool,
     ) -> Result<Vec<ContentId>> {
         let mut added = Vec::new();
         for entry in ContentSetStore::new(self.objects)
@@ -593,13 +649,6 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         {
             match entry {
                 ContentSetDelta::Added(content) => {
-                    match self.content.logical_length(content) {
-                        Ok(_) => {}
-                        Err(ContentStoreError::Missing(_)) => {
-                            return Err(RepositoryPublicationError::MissingContent(content));
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
                     added.push(content);
                 }
                 ContentSetDelta::Removed(_) => {
@@ -607,7 +656,24 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
                 }
             }
         }
+        self.require_publication_content_mode(&added, false, allow_provisional)?;
         Ok(added)
+    }
+
+    pub(crate) fn require_publication_content_mode(
+        &self,
+        ids: &[ContentId],
+        authenticate: bool,
+        allow_provisional: bool,
+    ) -> Result<()> {
+        self.content
+            .require_publication_closure(ids, authenticate, allow_provisional)
+            .map_err(|error| match error {
+                crate::ContentStoreError::Missing(id) => {
+                    RepositoryPublicationError::MissingContent(id)
+                }
+                error => error.into(),
+            })
     }
 
     /// A new projected commit names a retained application. Members leave only with

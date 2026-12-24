@@ -15,8 +15,9 @@
 //! last window is four times as long, and the difference must be at most
 //! [`ADDED_BUDGET_MS`]. The reference skips the first few hundred revisions, which get
 //! slower while the new store warms up and then level off (measured 2026-09-26: 1.5 ms
-//! rising to 2.6 ms by revision 400, then flat to 2,000). The stores defer their syncs,
-//! so this measures the mutation's own work rather than the disk.
+//! rising to 2.6 ms by revision 400, then flat to 2,000). The times on this page were
+//! measured while the stores deferred their syncs. Publishing now needs a durable store,
+//! so each revision's time includes its syncs.
 
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
@@ -44,10 +45,10 @@ pub(crate) const NAME: &str = "checkpoint_stack";
 const ADDED_BUDGET_MS: f64 = 2.0;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let checkpoints = context.scale.pick(2_000, 60);
-    let window = context.scale.pick(100, 10);
-    let depth = context.scale.pick(50, 5);
-    let per_change = context.scale.pick(40, 12);
+    let checkpoints = context.scale.pick(2_000, 20);
+    let window = context.scale.pick(100, 5);
+    let depth = context.scale.pick(50, 3);
+    let per_change = context.scale.pick(40, 4);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", checkpoints);
     recorder.parameter("window", window);
@@ -115,7 +116,7 @@ struct Tip {
 /// Returns the wall time of each of those `top` revisions in seconds, from preparing
 /// it to publishing it.
 async fn stack(root: &Path, depth: usize, per_change: usize, top: usize) -> Result<Vec<f64>> {
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, head) = scratch.initialize().await?;
     let mutator = scratch.mutator();
     let mut tip = Tip {

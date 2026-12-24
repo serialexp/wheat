@@ -68,7 +68,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     drop(stream);
     recorder.wall("git_fixture", started.elapsed().as_secs_f64());
 
-    let scratch = Scratch::open(&context.scratch.join("wheat"))?;
+    let scratch = Scratch::create(&context.scratch.join("wheat"))?;
     let journal = context.scratch.join("import.sqlite");
     let heads = LocalPublicationStore::new(context.scratch.join("repository.head"));
     let options = StageImportOptions::default();

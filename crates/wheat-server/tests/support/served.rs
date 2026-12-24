@@ -57,7 +57,7 @@ impl Repo {
 
 pub async fn repository() -> (Repo, LocalPublicationStore) {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     let repo = Repository::new(Tree::new());

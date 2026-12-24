@@ -60,6 +60,10 @@ impl ObservedStore {
 
 #[async_trait]
 impl ImmutableObjectStore for ObservedStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -102,6 +106,10 @@ impl ImmutableObjectStore for ObservedStore {
 
 #[async_trait]
 impl ImmutableObjectStore for CountingGetStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -183,6 +191,10 @@ fn git(root: &Path, args: &[&str]) -> String {
 fn linear_fixture(commits: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-b", "main"]);
+    // This many commits start Git's background repack, which removes object
+    // directories the next commit is about to write in.
+    git(dir.path(), &["config", "maintenance.auto", "false"]);
+    git(dir.path(), &["config", "gc.auto", "0"]);
     for number in 0..commits {
         std::fs::write(dir.path().join("file"), number.to_string()).unwrap();
         git(dir.path(), &["add", "file"]);
@@ -287,7 +299,7 @@ async fn packed_restart_resume_matches_loose_reference_and_never_checkpoints_mis
     let reference = import_repository(git.path(), &reference_content).unwrap();
 
     {
-        let objects = PackedObjectStore::open(directory.path().join("packed")).unwrap();
+        let objects = PackedObjectStore::create(directory.path().join("packed")).unwrap();
         let content = objects.content_store();
         stage_import(
             git.path(),
@@ -638,7 +650,7 @@ async fn packed_resume_authenticates_and_promotes_prepared_mappings_after_reopen
     let storage = dir.path().join("packed");
 
     let staged = {
-        let objects = PackedObjectStore::open(&storage).unwrap();
+        let objects = PackedObjectStore::create(&storage).unwrap();
         let content = objects.content_store();
         let staged = stage_import(
             git.path(),
@@ -878,13 +890,7 @@ async fn finalization_reads_each_views_content_change_not_its_whole_map() {
 
 #[tokio::test]
 async fn default_stage_budget_leaves_large_history_incomplete_then_resumes() {
-    let git = tempfile::tempdir().unwrap();
-    self::git(git.path(), &["init", "-b", "main"]);
-    for number in 0..=DEFAULT_STAGE_COMMITS {
-        std::fs::write(git.path().join("file"), number.to_string()).unwrap();
-        self::git(git.path(), &["add", "file"]);
-        self::git(git.path(), &["commit", "-m", "next"]);
-    }
+    let git = linear_fixture(DEFAULT_STAGE_COMMITS + 1);
     let dir = tempfile::tempdir().unwrap();
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
@@ -1329,7 +1335,7 @@ async fn long_blobs_stream_into_whole_file_edits_and_map_their_content() {
         content.logical_length(id(&second)).unwrap(),
         second.len() as u64
     );
-    assert!(content.contains(id(b"short\0")));
+    assert!(content.observed_contains(id(b"short\0")));
 }
 
 fn hex_bytes(hex: &str) -> Vec<u8> {

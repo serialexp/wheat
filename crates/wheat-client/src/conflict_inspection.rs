@@ -408,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn conflict_inspection_does_not_read_unselected_retained_history() {
         let root = tempfile::tempdir().unwrap();
-        let objects = wheat_store::PackedObjectStore::open(root.path().join("storage")).unwrap();
+        let objects = wheat_store::PackedObjectStore::create(root.path().join("storage")).unwrap();
         let content = objects.content_store();
         let heads = wheat_store::LocalPublicationStore::new(root.path().join("repository.head"));
         content.put(b"value").unwrap();

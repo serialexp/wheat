@@ -9,21 +9,21 @@ use content_accumulator::{ContentAccumulator, ContentAccumulatorError, RetainedT
 use thiserror::Error;
 use wheat_core::{
     ApplicationRecord, Change, ChangeObjectId, ContentId, EditOperation, EditRecord, ObjectId,
-    RepositoryEnvelopeId, RepositoryEnvelopeRecord, RepositoryStateRecord, ViewLabel,
-    ViewLabelManifestRecord,
+    RepositoryEnvelopeRecord, RepositoryStateRecord, ViewLabel, ViewLabelManifestRecord,
 };
 use wheat_store::{
     CollectionError, CommitWriterError, ContentMapStore, ContentSetStore, ContentStore,
-    ImmutableObjectStore, ObjectKind, ObjectStoreError, ProjectedCommitSetStore, PublicationStore,
-    RepositoryHead, RepositoryPublicationError, RepositoryPublisher, RepositoryReader,
-    RetainedSetStore,
+    ImmutableObjectStore, ObjectKind, ObjectStoreError, PrivateStageCommitContent,
+    ProjectedCommitSetStore, PublicationStore, RepositoryHead, RepositoryPublicationError,
+    RepositoryPublisher, RepositoryReader, RetainedSetStore,
 };
 
 use crate::{
-    journal::{ImportJournal, JournalError},
+    journal::{ImportJournal, JournalError, JournalOwnership},
     metadata,
     staged_import::{
-        StageImportOptions, StagedImportError, pinned_refs, snapshot_bytes, stage_import,
+        StageImportOptions, StagedImportError, StagedImportResult, pinned_refs, snapshot_bytes,
+        stage_import, stage_import_deferred,
     },
 };
 
@@ -43,6 +43,8 @@ pub enum FinalizeImportError {
     Writer(#[from] CommitWriterError),
     #[error(transparent)]
     Publication(#[from] RepositoryPublicationError),
+    #[error("writing the private import head failed")]
+    PrivateHead(#[from] wheat_store::RepositoryDirectoryError),
     #[error(transparent)]
     Accumulator(#[from] ContentAccumulatorError),
     #[error("staged import is unfinished ({pending_commits} commits remain)")]
@@ -150,7 +152,6 @@ where
         options,
         observer,
         |_| {},
-        true,
     )
     .await
 }
@@ -201,7 +202,7 @@ where
     O: ImmutableObjectStore,
     F: FnMut(FinalizePhase),
 {
-    let envelope = finalize_envelope(
+    let (envelope, _journal_lock) = finalize_envelope(
         git_path.as_ref(),
         journal_path.as_ref(),
         objects,
@@ -209,42 +210,45 @@ where
         working_branch,
         options,
         observer,
-        |_| {},
-        true,
     )
     .await?;
-    Ok(RepositoryHead::initial(envelope))
+    RepositoryReader::new(objects, content)
+        .validate_durable_envelope(envelope.envelope, |_| {})
+        .await?;
+    Ok(envelope)
 }
 
-pub(crate) async fn finalize_import_deferred_with_observer<O, P, F, V>(
+pub(crate) async fn finalize_private_import_with_observer<F, V>(
     git_path: &Path,
     journal_path: &Path,
-    objects: &O,
-    content: &ContentStore,
-    publications: &P,
+    target: &PrivateStageCommitContent<'_>,
     working_branch: &str,
-    observer: F,
+    mut observer: F,
     validation_observer: V,
 ) -> Result<RepositoryHead, FinalizeImportError>
 where
-    O: ImmutableObjectStore,
-    P: PublicationStore,
     F: FnMut(FinalizePhase),
     V: FnMut(wheat_store::RepositoryValidationPhase),
 {
-    finalize_import_inner(
-        git_path,
-        journal_path,
-        objects,
-        content,
-        publications,
-        working_branch,
-        &StageImportOptions::default(),
-        observer,
-        validation_observer,
-        false,
-    )
-    .await
+    let options = StageImportOptions::default();
+    observer(FinalizePhase::Preflight);
+    let staged = stage_import_deferred(git_path, journal_path, target, Some(0), &options).await?;
+    require_completed_branch(&staged, working_branch)?;
+    let (git, snapshot) = repin_import(git_path, &options)?;
+    let journal = ImportJournal::open_deferred(journal_path, &snapshot)?;
+    let objects = target.objects();
+    let content = target.source().store();
+    let (head, _journal_lock) =
+        build_envelope(objects, content, git, journal, staged, &mut observer).await?;
+    // Fully authenticate the private envelope and its content without claiming
+    // durability for the deferred pack. The stage is not visible as a repository
+    // until its writers have closed and its filesystem barrier has completed.
+    RepositoryReader::new(objects, content)
+        .validate_envelope_with_observer(head.envelope, validation_observer)
+        .await?;
+    observer(FinalizePhase::HeadInitialize);
+    target.initialize_private_head(head)?;
+    Ok(head)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -258,7 +262,6 @@ async fn finalize_import_inner<O, P, F, V>(
     options: &StageImportOptions<'_>,
     mut observer: F,
     validation_observer: V,
-    durable_journal: bool,
 ) -> Result<RepositoryHead, FinalizeImportError>
 where
     O: ImmutableObjectStore,
@@ -266,7 +269,7 @@ where
     F: FnMut(FinalizePhase),
     V: FnMut(wheat_store::RepositoryValidationPhase),
 {
-    let envelope = finalize_envelope(
+    let (envelope, _journal_lock) = finalize_envelope(
         git_path,
         journal_path,
         objects,
@@ -274,20 +277,17 @@ where
         working_branch,
         options,
         &mut observer,
-        validation_observer,
-        durable_journal,
     )
     .await?;
+    let prepared = RepositoryPublisher::new(objects, content, publications)
+        .prepare_initial_head(envelope, validation_observer)
+        .await?;
     observer(FinalizePhase::HeadInitialize);
-    Ok(RepositoryPublisher::new(objects, content, publications)
-        .initialize_prepared_envelope(envelope)
-        .await?)
+    Ok(prepared.initialize()?)
 }
 
-/// Writes the repository state of a complete staged import and its envelope, and
-/// validates them, without initializing a head.
-#[allow(clippy::too_many_arguments)]
-async fn finalize_envelope<O, F, V>(
+/// Preflight a complete durable import and build its envelope without initializing a head.
+async fn finalize_envelope<O, F>(
     git_path: &Path,
     journal_path: &Path,
     objects: &O,
@@ -295,21 +295,23 @@ async fn finalize_envelope<O, F, V>(
     working_branch: &str,
     options: &StageImportOptions<'_>,
     mut observer: F,
-    validation_observer: V,
-    durable_journal: bool,
-) -> Result<RepositoryEnvelopeId, FinalizeImportError>
+) -> Result<(RepositoryHead, JournalOwnership), FinalizeImportError>
 where
     O: ImmutableObjectStore,
     F: FnMut(FinalizePhase),
-    V: FnMut(wheat_store::RepositoryValidationPhase),
 {
     observer(FinalizePhase::Preflight);
-    let staged = if durable_journal {
-        stage_import(git_path, journal_path, objects, content, Some(0), options).await?
-    } else {
-        super::stage_import_deferred(git_path, journal_path, objects, content, Some(0), options)
-            .await?
-    };
+    let staged = stage_import(git_path, journal_path, objects, content, Some(0), options).await?;
+    require_completed_branch(&staged, working_branch)?;
+    let (git, snapshot) = repin_import(git_path, options)?;
+    let journal = ImportJournal::open(journal_path, &snapshot)?;
+    build_envelope(objects, content, git, journal, staged, observer).await
+}
+
+fn require_completed_branch(
+    staged: &StagedImportResult,
+    working_branch: &str,
+) -> Result<(), FinalizeImportError> {
     if !staged.complete {
         return Err(FinalizeImportError::Incomplete {
             pending_commits: staged.pending_commits,
@@ -321,8 +323,13 @@ where
         .ok_or_else(|| FinalizeImportError::UnknownWorkingBranch(working_branch.to_owned()))?
         .native
         .ok_or_else(|| FinalizeImportError::UnfinishedWorkingBranch(working_branch.to_owned()))?;
+    Ok(())
+}
 
-    // Re-pin and hold exclusive ownership from this point through head initialization.
+fn repin_import(
+    git_path: &Path,
+    options: &StageImportOptions<'_>,
+) -> Result<(gix::Repository, Vec<u8>), FinalizeImportError> {
     let git =
         gix::open(git_path).map_err(|error| match crate::GitSourceIo::from_error(&error) {
             Some(io) => io.into(),
@@ -330,12 +337,23 @@ where
         })?;
     let pinned = pinned_refs(&git, options.limits.max_refs)?;
     let snapshot = snapshot_bytes(&git, git_path, &pinned)?;
-    let journal = if durable_journal {
-        ImportJournal::open(journal_path, &snapshot)?
-    } else {
-        ImportJournal::open_deferred(journal_path, &snapshot)?
-    };
+    Ok((git, snapshot))
+}
 
+/// Build the envelope from the exclusively held, re-pinned journal. The caller
+/// holds the returned journal lock through head initialization.
+async fn build_envelope<O, F>(
+    objects: &O,
+    content: &ContentStore,
+    git: gix::Repository,
+    journal: ImportJournal,
+    staged: StagedImportResult,
+    mut observer: F,
+) -> Result<(RepositoryHead, JournalOwnership), FinalizeImportError>
+where
+    O: ImmutableObjectStore,
+    F: FnMut(FinalizePhase),
+{
     let backing = objects;
     let batch = wheat_store::BatchObjectStore::new(backing, 1024, 8 * 1024 * 1024);
     let objects = &batch;
@@ -467,6 +485,9 @@ where
             .map_err(ContentAccumulatorError::from)?;
     }
 
+    // Observe any suppressed last-close checkpoint error before preparing an
+    // envelope, but keep exclusive journal ownership through head initialization.
+    let journal_lock = journal.close_holding_lock()?;
     observer(FinalizePhase::AggregateSetConstruction);
     let all_content = accumulator.build_content(&content_sets).await?;
     let retained_changes = accumulator
@@ -533,10 +554,8 @@ where
     backing
         .put_if_absent(envelope.id().into(), &envelope.canonical_bytes())
         .await?;
-    RepositoryReader::new(backing, content)
-        .validate_envelope_with_observer(envelope.id(), validation_observer)
-        .await?;
-    Ok(envelope.id())
+    backing.seal().await?;
+    Ok((RepositoryHead::initial(envelope.id()), journal_lock))
 }
 
 /// Adds blobs referenced by historical revision records to the repository aggregate only.

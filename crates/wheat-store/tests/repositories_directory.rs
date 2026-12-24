@@ -1,5 +1,6 @@
 //! A server's repositories in fork networks: creating, forking, deleting and copying.
 
+use crate::repository_directory::installed_locator;
 use std::{fs, path::Path};
 
 use wheat_store::{
@@ -339,6 +340,7 @@ async fn a_network_copies_with_every_head() {
             placed.head
         );
     }
+    drop(installed_locator(&copy.storage()));
     assert_eq!(labels(&copy, fork.head).await, ["main"]);
 }
 /// Two deletes of a network's last two repositories at once leave nothing behind: each

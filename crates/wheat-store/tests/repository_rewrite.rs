@@ -172,7 +172,7 @@ async fn squash_collapses_local_suffix_preserves_edits_and_publishes_with_one_ca
         prepared.resulting_view()
     );
     let prepared_resulting_view = prepared.resulting_view();
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     assert_eq!(published.generation, head.generation + 1);
     let reader = RepositoryReader::new(&objects, &content);
     let envelope = reader.envelope(published.envelope).await.unwrap();
@@ -190,11 +190,11 @@ async fn squash_collapses_local_suffix_preserves_edits_and_publishes_with_one_ca
 }
 
 /// Squash of a two-revision change, with `tagged` labelled `tags/v1` and annotated.
-/// Returns the prepared outcome and the head before it.
+/// Returns the publication outcome and the head before it.
 async fn squash_with_annotated_label(
     tag_top: bool,
 ) -> (
-    std::result::Result<Option<PreparedRepositoryRewrite>, RepositoryRewriteError>,
+    std::result::Result<Option<RepositoryHead>, RepositoryRewriteError>,
     LocalPublicationStore,
     RepositoryHead,
     tempfile::TempDir,
@@ -287,6 +287,11 @@ async fn squash_with_annotated_label(
     let outcome = RepositoryRewriter::new(&objects, &content, &heads)
         .prepare_squash(head, base, effective, request)
         .await;
+    let outcome = match outcome {
+        Ok(Some(prepared)) => finalize_repository_rewrite(prepared).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
     (outcome, heads, head, dir)
 }
 
@@ -306,8 +311,8 @@ async fn squash_refuses_to_move_an_annotated_label() {
 #[tokio::test]
 async fn squash_keeps_an_annotated_label_it_does_not_move() {
     let (outcome, heads, _head, dir) = squash_with_annotated_label(false).await;
-    let prepared = outcome.unwrap().unwrap();
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = outcome.unwrap().unwrap();
+    assert_eq!(heads.read().unwrap(), published);
     let objects = LooseObjectStore::new(dir.path().join("objects"));
     let content = ContentStore::new(dir.path().join("content"));
     let reader = RepositoryReader::new(&objects, &content);
@@ -523,7 +528,7 @@ async fn packed_backend_reopen_preserves_prepared_rewrite_publication() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("packed");
     let heads = LocalPublicationStore::new(dir.path().join("head"));
-    let objects = PackedObjectStore::open(&root).unwrap();
+    let objects = PackedObjectStore::create(&root).unwrap();
     let content = objects.content_store();
     content.put(b"one").unwrap();
     let repository = Repository::new(Tree::new());
@@ -573,7 +578,7 @@ async fn packed_backend_reopen_preserves_prepared_rewrite_publication() {
         .unwrap()
         .unwrap();
     let proposed = prepared.proposed();
-    finalize_repository_rewrite(&heads, prepared).unwrap();
+    finalize_repository_rewrite(prepared).await.unwrap();
     drop(content);
     drop(objects);
 
@@ -775,6 +780,137 @@ fn squash_one(
 }
 
 #[tokio::test]
+async fn prepared_rewrite_advances_only_its_bound_destination_at_the_same_head() {
+    let (_dir, objects, content, heads, mut head, base) = fixture().await;
+    let change = ChangeId::new();
+    let mutator = PersistedRepositoryMutator::new(&objects, &content, &heads);
+    let one = file_edit("file", None, b"one");
+    let two = file_edit("file", None, b"two");
+    let history = change_history(
+        &mutator,
+        &mut head,
+        base,
+        change,
+        vec![
+            transition(&[], &[&one], &[], &[]),
+            transition(&[], &[&two], &[&one], &[(&one, &[&two])]),
+        ],
+    )
+    .await;
+    let latest = &history[1];
+
+    // Restore the exact predecessor in an independent store before writing the rewrite.
+    let limits = SnapshotLimits::default();
+    let snapshot = export_snapshot(&objects, &content, &heads, limits)
+        .await
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_objects = LooseObjectStore::new(other.path().join("objects"));
+    let other_content = ContentStore::new(other.path().join("content"));
+    let other_heads = LocalPublicationStore::new(other.path().join("head"));
+    assert_eq!(
+        restore_snapshot(
+            &snapshot,
+            &other_objects,
+            &other_content,
+            &other_heads,
+            limits,
+        )
+        .await
+        .unwrap(),
+        head
+    );
+
+    let prepared = RepositoryRewriter::new(&objects, &content, &heads)
+        .prepare_squash(
+            head,
+            base,
+            latest.resulting_view,
+            squash_one(change, latest.revision_id, None, [base].into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let proposed = prepared.proposed();
+    assert!(matches!(
+        other_objects.get(proposed.envelope.into()).await,
+        Err(ObjectStoreError::Missing(id)) if id == proposed.envelope.into()
+    ));
+    assert_eq!(heads.read().unwrap(), head);
+    assert_eq!(other_heads.read().unwrap(), head);
+
+    assert_eq!(
+        finalize_repository_rewrite(prepared).await.unwrap(),
+        proposed
+    );
+    assert_eq!(heads.read().unwrap(), proposed);
+    assert_eq!(other_heads.read().unwrap(), head);
+}
+
+/// A rewrite replaces the state it was prepared on. Installed over a later head it
+/// would drop what that head added.
+#[tokio::test]
+async fn a_prepared_rewrite_cannot_replace_a_head_published_meanwhile() {
+    let (_dir, objects, content, heads, mut head, base) = fixture().await;
+    let change = ChangeId::new();
+    let mutator = PersistedRepositoryMutator::new(&objects, &content, &heads);
+    let one = file_edit("file", None, b"one");
+    let two = file_edit("file", None, b"two");
+    let history = change_history(
+        &mutator,
+        &mut head,
+        base,
+        change,
+        vec![
+            transition(&[], &[&one], &[], &[]),
+            transition(&[], &[&two], &[&one], &[(&one, &[&two])]),
+        ],
+    )
+    .await;
+    let latest = &history[1];
+    let prepared = RepositoryRewriter::new(&objects, &content, &heads)
+        .prepare_squash(
+            head,
+            base,
+            latest.resulting_view,
+            squash_one(change, latest.revision_id, None, [base].into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (child, _) = mutator
+        .create(
+            head,
+            base,
+            latest.resulting_view,
+            ChangeProposal {
+                id: ChangeId::new(),
+                metadata: Default::default(),
+                dependencies: BTreeSet::new(),
+                revision_metadata: Default::default(),
+                edits: exact("child", None, b"child"),
+            },
+        )
+        .await
+        .unwrap();
+    let current = mutator.publish(child).await.unwrap();
+
+    let refused = finalize_repository_rewrite(prepared).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RepositoryRewriteError::Mutation(RepositoryMutationError::Stale {
+                expected,
+                actual,
+            })) if expected == head && actual == current
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(heads.read().unwrap(), current);
+}
+
+#[tokio::test]
 async fn squash_of_an_unpublished_change_edited_twice_drops_intermediate_subsumption() {
     let (_dir, objects, content, heads, mut head, base) = fixture().await;
     let change = ChangeId::new();
@@ -817,7 +953,7 @@ async fn squash_of_an_unpublished_change_edited_twice_drops_intermediate_subsump
         },
         "an initial revision has no predecessor for the intermediate edit to be evidence about"
     );
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let reader = RepositoryReader::new(&objects, &content);
     let envelope = reader.envelope(published.envelope).await.unwrap();
     reader.validate_complete(envelope.state).await.unwrap();
@@ -876,7 +1012,7 @@ async fn squash_composes_a_subsumption_chain_at_the_published_boundary() {
             ..Default::default()
         }
     );
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let reader = RepositoryReader::new(&objects, &content);
     let envelope = reader.envelope(published.envelope).await.unwrap();
     reader.validate_complete(envelope.state).await.unwrap();
@@ -937,7 +1073,7 @@ async fn squash_drops_evidence_for_a_readded_source_or_a_removed_replacement() {
             ..Default::default()
         }
     );
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let reader = RepositoryReader::new(&objects, &content);
     let envelope = reader.envelope(published.envelope).await.unwrap();
     reader.validate_complete(envelope.state).await.unwrap();
@@ -1144,7 +1280,7 @@ async fn squash_drops_a_resolution_of_an_intermediate_checkpoint() {
             .unwrap()
             .is_none()
     );
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let envelope = reader.envelope(published.envelope).await.unwrap();
     reader.validate_complete(envelope.state).await.unwrap();
 }
@@ -1213,7 +1349,7 @@ async fn squash_keeps_a_resolution_of_a_conflict_at_the_boundary() {
         replacement.transition.resolutions, resolved_record.transition.resolutions,
         "the boundary revision's conflict is still resolved by the collapsed revision"
     );
-    let published = finalize_repository_rewrite(&heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let envelope = reader.envelope(published.envelope).await.unwrap();
     reader.validate_complete(envelope.state).await.unwrap();
 }

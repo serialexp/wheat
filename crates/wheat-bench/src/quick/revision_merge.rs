@@ -183,7 +183,7 @@ impl Change {
     /// A repository holding one change, which writes `s`, and the view it makes.
     async fn create(root: &Path) -> Result<(Self, ViewId)> {
         fs::create_dir_all(root)?;
-        let scratch = Scratch::open(root)?;
+        let scratch = Scratch::create(root)?;
         let (base, _) = scratch.initialize().await?;
         let change = Self {
             objects: Counting::new(scratch.objects),

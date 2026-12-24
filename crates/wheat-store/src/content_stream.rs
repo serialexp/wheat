@@ -101,7 +101,7 @@ fn store_absent(
     store: &ContentStore,
     content: VerifiedContent<&[u8]>,
 ) -> Result<(), ContentStoreError> {
-    if !store.contains(content.id()) {
+    if store.must_replay_loose_dependencies() || !store.can_reuse_for_write(content.id())? {
         store.put_whole(content)?;
     }
     Ok(())
@@ -309,12 +309,14 @@ impl SealedContent {
         match self.state {
             SealedState::Whole(content) => self.store.put_whole(content.borrowed())?,
             SealedState::Chunked(manifest) => {
-                if !self.store.contains(id) {
+                if self.store.must_replay_loose_dependencies()
+                    || !self.store.can_reuse_for_write(id)?
+                {
                     let manifest =
                         manifest.finish(self.length, |part| store_absent(&self.store, part))?;
                     let envelope = codec::encode_chunked_envelope(&manifest)
                         .map_err(|error| codec_error(id, usize::MAX, error))?;
-                    self.store.put_raw_envelope(id, envelope)?;
+                    self.store.put_chunk_manifest(id, envelope)?;
                 }
             }
         }
@@ -457,7 +459,7 @@ enum ReaderSource {
         position: usize,
     },
     Chunked {
-        store: ContentStore,
+        store: Box<ContentStore>,
         chunks: ManifestChunks,
         current: Vec<u8>,
         position: usize,
@@ -478,7 +480,7 @@ impl ContentReader {
                     id,
                     length,
                     source: ReaderSource::Chunked {
-                        store: store.clone(),
+                        store: Box::new(store.clone()),
                         chunks: ManifestChunks::new(id, manifest),
                         current: Vec::new(),
                         position: 0,
@@ -658,7 +660,7 @@ impl ContentStore {
     /// A writer that stores a blob of any size; see [`ContentWriter`].
     #[must_use]
     pub fn writer(&self) -> ContentWriter {
-        ContentWriter::new(self.clone())
+        ContentWriter::new(self.write_destination().clone())
     }
 
     /// A writer for a blob of exactly `length` bytes, which refuses more and, at
@@ -666,7 +668,7 @@ impl ContentStore {
     /// from the first byte on; one within it holds the blob, as it is stored whole.
     #[must_use]
     pub fn writer_for_length(&self, length: u64) -> ContentWriter {
-        ContentWriter::for_length(self.clone(), length)
+        ContentWriter::for_length(self.write_destination().clone(), length)
     }
 
     /// Stores the bytes `reader` yields and returns their ID: the same ID and record

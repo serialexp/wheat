@@ -196,8 +196,8 @@ fn a_writer_refuses_bytes_that_are_not_the_expected_blob() {
         writer.finish(Some(wrong)),
         Err(ContentStoreError::Corrupt { expected, .. }) if expected == wrong
     ));
-    assert!(!store.contains(ContentId::of(&bytes)));
-    assert!(!store.contains(wrong));
+    assert!(!store.observed_contains(ContentId::of(&bytes)));
+    assert!(!store.observed_contains(wrong));
 }
 
 #[test]
@@ -338,7 +338,7 @@ async fn a_packed_publication_stores_and_accounts_for_a_large_blobs_chunks() {
 
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let bytes = noise(11, 30 * MIB);
     let item = ContentItem::new(wheat_core::VerifiedContent::new(bytes.as_slice()), None);
     let write = objects.put_publication(&[], &[item]).await.unwrap();
@@ -368,7 +368,7 @@ async fn a_packed_publication_stores_and_accounts_for_a_large_blobs_chunks() {
 async fn a_packed_store_keeps_chunked_blobs_through_a_repack() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     let bytes = noise(8, 72 * MIB);
@@ -562,10 +562,10 @@ fn put_reader_passes_every_byte_to_inspect_in_order() {
         .unwrap();
     assert!(seen == bytes);
     // Sealed but not stored: nothing names it until it is.
-    assert!(!store.contains(sealed.id()));
+    assert!(!store.observed_contains(sealed.id()));
     let id = sealed.id();
     drop(sealed);
-    assert!(!store.contains(id));
+    assert!(!store.observed_contains(id));
 }
 
 /// Each check fails the stream and names nothing, for a blob stored whole and for one
@@ -613,7 +613,10 @@ fn put_reader_refuses_a_stream_of_the_wrong_length_or_digest() {
             store.put_reader(&mut failing, exactly(&bytes)),
             Err(ContentStoreError::Io(_))
         ));
-        assert!(!store.contains(named), "a refused stream is never named");
+        assert!(
+            !store.observed_contains(named),
+            "a refused stream is never named"
+        );
 
         assert_eq!(
             store.put_reader(bytes.as_slice(), exactly(&bytes)).unwrap(),

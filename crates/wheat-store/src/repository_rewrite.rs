@@ -45,7 +45,11 @@ pub struct RewriteMapping {
     pub reapplied: Vec<ChangeId>,
 }
 
-pub struct PreparedRepositoryRewrite {
+pub struct PreparedRepositoryRewrite<'a, P> {
+    objects: &'a dyn ImmutableObjectStore,
+    content: &'a ContentStore,
+    publications: &'a P,
+    added_content: Vec<ContentId>,
     expected: RepositoryHead,
     proposed: RepositoryHead,
     state: RepositoryStateId,
@@ -54,7 +58,7 @@ pub struct PreparedRepositoryRewrite {
     _sealed: (),
 }
 
-impl PreparedRepositoryRewrite {
+impl<P> PreparedRepositoryRewrite<'_, P> {
     #[must_use]
     pub fn expected(&self) -> RepositoryHead {
         self.expected
@@ -155,7 +159,7 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> RepositoryRewriter<'a, O,
         basis_view: ViewId,
         effective_view: ViewId,
         request: SquashRewriteRequest,
-    ) -> Result<Option<PreparedRepositoryRewrite>> {
+    ) -> Result<Option<PreparedRepositoryRewrite<'a, P>>> {
         if request.retained_predecessors.is_empty() {
             return if request.revision_metadata.is_empty() {
                 Ok(None)
@@ -389,8 +393,8 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> RepositoryRewriter<'a, O,
         self.objects
             .put_if_absent(state.id().into(), &state.canonical_bytes())
             .await?;
-        reader
-            .validate_transition_with_options(
+        let added_content = reader
+            .validate_transition_and_content_delta(
                 active.state.id(),
                 state.id(),
                 TransitionValidationOptions {
@@ -424,6 +428,10 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> RepositoryRewriter<'a, O,
             .next(envelope)
             .map_err(RepositoryPublicationError::from)?;
         Ok(Some(PreparedRepositoryRewrite {
+            objects: self.objects,
+            content: self.content,
+            publications: self.publications,
+            added_content,
             expected,
             proposed,
             state: state.id(),
@@ -680,17 +688,26 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> RepositoryRewriter<'a, O,
     }
 }
 
-pub fn finalize_repository_rewrite<P: PublicationStore>(
-    publications: &P,
-    prepared: PreparedRepositoryRewrite,
+/// Admit the rewrite's delta after the caller flushes object writes and publish
+/// it at the destination selected at preparation.
+pub async fn finalize_repository_rewrite<P: PublicationStore>(
+    prepared: PreparedRepositoryRewrite<'_, P>,
 ) -> Result<RepositoryHead> {
-    publications
+    crate::structural_admission::AdmittedObjects::new(&prepared.objects)?
+        .require_transition(prepared.expected.envelope, prepared.proposed.envelope)
+        .await?;
+    prepared
+        .content
+        .require_publication_closure(&prepared.added_content, false, false)
+        .map_err(RepositoryPublicationError::from)?;
+    prepared
+        .publications
         .compare_and_advance(prepared.expected, prepared.proposed)
         .map_err(|e| match e {
             PublicationError::Stale { .. } => {
                 RepositoryRewriteError::Mutation(RepositoryMutationError::Stale {
                     expected: prepared.expected,
-                    actual: publications.read().unwrap_or(prepared.expected),
+                    actual: prepared.publications.read().unwrap_or(prepared.expected),
                 })
             }
             other => RepositoryRewriteError::Publication(other.into()),

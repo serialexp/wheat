@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use wheat_core::{ObjectId, RepositoryStateId, ViewId, validate_canonical_object};
 
 use crate::{
-    ContentSetStore, ContentStoreError, ImmutableObjectStore, ObjectStoreError,
-    RepositoryPublicationError, RepositoryReader, RetainedSetStore,
+    ContentSetStore, ImmutableObjectStore, ObjectStoreError, RepositoryPublicationError,
+    RepositoryReader, RetainedSetStore,
     repository_verify::TransitionValidationOptions,
     sets::{RetainedSetDelta, RetainedSetDeltaLimits},
 };
@@ -48,6 +48,18 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
         new: RepositoryStateId,
         options: TransitionValidationOptions,
     ) -> Result<()> {
+        self.validate_transition_and_content_delta(old, new, options)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the authenticated content additions for a later publication barrier.
+    pub(crate) async fn validate_transition_and_content_delta(
+        &self,
+        old: RepositoryStateId,
+        new: RepositoryStateId,
+        options: TransitionValidationOptions,
+    ) -> Result<Vec<wheat_core::ContentId>> {
         let baseline = self.state(old).await?;
         let proposed = self.state(new).await?;
 
@@ -146,9 +158,9 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
                 .map_err(|_| invalid("publication drops view lineage"))?;
         }
 
-        // 5. Delta the content set — verify new content entries exist. Existence is
-        //    read from stored metadata: content was checked against its ID when it
-        //    was stored, and reading it checks it again.
+        // 5. New dependencies must have publication evidence, not just visible
+        // content. The proposed transition must have physical backing.
+        let mut added_content = Vec::new();
         if baseline.required_content != proposed.required_content {
             let delta = ContentSetStore::new(self.objects)
                 .delta(
@@ -160,13 +172,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
             for entry in delta {
                 match entry {
                     crate::sets::ContentSetDelta::Added(content_id) => {
-                        match self.content.logical_length(content_id) {
-                            Ok(_) => {}
-                            Err(ContentStoreError::Missing(_)) => {
-                                return Err(RepositoryPublicationError::MissingContent(content_id));
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                        added_content.push(content_id)
                     }
                     crate::sets::ContentSetDelta::Removed(_) => {
                         if !options.allow_non_monotonic {
@@ -175,6 +181,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
                     }
                 }
             }
+            self.require_publication_content_mode(&added_content, false, false)?;
         }
 
         // 6. Verify newly retained views have revision maps referencing retained revisions.
@@ -234,6 +241,6 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
             }
         }
 
-        Ok(())
+        Ok(added_content)
     }
 }

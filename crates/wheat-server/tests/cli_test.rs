@@ -1,7 +1,13 @@
-//! The `wheat-server` binary's own command line: `hash-token`, the refusal to serve
-//! an open server on a public address, and choosing what to serve.
+//! The `wheat-server` binary's own command line: `hash-token`, listening safeguards,
+//! choosing what to serve, and explicitly initializing a shared content store.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::fs;
 use std::io::Write as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::net::TcpListener;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn server() -> Command {
@@ -99,4 +105,172 @@ fn a_repos_dir_serves_instead_of_a_data_dir() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn init_content(repos: &Path) -> Output {
+    server()
+        .args(["init-content", "--repos-dir"])
+        .arg(repos)
+        .output()
+        .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_creates_only_the_shared_store_and_exits() {
+    let repos = tempfile::tempdir().unwrap();
+    let output = init_content(repos.path());
+    assert!(output.status.success(), "{output:?}");
+    for sibling in ["names", "networks", ".wheat-imports"] {
+        assert!(!repos.path().join(sibling).exists(), "created {sibling}");
+    }
+    let repositories = wheat_store::RepositoriesDirectory::new(repos.path());
+    repositories.open_content().unwrap().close().unwrap();
+    let serve = serve_with_port_taken(repos.path());
+    assert_reached_listener(&serve);
+
+    let repeat = init_content(repos.path());
+    assert!(!repeat.status.success(), "{repeat:?}");
+    repositories.open_content().unwrap().close().unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_refuses_even_an_empty_existing_content_directory() {
+    let repos = tempfile::tempdir().unwrap();
+    let content = repos.path().join("content");
+    fs::create_dir(&content).unwrap();
+
+    let output = init_content(repos.path());
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(content.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&content).unwrap().count(), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_refuses_a_dangling_content_symlink() {
+    let repos = tempfile::tempdir().unwrap();
+    let content = repos.path().join("content");
+    let target = repos.path().join("missing-target");
+    std::os::unix::fs::symlink(&target, &content).unwrap();
+
+    let output = init_content(repos.path());
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(content.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+    assert!(!target.exists());
+    assert_eq!(fs::read_link(content).unwrap(), target);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_refuses_existing_repositories_with_missing_content() {
+    for sibling in ["names", "networks", ".wheat-imports"] {
+        let repos = tempfile::tempdir().unwrap();
+        let evidence = repos.path().join(sibling);
+        fs::create_dir(&evidence).unwrap();
+        let marker = evidence.join("marker");
+        fs::write(&marker, b"evidence").unwrap();
+
+        let output = init_content(repos.path());
+        assert!(!output.status.success(), "accepted {sibling}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("content"), "{stderr}");
+        assert!(!repos.path().join("content").exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"evidence");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_requires_an_existing_repositories_directory() {
+    let parent = tempfile::tempdir().unwrap();
+    let repos = parent.path().join("missing");
+    let output = init_content(&repos);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(repos.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+    assert!(!repos.exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn init_content_rejects_serving_options() {
+    let repos = tempfile::tempdir().unwrap();
+    let output = server()
+        .args(["init-content", "--repos-dir"])
+        .arg(repos.path())
+        .args(["--listen", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected argument '--listen'"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(repos.path()).unwrap().count(), 0);
+}
+
+/// Holding the port makes the server exit even if it starts serving. The CLI
+/// does not attempt to bind until after it has opened the registry.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn serve_with_port_taken(repos: &Path) -> Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    server()
+        .arg("--listen")
+        .arg(listener.local_addr().unwrap().to_string())
+        .arg("--repos-dir")
+        .arg(repos)
+        .output()
+        .unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_reached_listener(output: &Output) {
+    assert!(!output.status.success(), "the port is taken: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("AddrInUse"), "{stderr}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn serving_without_shared_content_explains_how_to_initialize_it() {
+    let repos = tempfile::tempdir().unwrap();
+    let content = repos.path().join("content");
+    let output = serve_with_port_taken(repos.path());
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(content.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wheat-server init-content --repos-dir"),
+        "{stderr}"
+    );
+    assert!(!content.exists(), "serving must not provision content");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn serving_still_provisions_missing_shared_content_on_linux() {
+    let repos = tempfile::tempdir().unwrap();
+    let output = serve_with_port_taken(repos.path());
+    assert_reached_listener(&output);
+    assert!(repos.path().join("content").is_dir(), "{output:?}");
+    let repositories = wheat_store::RepositoriesDirectory::new(repos.path());
+    repositories.open_content().unwrap().close().unwrap();
 }

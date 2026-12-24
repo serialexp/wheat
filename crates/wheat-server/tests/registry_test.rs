@@ -1,6 +1,8 @@
 //! Serving the repositories in a directory, and repositories an opener opens when
 //! asked for and the registry closes when idle.
 
+use crate::support::repositories_dir;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -40,7 +42,7 @@ fn in_use(error: RepositoriesDirectoryError) -> bool {
 
 #[tokio::test]
 async fn serves_created_repositories_and_skips_hidden_ones() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let (_, head) = create(repos.path(), "owner/repo").await;
     // A hidden owner, and a name with no repository behind it.
     fs::create_dir_all(repos.path().join("names/.hidden")).unwrap();
@@ -75,7 +77,7 @@ async fn serves_created_repositories_and_skips_hidden_ones() {
 
 #[tokio::test]
 async fn a_repository_not_found_is_looked_up_again_next_time() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let registry = Registry::from_repos_dir(repos.path(), RegistryLimits::default()).unwrap();
     assert!(registry.get("owner/later").await.unwrap().is_none());
     create(repos.path(), "owner/later").await;
@@ -84,7 +86,7 @@ async fn a_repository_not_found_is_looked_up_again_next_time() {
 
 #[tokio::test]
 async fn an_idle_repository_is_closed_only_once_nothing_holds_it() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let (directory, head) = create(repos.path(), "owner/repo").await;
     let repositories = RepositoriesDirectory::new(repos.path());
     let registry = Registry::from_repos_dir(repos.path(), CLOSE_AT_ONCE).unwrap();
@@ -107,7 +109,7 @@ async fn an_idle_repository_is_closed_only_once_nothing_holds_it() {
 
 #[tokio::test]
 async fn past_the_limit_the_least_recently_used_unheld_repository_is_closed() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     for name in ["owner/a", "owner/b", "owner/c"] {
         create(repos.path(), name).await;
     }
@@ -154,7 +156,7 @@ impl RepositoryOpener for GatedOpener {
 #[tokio::test]
 async fn sessions_asking_at_once_open_a_repository_once() {
     let opener = Arc::new(GatedOpener {
-        root: tempfile::tempdir().unwrap(),
+        root: repositories_dir(),
         opens: AtomicUsize::new(0),
         gate: Notify::new(),
     });
@@ -183,7 +185,7 @@ async fn sessions_asking_at_once_open_a_repository_once() {
 }
 #[tokio::test]
 async fn the_repositories_of_a_network_share_its_store_until_the_last_is_closed() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let (network, head) = create(repos.path(), "alice/repo").await;
     let repositories = RepositoriesDirectory::new(repos.path());
     let fork = repositories.fork("alice/repo", "bob/repo").unwrap();
@@ -219,7 +221,7 @@ async fn the_repositories_of_a_network_share_its_store_until_the_last_is_closed(
 
 #[tokio::test]
 async fn quiescing_a_repository_holds_its_whole_network() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     create(repos.path(), "alice/repo").await;
     create(repos.path(), "carol/other").await;
     RepositoriesDirectory::new(repos.path())
@@ -240,7 +242,7 @@ async fn quiescing_a_repository_holds_its_whole_network() {
 /// Pool GC runs only under a hold on the network it collects.
 #[tokio::test]
 async fn a_collection_needs_a_hold_on_its_own_network() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let (_, head) = create(repos.path(), "alice/repo").await;
     create(repos.path(), "carol/other").await;
     let registry = Registry::from_repos_dir(repos.path(), RegistryLimits::default()).unwrap();
@@ -290,7 +292,7 @@ async fn a_collection_needs_a_hold_on_its_own_network() {
 
 #[tokio::test]
 async fn content_is_kept_once_for_every_network_of_the_directory() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let (alice, _) = create(repos.path(), "alice/repo").await;
     create(repos.path(), "carol/other").await;
     let registry = Registry::from_repos_dir(repos.path(), CLOSE_AT_ONCE).unwrap();
@@ -319,7 +321,7 @@ async fn content_is_kept_once_for_every_network_of_the_directory() {
     drop((first, other));
     assert_eq!(registry.close_idle(), 2);
     let pool = alice.open_store().unwrap();
-    assert!(!pool.content_store().contains(item[0].id()));
+    assert!(!pool.content_store().observed_contains(item[0].id()));
     drop(registry);
     let content = RepositoriesDirectory::new(repos.path())
         .open_content()
@@ -329,7 +331,7 @@ async fn content_is_kept_once_for_every_network_of_the_directory() {
 
 #[tokio::test]
 async fn one_process_serves_a_directory() {
-    let repos = tempfile::tempdir().unwrap();
+    let repos = repositories_dir();
     let registry = Registry::from_repos_dir(repos.path(), RegistryLimits::default()).unwrap();
 
     assert!(Registry::from_repos_dir(repos.path(), RegistryLimits::default()).is_err());

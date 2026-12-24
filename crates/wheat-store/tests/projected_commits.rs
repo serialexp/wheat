@@ -475,7 +475,7 @@ async fn a_squash_drops_the_members_of_applications_it_drops() {
         .await
         .unwrap()
         .unwrap();
-    let squashed = finalize_repository_rewrite(&fixture.heads, prepared).unwrap();
+    let squashed = finalize_repository_rewrite(prepared).await.unwrap();
 
     let retained = fixture.applications(squashed).await;
     for application in published.applications {

@@ -1002,24 +1002,30 @@ async fn plan_content(
 
     // A head is only accepted once all its content is stored, so only content the
     // current head lacks can be missing (transition validation relies on the same).
-    // Bulk-check those: for S3 backends this does one LIST call instead of one GET
-    // per item.
+    // Check in bounded blocks. A blob backend issues concurrent ranged GETs
+    // for each candidate; a listing would not validate the record headers.
     let candidates = wheat_store::ContentSetStore::new(staged)
         .added(current_state.required_content, state.required_content)
         .await
         .map_err(|e| {
             ConnectionError::Internal(format!("failed to compare content sets: {}", chain(&e)))
         })?;
-    let existing = network.content.existing_ids(&candidates).map_err(|e| {
-        ConnectionError::Internal(format!("content existence check failed: {}", chain(&e)))
-    })?;
+    let existing = network
+        .content
+        .prove_present_many(&candidates)
+        .map_err(|e| {
+            ConnectionError::Internal(format!("content existence check failed: {}", chain(&e)))
+        })?;
     let missing: Vec<ContentId> = candidates
         .iter()
-        .filter(|id| !existing.contains(id))
+        .filter(|id| existing.proof(**id).is_none())
         .copied()
         .collect();
     let relied_on: Vec<ContentId> = if network.naming.is_some() {
-        existing.into_iter().collect()
+        candidates
+            .iter()
+            .filter_map(|&id| existing.proof(id).map(|proof| proof.id()))
+            .collect()
     } else {
         Vec::new()
     };

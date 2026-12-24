@@ -18,6 +18,7 @@ use wheat_server::access::{Access, AccessError, AccessProvider, Principal, Upgra
 use wheat_server::config::{FileConfig, LimitsConfig};
 use wheat_server::registry::Registry;
 use wheat_server::server::{ServerConfig, run_until};
+use wheat_store::PackedObjectStore;
 
 type Ws<S> = WebSocketStream<S>;
 
@@ -39,6 +40,7 @@ struct Server {
 /// past setting up the session.
 async fn start(config: ServerConfig) -> Server {
     let dir = tempfile::tempdir().unwrap();
+    drop(PackedObjectStore::create(dir.path().join("storage")).unwrap());
     let registry = Registry::single_named(REPO.to_owned(), dir.path()).unwrap();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

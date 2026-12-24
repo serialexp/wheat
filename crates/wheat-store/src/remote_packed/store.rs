@@ -183,6 +183,24 @@ impl RemotePackedStore {
         store
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) async fn test_in_memory() -> Self {
+        Self::in_memory(TestSegmentLimits {
+            max_entries: MAX_SEGMENT_ENTRIES,
+            max_payload_bytes: MAX_SEGMENT_PAYLOAD_BYTES,
+        })
+        .await
+    }
+
+    /// Fails the next seal that has something to write, before its catalog names it.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn test_fail_next_seal(&self) {
+        self.state
+            .lock()
+            .expect("store state lock")
+            .fail_next_publication = true;
+    }
+
     /// Returns a `ContentStore` backed by S3 individual keys.
     pub fn content_store(&self) -> ContentStore {
         ContentStore::over_blobs(Arc::new(ObjectStoreBlobs::new(
@@ -269,6 +287,10 @@ impl RepositoryStore for RemotePackedStore {
 
 #[async_trait]
 impl ImmutableObjectStore for RemotePackedStore {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        Some(self)
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -326,29 +348,7 @@ impl ImmutableObjectStore for RemotePackedStore {
             }
         }
 
-        // Look up in the catalog index.
-        let digest = *id.as_bytes();
-        let Some(locator) = state
-            .catalog
-            .index
-            .get(&(METADATA_NAMESPACE, digest))
-            .cloned()
-        else {
-            return Err(ObjectStoreError::Missing(id));
-        };
-
-        let (kind_code, bytes) = self
-            .fetch_from_segment(&mut state, locator.segment_id, METADATA_NAMESPACE, digest)?
-            .ok_or(ObjectStoreError::Missing(id))?;
-
-        let kind = ObjectKind::from_code(kind_code)
-            .ok_or_else(|| ObjectStoreError::Integrity("unknown object kind in segment".into()))?;
-
-        Ok(StoredObject {
-            id,
-            kind,
-            canonical_bytes: bytes.into(),
-        })
+        self.get_committed(&mut state, id)
     }
 
     async fn exists_many(&self, ids: &[ObjectId]) -> Result<Vec<bool>, ObjectStoreError> {
@@ -463,6 +463,49 @@ impl ImmutableObjectStore for RemotePackedStore {
             }
         }
         Ok(())
+    }
+}
+
+impl RemotePackedStore {
+    fn get_committed(
+        &self,
+        state: &mut StoreState,
+        id: ObjectId,
+    ) -> Result<StoredObject, ObjectStoreError> {
+        // Look up in the catalog index.
+        let digest = *id.as_bytes();
+        let Some(locator) = state
+            .catalog
+            .index
+            .get(&(METADATA_NAMESPACE, digest))
+            .cloned()
+        else {
+            return Err(ObjectStoreError::Missing(id));
+        };
+
+        let (kind_code, bytes) = self
+            .fetch_from_segment(state, locator.segment_id, METADATA_NAMESPACE, digest)?
+            .ok_or(ObjectStoreError::Missing(id))?;
+
+        let kind = ObjectKind::from_code(kind_code)
+            .ok_or_else(|| ObjectStoreError::Integrity("unknown object kind in segment".into()))?;
+
+        Ok(StoredObject {
+            id,
+            kind,
+            canonical_bytes: bytes.into(),
+        })
+    }
+}
+
+#[async_trait]
+impl crate::StructuralPublicationStore for RemotePackedStore {
+    async fn get_admitted(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ObjectStoreError::Backend("mutex poisoned".into()))?;
+        self.get_committed(&mut state, id)
     }
 }
 

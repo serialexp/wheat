@@ -64,6 +64,12 @@ struct CountedObjects {
 
 #[async_trait]
 impl ImmutableObjectStore for CountedObjects {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner
+            .structural_publication_store()
+            .map(|_| self as &dyn wheat_store::StructuralPublicationStore)
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -90,6 +96,40 @@ impl ImmutableObjectStore for CountedObjects {
     async fn exists_many(&self, ids: &[ObjectId]) -> Result<Vec<bool>, ObjectStoreError> {
         self.uses.record();
         self.inner.exists_many(ids).await
+    }
+}
+
+struct CountedAdmission<'a> {
+    inner: Box<dyn wheat_store::StructuralAdmission + 'a>,
+    uses: &'a Uses,
+}
+
+#[async_trait]
+impl wheat_store::StructuralAdmission for CountedAdmission<'_> {
+    async fn get(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        self.uses.record();
+        self.inner.get(id).await
+    }
+
+    fn finish(&self) -> Result<(), ObjectStoreError> {
+        self.uses.record();
+        self.inner.finish()
+    }
+}
+
+#[async_trait]
+impl wheat_store::StructuralPublicationStore for CountedObjects {
+    async fn get_admitted(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        self.uses.record();
+        wheat_store::StructuralPublicationStore::get_admitted(&self.inner, id).await
+    }
+
+    fn begin_admission(&self) -> Option<Box<dyn wheat_store::StructuralAdmission + '_>> {
+        let inner = wheat_store::StructuralPublicationStore::begin_admission(&self.inner)?;
+        Some(Box::new(CountedAdmission {
+            inner,
+            uses: &self.uses,
+        }))
     }
 }
 
@@ -164,7 +204,7 @@ fn write_repository(
     RepositoryEnvelopeId,
     Client,
 ) {
-    let objects = LooseObjectStore::with_durability(dir.join("objects"), Durability::Deferred);
+    let objects = LooseObjectStore::new(dir.join("objects"));
     let content = ContentStore::over_blobs(Arc::new(CountedBlobs {
         records: Mutex::default(),
         uses: uses.clone(),
@@ -284,7 +324,7 @@ where
 /// Stores for the client side, which these tests do not count.
 fn client_stores(dir: &tempfile::TempDir) -> (LooseObjectStore, ContentStore) {
     (
-        LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred),
+        LooseObjectStore::new(dir.path().join("objects")),
         ContentStore::with_durability(dir.path().join("content"), Durability::Deferred),
     )
 }

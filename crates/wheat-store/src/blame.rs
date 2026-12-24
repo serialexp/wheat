@@ -337,7 +337,7 @@ fn version<O>(
     id: ContentId,
     max_bytes: usize,
 ) -> Result<Version, BlameError> {
-    let size = reader.content.logical_length(id)?;
+    let size = reader.content.observe().logical_length(id)?;
     if size > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
         return Ok(Version::Unreadable { size });
     }

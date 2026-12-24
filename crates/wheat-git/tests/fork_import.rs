@@ -80,7 +80,7 @@ impl Network {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_owned();
-        let objects = PackedObjectStore::open(root.join("storage")).unwrap();
+        let objects = PackedObjectStore::create(root.join("storage")).unwrap();
         let content = objects.content_store();
         Self {
             _directory: directory,

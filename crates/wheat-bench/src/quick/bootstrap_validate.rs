@@ -26,10 +26,11 @@ use crate::measure::PhasePeak;
 pub(crate) const NAME: &str = "bootstrap_validate";
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
+    // At smoke size validation still checks more than one batch of 32 contents.
     let checkpoints = context
         .scale
-        .pick(vec![1_000, 10_000, 30_000], vec![20, 60]);
-    let flat = context.scale.pick(vec![1_000, 10_000], vec![20, 60]);
+        .pick(vec![1_000, 10_000, 30_000], vec![10, 40]);
+    let flat = context.scale.pick(vec![1_000, 10_000], vec![10, 40]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
     recorder.parameter("flat_checkpoints", &flat);
@@ -62,7 +63,7 @@ async fn measure_history(
     recorder: &mut Recorder,
 ) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use wheat_git::{
     AtomicImportError, StageImportOptions, StagedImportError, atomic_import, finalize_import,
-    stage_import,
+    finalize_into_network, stage_import,
 };
 use wheat_store::{LocalPublicationStore, PackedObjectStore, PublicationStore, RepositoryReader};
 
@@ -163,7 +163,7 @@ async fn resuming_one_commit_at_a_time_accepts_every_valid_mapping() {
 
     let resumable = root.path().join("resumable");
     std::fs::create_dir(&resumable).unwrap();
-    let objects = PackedObjectStore::open(resumable.join("storage")).unwrap();
+    let objects = PackedObjectStore::create(resumable.join("storage")).unwrap();
     let content = objects.content_store();
     let journal = resumable.join("import.sqlite");
     let mut calls = 0;
@@ -205,7 +205,7 @@ async fn resuming_one_commit_at_a_time_accepts_every_valid_mapping() {
 async fn resuming_after_a_tampered_mapping_is_refused() {
     let history = reshaping_fixture();
     let root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(root.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(root.path().join("storage")).unwrap();
     let content = objects.content_store();
     let journal = root.path().join("import.sqlite");
     let mut calls = 0;
@@ -281,7 +281,7 @@ async fn atomic_and_resumable_imports_publish_the_same_envelope() {
         .unwrap();
 
     std::fs::create_dir(&resumable).unwrap();
-    let objects = PackedObjectStore::open(resumable.join("storage")).unwrap();
+    let objects = PackedObjectStore::create(resumable.join("storage")).unwrap();
     let content = objects.content_store();
     let journal = resumable.join("import.sqlite");
     let publications = LocalPublicationStore::new(resumable.join("repository.head"));
@@ -349,7 +349,7 @@ async fn resumable_packed_import_reopens_before_authenticated_publication() {
     let publication_path = repository.join("repository.head");
 
     {
-        let objects = PackedObjectStore::open(&storage).unwrap();
+        let objects = PackedObjectStore::create(&storage).unwrap();
         let content = objects.content_store();
         let progress = stage_import(
             git.path(),
@@ -422,6 +422,159 @@ async fn resumable_packed_import_reopens_before_authenticated_publication() {
     );
 }
 
+/// The history was staged durably, but a deferred handle cannot say so: whatever it
+/// adds itself is unsynced. The same journal finalizes once a durable handle has it.
+#[tokio::test]
+async fn an_ordinary_finalizer_publishes_nothing_from_a_deferred_store() {
+    use wheat_store::{ContentStore, Durability, ImmutableObjectStore, LooseObjectStore};
+
+    async fn stage<O: ImmutableObjectStore>(
+        git: &Path,
+        root: &Path,
+        objects: &O,
+        content: &ContentStore,
+    ) {
+        let journal = root.join("import.sqlite");
+        let options = StageImportOptions::default();
+        while !stage_import(git, &journal, objects, content, None, &options)
+            .await
+            .unwrap()
+            .complete
+        {}
+    }
+
+    async fn refuses<O: ImmutableObjectStore>(
+        git: &Path,
+        root: &Path,
+        objects: &O,
+        content: &ContentStore,
+    ) {
+        let journal = root.join("import.sqlite");
+        let heads = LocalPublicationStore::new(root.join("repository.head"));
+        let options = StageImportOptions::default();
+        let branch = "refs/heads/main";
+        let head = finalize_import(git, &journal, objects, content, &heads, branch, &options).await;
+        assert!(head.is_err(), "{head:?}");
+        assert!(!root.join("repository.head").exists());
+        let named = finalize_into_network(git, &journal, objects, content, branch, &options).await;
+        assert!(named.is_err(), "{named:?}");
+    }
+
+    async fn finalizes<O: ImmutableObjectStore>(
+        git: &Path,
+        root: &Path,
+        objects: &O,
+        content: &ContentStore,
+    ) {
+        let heads = LocalPublicationStore::new(root.join("repository.head"));
+        let head = finalize_import(
+            git,
+            root.join("import.sqlite"),
+            objects,
+            content,
+            &heads,
+            "refs/heads/main",
+            &StageImportOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(heads.read().unwrap(), head);
+    }
+
+    let git = fixture();
+    let packed = tempfile::tempdir().unwrap();
+    let storage = packed.path().join("storage");
+    let objects = PackedObjectStore::create(&storage).unwrap();
+    stage(
+        git.path(),
+        packed.path(),
+        &objects,
+        &objects.content_store(),
+    )
+    .await;
+    objects.close().unwrap();
+    let objects = PackedObjectStore::open_deferred(&storage).unwrap();
+    refuses(
+        git.path(),
+        packed.path(),
+        &objects,
+        &objects.content_store(),
+    )
+    .await;
+    objects.close().unwrap();
+    let objects = PackedObjectStore::open(&storage).unwrap();
+    finalizes(
+        git.path(),
+        packed.path(),
+        &objects,
+        &objects.content_store(),
+    )
+    .await;
+    objects.close().unwrap();
+
+    let loose = tempfile::tempdir().unwrap();
+    let path = loose.path().join("objects");
+    let content = ContentStore::new(loose.path().join("content"));
+    let durable = LooseObjectStore::new(&path);
+    stage(git.path(), loose.path(), &durable, &content).await;
+    let deferred = LooseObjectStore::with_durability(&path, Durability::Deferred);
+    refuses(git.path(), loose.path(), &deferred, &content).await;
+    finalizes(git.path(), loose.path(), &durable, &content).await;
+}
+
+#[test]
+fn private_commit_content_requires_the_held_deferred_store() {
+    use wheat_core::{
+        ContentId, RepositoryEnvelopeId, VerifiedContent, edit_application::ContentSource,
+    };
+    use wheat_store::{RepositoryDirectory, RepositoryHead};
+
+    let root = tempfile::tempdir().unwrap();
+    let first = RepositoryDirectory::new(root.path().join("first"));
+    let second = RepositoryDirectory::new(root.path().join("second"));
+    let pending = first.begin_create().unwrap();
+    let foreign = second.begin_create().unwrap();
+    let storage = pending.verified_directory().unwrap().storage();
+    let objects = PackedObjectStore::open_deferred(&storage).unwrap();
+    assert!(foreign.verified_commit_content(&objects).is_err());
+
+    let content = VerifiedContent::new(b"provisional content of a whole-file edit".as_slice());
+    let store = objects.content_store();
+    store.put_verified(content).unwrap();
+    let mut source = wheat_store::CommitContentSource::checked(&store);
+    assert!(source.confirm(content.id()).is_err());
+    let private = pending.verified_commit_content(&objects).unwrap();
+    assert!(std::ptr::eq(private.objects(), &objects));
+    private.source().confirm(content.id()).unwrap();
+    assert!(private.source().is_available(content.id()).unwrap());
+    assert!(
+        !private
+            .source()
+            .is_available(ContentId::of(b"absent"))
+            .unwrap()
+    );
+    assert!(!matches!(source.is_available(content.id()), Ok(true)));
+    assert!(source.confirm(content.id()).is_err());
+
+    let head = RepositoryHead::initial(RepositoryEnvelopeId::from_digest([7; 32]));
+    private.initialize_private_head(head).unwrap();
+    assert_eq!(
+        LocalPublicationStore::new(pending.directory().head())
+            .read()
+            .unwrap(),
+        head,
+    );
+    assert!(!foreign.directory().head().exists());
+    assert!(!first.head().exists());
+
+    drop(private);
+    drop(store);
+    objects.close().unwrap();
+    let durable = PackedObjectStore::open(storage).unwrap();
+    assert!(pending.verified_commit_content(&durable).is_err());
+    durable.close().unwrap();
+}
+
 #[tokio::test]
 async fn traced_atomic_import_reports_bounded_progress_and_ordered_phases() {
     let git = fixture();
@@ -430,6 +583,14 @@ async fn traced_atomic_import_reports_bounded_progress_and_ordered_phases() {
     let mut events = Vec::new();
 
     wheat_git::atomic_import_with_observer(git.path(), &destination, "refs/heads/main", |event| {
+        if matches!(
+            event,
+            wheat_git::AtomicImportEvent::PhaseStarted {
+                phase: wheat_git::AtomicImportPhase::Install,
+            }
+        ) {
+            assert!(!destination.exists(), "private head escaped before install");
+        }
         events.push(event)
     })
     .await
@@ -516,12 +677,21 @@ async fn atomic_import_handles_repeated_file_edits_beyond_delta_depth() {
 }
 
 #[tokio::test]
-async fn atomic_import_retains_binary_content_above_the_guarded_text_limit() {
-    let (git, expected) = large_binary_fixture();
+async fn atomic_import_reuses_streamed_content_when_a_large_file_moves() {
+    let (source, expected) = large_binary_fixture();
+    // The second commit compares the old path using its journaled blob and
+    // discovers the same provisional content again at the new path.
+    std::fs::rename(
+        source.path().join("model.bin"),
+        source.path().join("moved.bin"),
+    )
+    .unwrap();
+    git(source.path(), &["add", "-A"]);
+    git(source.path(), &["commit", "-m", "move large binary"]);
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("atomic");
 
-    let head = atomic_import(git.path(), &destination, "refs/heads/main")
+    let head = atomic_import(source.path(), &destination, "refs/heads/main")
         .await
         .unwrap();
     let objects = PackedObjectStore::open(destination.join("storage")).unwrap();
@@ -530,12 +700,9 @@ async fn atomic_import_retains_binary_content_above_the_guarded_text_limit() {
     let envelope = reader.envelope(head.envelope).await.unwrap();
     let labels = reader.view_label_manifest(envelope.labels).await.unwrap();
     let repository = reader.hydrate(envelope.state).await.unwrap();
-    let value = repository
-        .view(labels.labels["main"].view)
-        .unwrap()
-        .tree
-        .get("model.bin")
-        .expect("large file is visible");
+    let tree = &repository.view(labels.labels["main"].view).unwrap().tree;
+    assert!(!tree.contains_key("model.bin"));
+    let value = tree.get("moved.bin").expect("moved file is visible");
 
     assert_eq!(content.get(value.content).unwrap(), expected);
 }
@@ -847,7 +1014,7 @@ async fn annotated_tag_target_io_is_fatal_to_staged_and_direct_import() {
     symlink(target_path.file_name().unwrap(), &target_path).unwrap();
 
     let root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(root.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(root.path().join("storage")).unwrap();
     let content = objects.content_store();
     let journal = root.path().join("import.sqlite");
     let options = StageImportOptions::default();

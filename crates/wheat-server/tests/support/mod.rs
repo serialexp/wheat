@@ -29,6 +29,18 @@ use wheat_store::{
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A new repositories directory, ready to create repositories and serve them.
+pub fn repositories_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    wheat_store::RepositoriesDirectory::new(dir.path())
+        .initialize_content()
+        .unwrap()
+        .close()
+        .unwrap();
+    dir
+}
+
 /// One edit that writes `value` to `path`.
 pub fn edit(path: &str, value: &[u8]) -> RevisionEdits {
     edits([(path, value)])
@@ -547,7 +559,7 @@ pub async fn fetch_content<O: ImmutableObjectStore>(
     let mut cursor = content_set.cursor(state.required_content).await.unwrap();
     let mut missing = Vec::new();
     while let Some(content_id) = cursor.next().await.unwrap() {
-        if !content.contains(content_id) {
+        if !content.observed_contains(content_id) {
             missing.push(digest(content_id.as_bytes()));
         }
     }

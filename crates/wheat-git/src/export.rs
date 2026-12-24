@@ -712,7 +712,7 @@ fn write_tree<'a, O: ImmutableObjectStore>(
                     } else if let Some(oid) = cache.contents.get(&file.content) {
                         *oid
                     } else {
-                        let length = content.logical_length(file.content)?;
+                        let length = content.observe().logical_length(file.content)?;
                         cache.work.contents_read += 1;
                         cache.content_bytes = cache
                             .content_bytes

@@ -58,6 +58,10 @@ struct GatedStore {
 
 #[async_trait]
 impl ImmutableObjectStore for GatedStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -142,7 +146,7 @@ async fn server() -> Server {
 /// As [`server`], telling `naming` what publishes rely on.
 async fn server_with(naming: Option<Arc<dyn ContentNaming>>) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     content.put(b"hello wheat").unwrap();
@@ -239,11 +243,14 @@ async fn propose(
         .create_on_frontier(base, basis, basis, proposal(path, &value))
         .await
         .unwrap();
-    let publication =
-        prepare_mutation_publication(&stage, stage.content(), &server.heads, base, prepared)
-            .await
-            .unwrap();
-    (stage, publication.proposed().envelope)
+    // Like a wire client this proposes an envelope, not a prepared durable
+    // head. The committer validates and seals its stage before publication.
+    let labels = reader.view_label_manifest(envelope.labels).await.unwrap();
+    let envelope = RepositoryPublisher::new(&stage, stage.content(), &server.heads)
+        .stage_envelope(prepared.state(), &labels)
+        .await
+        .unwrap();
+    (stage, envelope)
 }
 
 /// The key of a publish of `proposed` sent with the client key `seed`.
@@ -732,11 +739,10 @@ async fn a_batch_is_joined_with_a_head_another_process_published_meanwhile() {
         .create_on_frontier(initial, basis, basis, proposal("other.txt", b"other.txt"))
         .await
         .unwrap();
-    let publication =
-        prepare_mutation_publication(objects, &content, &server.heads, initial, prepared)
-            .await
-            .unwrap();
-    let other = finalize_mutation_publication(&server.heads, publication).unwrap();
+    let publication = prepare_mutation_publication(objects, &content, &server.heads, prepared)
+        .await
+        .unwrap();
+    let other = finalize_mutation_publication(publication).await.unwrap();
 
     // One write for the batch, one for the objects joining it with the other head.
     server.gate.permits.add_permits(2);

@@ -70,9 +70,12 @@ struct Checkpoint {
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let checkpoints = context
         .scale
-        .pick(vec![1_000, 10_000, LARGEST], vec![CREATE_WINDOW, 300]);
+        .pick(vec![1_000, 10_000, LARGEST], vec![10, 30]);
+    // One directory's files are stored in chunks from 257 on.
+    let flat = context.scale.pick(checkpoints.clone(), vec![30, 270]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
+    recorder.parameter("flat_checkpoints", &flat);
     recorder.parameter("samples", SAMPLES);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -85,15 +88,15 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         &checkpoints,
         &mut recorder,
     ))?;
-    let flat = runtime.block_on(measure_history(
+    let one_directory = runtime.block_on(measure_history(
         &context.scratch.join("flat"),
         Layout::Flat,
         "flat.",
-        &checkpoints,
+        &flat,
         &mut recorder,
     ))?;
     check_growth(&mut recorder, "", &spread);
-    check_growth(&mut recorder, "flat.", &flat);
+    check_growth(&mut recorder, "flat.", &one_directory);
     Ok(recorder.finish())
 }
 
@@ -152,7 +155,7 @@ async fn measure_history(
     recorder: &mut Recorder,
 ) -> Result<Vec<Checkpoint>> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

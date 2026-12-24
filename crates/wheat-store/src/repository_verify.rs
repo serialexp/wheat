@@ -761,7 +761,7 @@ where
         Ok(())
     }
 
-    async fn validate(&mut self, id: RepositoryStateId) -> Result<()> {
+    async fn validate(&mut self, id: RepositoryStateId, mode: CompleteValidation) -> Result<()> {
         (self.observer)(RepositoryValidationPhase::LoadState);
         let state = self.reader.state(id).await?;
         let aggregate = state.required_content;
@@ -797,15 +797,34 @@ where
         let mut contents = ContentSetStore::new(self.reader.objects)
             .cursor(aggregate)
             .await?;
+        let content = self.reader.content;
+        let mut batch = Vec::with_capacity(crate::content_presence::PRESENCE_BATCH_KEYS);
+        let admission = mode.admission();
         while let Some(id) = contents.next().await? {
             self.scratch.insert_content(id)?;
-            match self.reader.content.verify(id) {
-                Ok(()) => {}
-                Err(ContentStoreError::Missing(_)) => {
-                    return Err(RepositoryPublicationError::MissingContent(id));
+            if let Some(allow_provisional) = admission {
+                batch.push(id);
+                if batch.len() == crate::content_presence::PRESENCE_BATCH_KEYS {
+                    self.reader.require_publication_content_mode(
+                        &batch,
+                        true,
+                        allow_provisional,
+                    )?;
+                    batch.clear();
                 }
-                Err(error) => return Err(error.into()),
+            } else {
+                match content.verify(id) {
+                    Ok(()) => (),
+                    Err(ContentStoreError::Missing(_)) => {
+                        return Err(RepositoryPublicationError::MissingContent(id));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
+        }
+        if let Some(allow_provisional) = admission {
+            self.reader
+                .require_publication_content_mode(&batch, true, allow_provisional)?;
         }
 
         // Change objects are addressed by content. Build the logical index exactly once,
@@ -1235,6 +1254,24 @@ pub struct TransitionValidationOptions {
     pub allow_non_monotonic: bool,
 }
 
+/// Selects whether full verification also establishes physical publication evidence.
+#[derive(Clone, Copy)]
+pub(crate) enum CompleteValidation {
+    ReadOnly,
+    Staged,
+    Durable,
+}
+
+impl CompleteValidation {
+    fn admission(self) -> Option<bool> {
+        match self {
+            Self::ReadOnly => None,
+            Self::Staged => Some(true),
+            Self::Durable => Some(false),
+        }
+    }
+}
+
 impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     /// Verify all retained inventories with verified reads and fresh, disk-backed scratch indexes.
     pub async fn validate_complete(&self, id: RepositoryStateId) -> Result<()> {
@@ -1246,6 +1283,19 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     pub async fn validate_complete_with_observer<F>(
         &self,
         id: RepositoryStateId,
+        observer: F,
+    ) -> Result<()>
+    where
+        F: FnMut(RepositoryValidationPhase),
+    {
+        self.validate_complete_mode(id, CompleteValidation::ReadOnly, observer)
+            .await
+    }
+
+    pub(crate) async fn validate_complete_mode<F>(
+        &self,
+        id: RepositoryStateId,
+        mode: CompleteValidation,
         observer: F,
     ) -> Result<()>
     where
@@ -1263,7 +1313,7 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
             scratch: VerificationScratch::new()?,
             observer,
         }
-        .validate(id)
+        .validate(id, mode)
         .await
     }
 }

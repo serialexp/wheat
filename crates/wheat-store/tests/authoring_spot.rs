@@ -285,7 +285,7 @@ async fn squash_keeps_a_change_that_relies_on_an_earlier_sibling() {
         .unwrap();
     let squashed = prepared.mapping().revisions[&b2.revision_id];
     let resulting = prepared.resulting_view();
-    let published = finalize_repository_rewrite(heads, prepared).unwrap();
+    let published = finalize_repository_rewrite(prepared).await.unwrap();
     let reader = RepositoryReader::new(&fixture.objects, &fixture.content);
     let squashed = reader.revision(squashed).await.unwrap();
     assert_eq!(squashed.predecessor, None);

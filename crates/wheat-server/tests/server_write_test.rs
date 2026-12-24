@@ -35,7 +35,7 @@ struct Server {
 /// A repository with two changes, one after the other, and no labels.
 async fn server() -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     content.put(b"one").unwrap();

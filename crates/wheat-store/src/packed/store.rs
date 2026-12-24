@@ -24,15 +24,19 @@ use wheat_core::{
 
 use super::{
     catalog::{
-        CatalogError, ExclusiveCatalog, ListedRecord, LooseKind, LooseMetadataRecord,
+        CatalogError, Creation, ExclusiveCatalog, ListedRecord, LooseKind, LooseMetadataRecord,
         MetadataRepackInput, PackedCatalog, SharedCatalog,
     },
     generation_reader::GenerationReader,
     loose_files::{LooseDirectories, if_present},
     segment::{CONTENT_NAMESPACE, CheckedRecord, METADATA_NAMESPACE, VerifiedPayload},
+    settlement::SettledRoot,
     trace::{PackedStoreTrace, PackedStoreTraceCounters},
 };
-use crate::content_store::{ContentBackend, StoredContent};
+use crate::content_store::{
+    CheckedContentEpoch, ContentReadBackend, ContentWriteBackend, SettledContentBackend,
+    StoredContent,
+};
 use crate::{
     ContentGenerationIndex, ContentGenerationManifest, ContentItem, ContentRepackLimits,
     ContentRepackPlan, ContentStore, ContentStoreError, Durability, ImmutableObjectStore,
@@ -184,14 +188,37 @@ struct PackedEngine {
     content_root: PathBuf,
     loose_threshold: usize,
     durability: Durability,
+    settled: Option<SettledRoot>,
     trace: Option<Arc<PackedStoreTraceCounters>>,
     /// What readers read until the next sweep; see [`sweep`].
     epoch: Mutex<Arc<sweep::Epoch>>,
 }
 
+#[path = "checked_content.rs"]
+mod checked_content;
+#[path = "structural_admission.rs"]
+mod structural_admission;
 #[path = "sweep.rs"]
 mod sweep;
 pub(crate) use sweep::RETIRED_DIRECTORY;
+
+/// A packed store all of whose files are on media, or are synced before the catalog
+/// names them. Every admission and qualification is a method of this view, so none
+/// can run against a deferred store.
+#[derive(Clone, Copy)]
+struct SettledEngine<'a> {
+    engine: &'a PackedEngine,
+    _root: SettledRoot,
+}
+
+impl PackedEngine {
+    fn settled(&self) -> Option<SettledEngine<'_>> {
+        self.settled.map(|root| SettledEngine {
+            engine: self,
+            _root: root,
+        })
+    }
+}
 
 impl fmt::Debug for PackedObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -216,43 +243,54 @@ impl PackedEngine {
         error: impl Fn(CatalogError) -> E,
         write: impl FnOnce() -> Result<(), E>,
     ) -> Result<AddedFiles, E> {
-        let recorded = self.intend_loose_writes(kind, ids).map_err(&error)?;
-        self.finish_loose_write(kind, &recorded, write(), error)
+        let (mut admission, recorded) = self.intend_loose_writes(kind, ids).map_err(&error)?;
+        self.finish_loose_write(&mut admission, kind, &recorded, write(), error)
     }
 
     fn intend_loose_writes(
         &self,
         kind: LooseKind,
         ids: &[[u8; 32]],
-    ) -> Result<Vec<[u8; 32]>, CatalogError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.catalog.exclusive()?.intend_loose_writes(kind, ids)
+    ) -> Result<(super::catalog::LooseAdmission, Vec<[u8; 32]>), CatalogError> {
+        let mut catalog = self.catalog.exclusive()?;
+        let mut admission = catalog.admit_loose_batch()?;
+        let recorded = catalog.intend_loose_writes(kind, ids, &mut admission)?;
+        Ok((admission, recorded))
     }
 
     fn finish_loose_write<E>(
         &self,
+        admission: &mut super::catalog::LooseAdmission,
         kind: LooseKind,
         recorded: &[[u8; 32]],
         result: Result<(), E>,
         error: impl Fn(CatalogError) -> E,
     ) -> Result<AddedFiles, E> {
         match result {
-            Ok(()) => self.settle_loose(kind, recorded).map_err(error),
+            Ok(()) => {
+                let added = self.settle_loose(kind, recorded).map_err(error)?;
+                admission.finish();
+                Ok(added)
+            }
             Err(error) => {
-                // Only this writer's rows can be reconciled here. Failure to
-                // recover leaves their durable intents in place for the next open.
-                if !recorded.is_empty() {
-                    let _ = self.catalog.exclusive().and_then(|mut catalog| {
-                        self.loose.reconcile_kind(
-                            &mut catalog,
-                            kind,
-                            recorded,
-                            self.durability,
-                            false,
-                        )
-                    });
+                // Only this writer's rows can be reconciled here. Retain the
+                // original write error, but abandon admission if recovery failed.
+                if !recorded.is_empty()
+                    && self
+                        .catalog
+                        .exclusive()
+                        .and_then(|mut catalog| {
+                            self.loose.reconcile_kind(
+                                &mut catalog,
+                                kind,
+                                recorded,
+                                self.durability,
+                                false,
+                            )
+                        })
+                        .is_ok()
+                {
+                    admission.finish();
                 }
                 Err(error)
             }
@@ -331,6 +369,30 @@ impl PackedEngine {
             .map(StoredContent::from)
     }
 
+    fn prove_catalog_content(
+        &self,
+        catalog: &mut PackedCatalog,
+        id: ContentId,
+    ) -> Result<bool, checked_content::ContentAdmissionError> {
+        if self
+            .with_admitted_generation(id, catalog.content_generation(), |reader| {
+                reader.logical_length(id)
+            })?
+            .is_some()
+            || catalog.contains_admitted_content(*id.as_bytes())?
+        {
+            return Ok(true);
+        }
+        Ok(catalog.settled_loose_content(id.as_bytes())?)
+    }
+
+    fn prove_content(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        self.admit_content(id, |catalog| {
+            catalog.prepare_write()?;
+            self.prove_catalog_content(catalog, id)
+        })
+    }
+
     /// Stores the blobs of `contents` too large for a segment as loose files, and
     /// those over the chunking threshold as loose chunks and then their manifests.
     /// Returns the catalog records of the rest, for the caller to append, and the
@@ -353,12 +415,14 @@ impl PackedEngine {
         let mut parts = Vec::new();
         for content in contents {
             if crate::content_store::is_chunked(content.len()) {
-                if self.logical_length(content.id()).is_ok() {
+                if self.prove_content(content.id())? {
                     continue;
                 }
                 // Chunks and parts are loose whatever the threshold, so they are on
                 // disk before the manifest that names them.
-                let mut absent = |id| chunks.insert(id) && self.logical_length(id).is_err();
+                let mut classify = |id| -> Result<bool, ContentStoreError> {
+                    Ok(chunks.insert(id) && !self.prove_content(id)?)
+                };
                 let mut chunk_ids = Vec::new();
                 let envelope = crate::content_stream::chunked_envelope(
                     content,
@@ -367,13 +431,17 @@ impl PackedEngine {
                         Ok(())
                     },
                     |part| {
-                        if absent(part.id()) {
+                        if classify(part.id())? {
                             parts.push(part.into_owned());
                         }
                         Ok(())
                     },
                 )?;
-                loose.extend(chunk_ids.into_iter().filter(|chunk| absent(chunk.id())));
+                for chunk in chunk_ids {
+                    if classify(chunk.id())? {
+                        loose.push(chunk);
+                    }
+                }
                 manifests.push((content.id(), envelope));
             } else if content.len() > self.loose_threshold {
                 loose.push(content);
@@ -412,13 +480,28 @@ impl PackedEngine {
             .catalog
             .published()
             .map_err(|error| content_catalog_error(id, error))?;
-        let generation = catalog.content_generation();
+        self.with_selected_generation(id, catalog.content_generation(), lookup)
+    }
+
+    /// A leaf lock: taken under the catalog or alone, never the other way round.
+    fn lock_generation(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<GenerationReader>>, ContentStoreError> {
+        self.generation_reader.lock().map_err(|_| {
+            ContentStoreError::Io(io::Error::other("content generation reader mutex poisoned"))
+        })
+    }
+
+    fn with_selected_generation<T>(
+        &self,
+        id: ContentId,
+        generation: PhysicalContentGeneration,
+        lookup: impl FnOnce(&mut GenerationReader) -> Result<Option<T>, ContentStoreError>,
+    ) -> Result<Option<T>, ContentStoreError> {
         if generation.generation == 0 && generation.manifest == [0; 32] {
             return Ok(None);
         }
-        let mut cached = self.generation_reader.lock().map_err(|_| {
-            ContentStoreError::Io(io::Error::other("content generation reader mutex poisoned"))
-        })?;
+        let mut cached = self.lock_generation()?;
         if cached
             .as_ref()
             .is_none_or(|reader| !reader.matches(generation))
@@ -429,10 +512,7 @@ impl PackedEngine {
                     .map_err(|reason| ContentStoreError::InvalidFormat { id, reason })?,
             );
         }
-        let result = lookup(cached.as_mut().expect("generation reader initialized"));
-        drop(cached);
-        drop(catalog);
-        result
+        lookup(cached.as_mut().expect("generation reader initialized"))
     }
 }
 
@@ -445,6 +525,100 @@ impl fmt::Debug for PackedEngine {
 }
 
 impl PackedObjectStore {
+    /// Rebuild a checked locator only for a new, held, unpublished copy.
+    pub(crate) fn reconstruct_staged_locator<'a>(
+        stage: &crate::repository_directory::OwnedCopyStorage<'_>,
+        inventory: impl IntoIterator<Item = (&'a Path, u64, [u8; 32])>,
+    ) -> Result<(), ObjectStoreError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return super::catalog::staged_locator::reconstruct(stage, inventory);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (stage, inventory);
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+    }
+
+    /// Exclusively creates a new storage root under an existing parent.
+    pub fn create(root: impl AsRef<Path>) -> Result<Self, ObjectStoreError> {
+        Self::create_with_loose_threshold(root, DEFAULT_LOOSE_THRESHOLD)
+    }
+
+    /// Creates storage with constant-memory diagnostic counters enabled.
+    pub fn create_traced(
+        root: impl AsRef<Path>,
+    ) -> Result<(Self, PackedStoreTrace), ObjectStoreError> {
+        let store = Self::create_with_options(root.as_ref(), DEFAULT_LOOSE_THRESHOLD, true)?;
+        Ok(store.with_trace())
+    }
+
+    /// Creates storage with a custom threshold for loose objects.
+    pub fn create_with_loose_threshold(
+        root: impl AsRef<Path>,
+        loose_threshold: usize,
+    ) -> Result<Self, ObjectStoreError> {
+        Self::create_with_options(root.as_ref(), loose_threshold, false)
+    }
+
+    fn create_with_options(
+        root: &Path,
+        loose_threshold: usize,
+        collect_trace: bool,
+    ) -> Result<Self, ObjectStoreError> {
+        let parent_path = root
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let parent = PrivateDirectory::open(parent_path, false)?;
+        Self::create_in_with_options(&parent, root, loose_threshold, collect_trace)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn create_in(
+        parent: &PrivateDirectory,
+        root: &Path,
+    ) -> Result<Self, ObjectStoreError> {
+        Self::create_in_with_options(parent, root, DEFAULT_LOOSE_THRESHOLD, false)
+    }
+
+    fn create_in_with_options(
+        parent: &PrivateDirectory,
+        root: &Path,
+        loose_threshold: usize,
+        collect_trace: bool,
+    ) -> Result<Self, ObjectStoreError> {
+        use super::creation::{FreshStore, PACKED};
+        let name = root
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fresh = FreshStore::create(parent, name)?;
+        let packed = fresh.create_packed()?;
+        fresh.verify_links(&packed)?;
+        let trace = collect_trace.then(|| Arc::new(PackedStoreTraceCounters::default()));
+        let catalog = PackedCatalog::open_held(
+            &root.join(PACKED),
+            packed,
+            Durability::Durable,
+            trace.clone(),
+            Creation::OwnedStorage(&fresh),
+        )
+        .map_err(object_catalog_error)?;
+        Self::from_open_catalog(
+            root,
+            fresh.root,
+            catalog,
+            loose_threshold,
+            Durability::Durable,
+            trace,
+        )
+    }
+
+    fn with_trace(self) -> (Self, PackedStoreTrace) {
+        let trace = PackedStoreTrace {
+            counters: Arc::downgrade(self.engine.trace.as_ref().expect("trace was enabled")),
+        };
+        (self, trace)
+    }
+
     pub fn open(root: impl AsRef<Path>) -> Result<Self, ObjectStoreError> {
         Self::open_with_options(root, DEFAULT_LOOSE_THRESHOLD, Durability::Durable, false)
     }
@@ -461,10 +635,7 @@ impl PackedObjectStore {
     ) -> Result<(Self, PackedStoreTrace), ObjectStoreError> {
         let store =
             Self::open_with_options(root, DEFAULT_LOOSE_THRESHOLD, Durability::Deferred, true)?;
-        let trace = PackedStoreTrace {
-            counters: Arc::downgrade(store.engine.trace.as_ref().expect("trace was enabled")),
-        };
-        Ok((store, trace))
+        Ok(store.with_trace())
     }
 
     /// Opens durable storage with constant-memory diagnostic counters enabled.
@@ -473,10 +644,7 @@ impl PackedObjectStore {
     ) -> Result<(Self, PackedStoreTrace), ObjectStoreError> {
         let store =
             Self::open_with_options(root, DEFAULT_LOOSE_THRESHOLD, Durability::Durable, true)?;
-        let trace = PackedStoreTrace {
-            counters: Arc::downgrade(store.engine.trace.as_ref().expect("trace was enabled")),
-        };
-        Ok((store, trace))
+        Ok(store.with_trace())
     }
 
     pub fn open_with_loose_threshold(
@@ -494,16 +662,42 @@ impl PackedObjectStore {
     ) -> Result<Self, ObjectStoreError> {
         let root = root.as_ref();
         let trace = collect_trace.then(|| Arc::new(PackedStoreTraceCounters::default()));
-        let held_root = PrivateDirectory::provision_without_sync(root)?;
-        let (held_packed, _) = held_root.ensure_child(OsStr::new("packed"))?;
-        let mut catalog =
-            PackedCatalog::open_held(&root.join("packed"), held_packed, durability, trace.clone())
-                .map_err(object_catalog_error)?;
+        use super::creation::PACKED;
+        let strict = cfg!(target_os = "macos") && durability == Durability::Durable;
+        let (held_root, held_packed) = if strict {
+            let held = PrivateDirectory::open(root, false)?;
+            let packed = held.open_child(OsStr::new(PACKED))?;
+            (held, packed)
+        } else {
+            let held = PrivateDirectory::provision_without_sync(root)?;
+            let packed = held.ensure_child(OsStr::new(PACKED))?.0;
+            (held, packed)
+        };
+        let catalog = PackedCatalog::open_held(
+            &root.join(PACKED),
+            held_packed,
+            durability,
+            trace.clone(),
+            Creation::Existing(&held_root),
+        )
+        .map_err(object_catalog_error)?;
+        Self::from_open_catalog(root, held_root, catalog, loose_threshold, durability, trace)
+    }
+
+    fn from_open_catalog(
+        root: &Path,
+        held_root: PrivateDirectory,
+        mut catalog: PackedCatalog,
+        loose_threshold: usize,
+        durability: Durability,
+        trace: Option<Arc<PackedStoreTraceCounters>>,
+    ) -> Result<Self, ObjectStoreError> {
         let loose = LooseDirectories::from_held_root(root, held_root);
         loose
             .reconcile(&mut catalog, durability)
             .map_err(object_catalog_error)?;
         let content_generation = catalog.content_generation();
+        let settled = catalog.settled();
         // The catalog's process lock remains held by `catalog`. Cleanup follows
         // recovery and validation, but never mutates catalog authority.
         check_content_generation(&mut catalog, &loose, &loose.root, content_generation)
@@ -545,6 +739,7 @@ impl PackedObjectStore {
                 content_root: root.join("loose-content"),
                 loose_threshold,
                 durability,
+                settled,
                 trace,
                 epoch: Mutex::default(),
             }),
@@ -566,6 +761,23 @@ impl PackedObjectStore {
             loose_objects: loose.objects,
             loose_content: loose.content,
         })
+    }
+
+    pub(crate) fn verify_deferred_stage(&self, stage: &crate::PendingRepository) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.engine.durability == Durability::Deferred
+            && stage
+                .stage_handle()
+                .matches(OsStr::new("storage"), self.engine.loose.root.held())?
+        {
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = stage;
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "packed storage is not held under the private stage",
+        ))
     }
 
     #[must_use]
@@ -883,8 +1095,11 @@ impl PackedObjectStore {
         drop(validated_content);
         // Same lock and timing: every absorbed object is in the durable head's
         // segments, so its loose file is only a redundant copy now.
+        let mut retirement = catalog
+            .track_loose_retirement()
+            .map_err(repack_catalog_error)?;
         let recorded = catalog
-            .intend_loose_removals(LooseKind::Object, &report.absorbed_loose)
+            .intend_loose_removals(LooseKind::Object, &report.absorbed_loose, &mut retirement)
             .map_err(repack_catalog_error)?;
         let barrier = catalog.loose_namespace_barrier("store.packed-loose-object.retire")?;
         self.engine
@@ -893,6 +1108,7 @@ impl PackedObjectStore {
         finish_loose_retirement(barrier, &recorded)?;
         settle_removed_loose(&mut catalog, LooseKind::Object, &recorded)
             .map_err(repack_catalog_error)?;
+        retirement.finish();
         // The old generation's packs are retired only when a new one replaced it.
         let content_bytes_retired = if replacement_content == physical_authority.content {
             0
@@ -985,6 +1201,11 @@ impl PackedObjectStore {
     }
 
     /// The catalog for anything but a read or a put: waits for any append to finish.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::packed) fn test_catalog(&self) -> Result<ExclusiveCatalog<'_>, ObjectStoreError> {
+        self.catalog()
+    }
+
     fn catalog(&self) -> Result<ExclusiveCatalog<'_>, ObjectStoreError> {
         self.engine
             .catalog
@@ -1026,18 +1247,19 @@ impl PackedObjectStore {
             .iter()
             .map(|(id, _)| *id.as_bytes())
             .collect::<Vec<_>>();
-        let recorded = self
+        let (mut admission, recorded) = self
             .engine
             .intend_loose_writes(LooseKind::Object, &ids)
             .map_err(object_catalog_error)?;
         let written = self.engine.objects.put_batch(&loose, concurrency).await;
         let settled = self.engine.finish_loose_write(
+            &mut admission,
             LooseKind::Object,
             &recorded,
             written,
             object_catalog_error,
-        )?;
-        Ok((records, settled))
+        );
+        Ok((records, settled?))
     }
 }
 
@@ -1105,6 +1327,26 @@ fn generation_error(error: crate::ContentRepackError) -> RepackError {
         crate::ContentRepackError::Io(error) => RepackError::Io(error),
         error => RepackError::Corrupt(error.to_string()),
     }
+}
+
+/// Authenticate copied generation packs without writing the normal open's
+/// check marker or retiring any carried payload.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn validate_staged_content_generation(
+    root: &PrivateDirectory,
+    authority: PhysicalContentGeneration,
+) -> Result<(), ObjectStoreError> {
+    let verify = || {
+        if let Some(selected) = SelectedContentGeneration::open(root, authority)? {
+            selected.validate()?;
+            selected.verify_namespace(root)?;
+        }
+        Ok(())
+    };
+    verify().map_err(|error| match error {
+        RepackError::Io(error) => ObjectStoreError::Io(error),
+        error => ObjectStoreError::Integrity(error.to_string()),
+    })
 }
 
 fn check_content_generation(
@@ -1179,7 +1421,7 @@ impl SelectedContentGeneration {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn content_generation_check_path(root: &Path) -> PathBuf {
     root.join("content-generations")
         .join(super::files::CONTENT_GENERATION_CHECK_FILE)
@@ -1358,10 +1600,7 @@ fn stage_content_generation(
     let manifest = &prepared.manifest;
     manifest.verify().map_err(corrupt)?;
     let directory = Path::new("content-generations");
-    let (parent, created) = held_root.ensure_child(OsStr::new("content-generations"))?;
-    if created {
-        held_root.sync()?;
-    }
+    let (parent, _) = held_root.ensure_child(OsStr::new("content-generations"))?;
     remove_partial_generation(&parent, manifest.generation)?;
     let generation_name = manifest.generation.to_string();
     let held_generation = parent.create_directory(OsStr::new(&generation_name))?;
@@ -1434,8 +1673,9 @@ fn stage_content_generation(
         file.sync_all()?;
     }
     held_generation.sync()?;
-    // The index names every shard by digest; writing it last means an
-    // authenticated index implies its shards were already durable.
+    // The index names every shard by digest and is written last. Finishing
+    // its namespace barrier also settles the already-synced shard directory
+    // before the caller lets the catalog select the generation.
     let index = manifest.index().map_err(corrupt)?;
     if index.manifest_digest != manifest.manifest_digest {
         return Err(RepackError::Corrupt(
@@ -1448,8 +1688,19 @@ fn stage_content_generation(
     let mut file = parent.create_file(path.file_name().expect("generation index name"))?;
     file.write_all(&encoded)?;
     crate::publication_fault::before("packed.content-generation.index-sync")?;
+    #[cfg(not(target_os = "macos"))]
     file.sync_all()?;
-    parent.sync()?;
+    let barrier = crate::PublicationBarrier::new("store.content-generation.stage", &file)?;
+    barrier.check_private_directory(&held_generation)?;
+    barrier.check_private_directory(held_root)?;
+    barrier.mutated();
+    barrier.sync_private_directory(&parent)?;
+    // Whether new or already visible, the enclosing link may be unsynced
+    // after a previous failure. Retry it before the catalog can select this
+    // generation. The index remains the witness until that boundary finishes.
+    crate::publication_fault::before("packed.content-generation.enclosing-root-sync")?;
+    barrier.sync_private_directory(held_root)?;
+    barrier.finish()?.acknowledge();
     Ok(PhysicalContentGeneration {
         generation: manifest.generation,
         manifest: digest,
@@ -1805,13 +2056,17 @@ fn retire_repacked_content(
             .ensure_recovery_authority()
             .map_err(repack_catalog_error)?;
     }
+    let mut retirement = catalog
+        .track_loose_retirement()
+        .map_err(repack_catalog_error)?;
     let recorded = catalog
-        .intend_loose_removals(LooseKind::Content, &covered)
+        .intend_loose_removals(LooseKind::Content, &covered, &mut retirement)
         .map_err(repack_catalog_error)?;
     let barrier = catalog.loose_namespace_barrier("store.packed-loose-content.retire")?;
     loose.retire(LooseKind::Content, &recorded, None, barrier.as_ref())?;
     finish_loose_retirement(barrier, &recorded)?;
     settle_removed_loose(catalog, LooseKind::Content, &recorded).map_err(repack_catalog_error)?;
+    retirement.finish();
 
     retire_stale_generations(catalog, &loose.root, selected_number(retained))
 }
@@ -1864,7 +2119,7 @@ impl ContentGenerationStats {
     }
 }
 
-fn object_catalog_error(error: CatalogError) -> ObjectStoreError {
+pub(super) fn object_catalog_error(error: CatalogError) -> ObjectStoreError {
     match error {
         CatalogError::Io(error) => ObjectStoreError::Io(error),
         CatalogError::Database(error) => ObjectStoreError::Backend(error.to_string()),
@@ -1953,6 +2208,12 @@ impl RepositoryStore for PackedObjectStore {
         objects: &[(ObjectId, Vec<u8>)],
         content: &[ContentItem<'_>],
     ) -> Result<StoredWrite, RepositoryStoreError> {
+        // This adapter can report a fully deduplicated write without calling
+        // the append or loose paths. Do not bypass recorded backpressure.
+        #[cfg(target_os = "macos")]
+        self.catalog()?
+            .prepare_write()
+            .map_err(object_catalog_error)?;
         let (mut records, loose_objects) = self
             .object_records(objects, LOOSE_WRITE_CONCURRENCY)
             .await?;
@@ -1961,7 +2222,7 @@ impl RepositoryStore for PackedObjectStore {
         let mut deltas = Vec::new();
         for item in content {
             if let Some(base) = item.base {
-                if content_store.contains(item.id()) {
+                if content_store.can_reuse_for_write(item.id())? {
                     continue;
                 }
                 // As in `ContentStore::put_many_with_bases`, a failed delta stores
@@ -2015,6 +2276,10 @@ impl RepositoryStore for PackedObjectStore {
 
 #[async_trait]
 impl ImmutableObjectStore for PackedObjectStore {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.engine.settled().is_some().then_some(self)
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.put_batch(&[(id, bytes.to_vec())], 1).await
     }
@@ -2080,17 +2345,7 @@ impl ImmutableObjectStore for PackedObjectStore {
 }
 
 #[async_trait]
-impl ContentBackend for PackedEngine {
-    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
-        let (records, _) = self.content_records(contents.iter().copied())?;
-        if let Some(first) = records.first() {
-            self.catalog.put_records(&records).map_err(|error| {
-                content_catalog_error(ContentId::from_digest(first.digest), error)
-            })?;
-        }
-        Ok(())
-    }
-
+impl ContentReadBackend for PackedEngine {
     fn get_stored(&self, id: ContentId) -> Result<StoredContent, ContentStoreError> {
         let stored = self.read_stored(id)?;
         if let Some(trace) = &self.trace {
@@ -2115,6 +2370,37 @@ impl ContentBackend for PackedEngine {
             None => self.content.read_local_logical_length(id),
         }
     }
+}
+
+impl ContentWriteBackend for PackedEngine {
+    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
+        let (records, _) = self.content_records(contents.iter().copied())?;
+        if let Some(first) = records.first() {
+            self.catalog.put_records(&records).map_err(|error| {
+                content_catalog_error(ContentId::from_digest(first.digest), error)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn can_reuse_unpublished(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        self.prove_content(id)
+    }
+
+    fn settled(&self) -> Result<Box<dyn SettledContentBackend + '_>, ContentStoreError> {
+        match PackedEngine::settled(self) {
+            Some(settled) => Ok(Box::new(settled)),
+            None => Err(crate::content_store::deferred_backend_authority_error()),
+        }
+    }
+
+    fn get_checked_stored_for_write(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        self.checked_content(id, epoch)
+    }
 
     fn put_raw_envelopes(
         &self,
@@ -2132,9 +2418,64 @@ impl ContentBackend for PackedEngine {
     }
 }
 
+impl SettledContentBackend for SettledEngine<'_> {
+    fn get_checked_stored(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        self.engine.checked_content(id, epoch)
+    }
+
+    fn qualify_block(
+        &self,
+        ids: &[ContentId],
+        authenticate: bool,
+        proven: &mut HashSet<ContentId>,
+    ) -> Result<(), ContentStoreError> {
+        if authenticate {
+            self.verify_content_block(ids, proven)
+        } else {
+            self.prove_present_block(ids, proven, &CheckedContentEpoch::default())
+        }
+    }
+
+    fn prove_present_block(
+        &self,
+        ids: &[ContentId],
+        proven: &mut HashSet<ContentId>,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<(), ContentStoreError> {
+        let Some(&first) = ids.first() else {
+            return Ok(());
+        };
+        // One admission per bounded block; no diagnostic leaf lookups and no
+        // per-ID growth of the mutex scope or enumeration of the ledger.
+        // A window interrupted to load cold metadata resumes through `proven`.
+        self.engine.admit_content(first, |catalog| {
+            catalog.prepare_write()?;
+            checked_content::bind_generation(epoch, catalog.content_generation())?;
+            for &id in ids {
+                if !proven.contains(&id) && self.engine.prove_catalog_content(catalog, id)? {
+                    proven.insert(id);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "store_publication_tests.rs"]
 mod publication_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "publication_route_tests.rs"]
+mod publication_route_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "store_bootstrap_entry_tests.rs"]
+mod store_bootstrap_entry_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2260,10 +2601,11 @@ mod tests {
     #[test]
     fn open_settles_loose_files_a_crash_left_pending() {
         let root = tempfile::tempdir().unwrap();
-        let store = PackedObjectStore::open(root.path()).unwrap();
+        let storage = root.path().join("storage");
+        let store = PackedObjectStore::create(&storage).unwrap();
         let written = [1_u8; 32];
         let never_written = [2_u8; 32];
-        let recorded = store
+        let (admission, recorded) = store
             .engine
             .intend_loose_writes(LooseKind::Object, &[written, never_written])
             .unwrap();
@@ -2274,9 +2616,10 @@ mod tests {
         let temporary = path.with_file_name(format!(".{}.4242.0.tmp", hex::encode(written)));
         fs::write(&temporary, b"partial").unwrap();
         // The process stops here, before settling either file.
+        drop(admission);
         drop(store);
 
-        let reopened = PackedObjectStore::open(root.path()).unwrap();
+        let reopened = PackedObjectStore::open(&storage).unwrap();
         assert_eq!(reopened.stored_bytes().unwrap().loose_objects, 12);
         assert!(!temporary.exists());
         let catalog = reopened.catalog().unwrap();
@@ -2288,7 +2631,7 @@ mod tests {
     async fn open_retries_interrupted_post_head_content_retirement() {
         let directory = tempfile::tempdir().unwrap();
         let storage = directory.path().join("storage");
-        let objects = PackedObjectStore::open(&storage).unwrap();
+        let objects = PackedObjectStore::create(&storage).unwrap();
         let content = objects.content_store();
         let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
         let bytes = vec![b'c'; 256 * 1024];
@@ -2336,7 +2679,7 @@ mod tests {
         for reopen in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let storage = root.path().join("storage");
-            let mut store = PackedObjectStore::open(&storage).unwrap();
+            let mut store = PackedObjectStore::create(&storage).unwrap();
             let heads = LocalPublicationStore::new(root.path().join("repository.head"));
             let content = store.content_store();
             let bytes = vec![b'c'; 256 * 1024];

@@ -46,7 +46,8 @@ const READ_GROWTH_PER_BIT: f64 = 15.0;
 const REMOTE: &str = "bench/remote";
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let checkpoints = context.scale.pick(CHECKPOINTS.to_vec(), vec![20, 60]);
+    // At smoke size the second catch-up still fetches more than one batch of 32 contents.
+    let checkpoints = context.scale.pick(CHECKPOINTS.to_vec(), vec![10, 50]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
 
@@ -73,6 +74,10 @@ pub(crate) struct Shared(pub(crate) Arc<Counting>);
 
 #[async_trait]
 impl ImmutableObjectStore for Shared {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.0.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -121,7 +126,7 @@ impl ContentNaming for Unstamped {
 /// what each of those mirrors read.
 async fn measure(root: &Path, checkpoints: &[usize], recorder: &mut Recorder) -> Result<Vec<u64>> {
     std::fs::create_dir_all(root)?;
-    let remote = Scratch::open(&root.join("remote"))?;
+    let remote = Scratch::create(&root.join("remote"))?;
     let (base, mut head) = remote.initialize().await?;
     let registry = Arc::new(Registry::single_entry(
         REMOTE.to_string(),
@@ -145,7 +150,7 @@ async fn measure(root: &Path, checkpoints: &[usize], recorder: &mut Recorder) ->
     ));
     let url = wheat_remote::parse_wheat_url(&format!("wheat://{}/{REMOTE}", ready_rx.await?))?;
 
-    let local = Scratch::open(&root.join("mirror"))?;
+    let local = Scratch::create(&root.join("mirror"))?;
     local.initialize().await?;
     let counting = Arc::new(Counting::new(local.objects.clone()));
     let entry = Arc::new(RepositoryEntry::in_network(

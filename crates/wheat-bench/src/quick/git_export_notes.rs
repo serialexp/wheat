@@ -59,7 +59,7 @@ async fn measure_export(
     checkpoints: usize,
     recorder: &mut Recorder,
 ) -> Result<()> {
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let started = Instant::now();
     let (base, selected, head) = build_repository(&scratch, changes, checkpoints).await?;
     recorder.wall("build", started.elapsed().as_secs_f64());

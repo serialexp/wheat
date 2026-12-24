@@ -125,9 +125,8 @@ impl ManifestArrivals {
             let wanted = max - round.len();
             let progress = self.candidates(content, wanted, &mut candidates)?;
             if !candidates.is_empty() {
-                let existing = content.existing_ids(&candidates)?;
-                for &id in &candidates {
-                    if !existing.contains(&id) && asked.insert(id) {
+                for id in content.missing_arrival_pieces(&candidates)? {
+                    if asked.insert(id) {
                         round.push(id);
                     }
                 }

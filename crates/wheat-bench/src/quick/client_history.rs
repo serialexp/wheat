@@ -42,7 +42,7 @@ const BYTES_PER_CHANGE: f64 = 16_384.0;
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let checkpoints = context
         .scale
-        .pick(vec![1_000, 5_000, LARGEST], vec![100, 300]);
+        .pick(vec![1_000, 5_000, LARGEST], vec![10, 30]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
     recorder.parameter("samples", SAMPLES);
@@ -77,7 +77,7 @@ async fn measure_history(
     recorder: &mut Recorder,
 ) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

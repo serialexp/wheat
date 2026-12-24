@@ -3,9 +3,52 @@
 use std::{fs, path::Path};
 
 use wheat_store::{
-    ImmutableObjectStore, LocalPublicationStore, PublicationStore, RepositoryDirectory,
+    LocalPublicationStore, PackedObjectStore, PublicationStore, RepositoryDirectory,
     RepositoryDirectoryError, RepositoryReader,
 };
+
+pub(crate) const LOCATOR: &str = "packed/catalog-locator.sqlite3";
+
+/// Inspect only the installed main database, without creating sidecars or reading
+/// uncheckpointed WAL frames. Call this before any ordinary open can fix up the copy.
+pub(crate) fn installed_locator(storage: &Path) -> rusqlite::Connection {
+    let path = storage.join(LOCATOR);
+    assert!(
+        path.is_file(),
+        "locator was not installed: {}",
+        path.display()
+    );
+    let uri = format!(
+        "file:{}?immutable=1",
+        path.to_str()
+            .unwrap()
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23")
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    let (declared, actual, unsettled): (i64, i64, i64) = db
+        .query_row(
+            "SELECT locator_count, (SELECT count(*) FROM locator),
+             (SELECT count(*) FROM loose_file WHERE pending != 0) FROM checkpoint",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(actual > 0, "installed locator has no packed rows");
+    assert_eq!(declared, actual);
+    assert_eq!(unsettled, 0);
+    db
+}
 
 /// The names in `parent` other than `keep`, sorted.
 fn leftovers(parent: &Path, keep: &[&str]) -> Vec<String> {
@@ -220,12 +263,17 @@ async fn a_copy_of_an_open_repository_has_its_head_and_content() {
     let parent = tempfile::tempdir().unwrap();
     let directory = RepositoryDirectory::new(parent.path().join("repo"));
     let head = directory.create_empty("main").await.unwrap();
-    // Open, as a server holds it, with content written and sealed into segments.
+    // Finalizing a deferred writer really seals its bulk segment. The ordinary
+    // ImmutableObjectStore::seal hook is a no-op for today's packed store.
+    let writer = PackedObjectStore::open_deferred(directory.storage()).unwrap();
+    let small = writer.content_store().put(b"hello wheat").unwrap();
+    writer.close().unwrap();
+    // Keep the source open as a server would; mix new active and loose records
+    // with the already sealed record.
     let objects = directory.open_store().unwrap();
     let content = objects.content_store();
-    let small = content.put(b"hello wheat").unwrap();
     let large = content.put(&vec![7_u8; 3 << 20]).unwrap();
-    objects.seal().await.unwrap();
+    let active = content.put(b"written after sealing").unwrap();
 
     let files = directory.files().unwrap();
     let paths = files
@@ -246,16 +294,83 @@ async fn a_copy_of_an_open_repository_has_its_head_and_content() {
             && !file.path.ends_with("active.segment")
     }));
 
+    let source_storage = directory.storage();
+    let loose_name = hex::encode(large.as_bytes());
+    let loose_relative = Path::new("loose-content")
+        .join(&loose_name[..2])
+        .join(&loose_name[2..]);
+    let sealed = fs::read_dir(source_storage.join("packed/segments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "segment"))
+        .expect("deferred close wrote a sealed segment");
+    let sealed = sealed.strip_prefix(&source_storage).unwrap();
+    let authority = [
+        Path::new("packed/catalog.head"),
+        Path::new("packed/active.segment"),
+        sealed,
+        loose_relative.as_path(),
+    ];
+    let before = authority.map(|relative| fs::read(source_storage.join(relative)).unwrap());
+    for (path, original) in authority.iter().zip(&before) {
+        assert!(!original.is_empty(), "fixture has no bytes for {path:?}");
+    }
+
     let copy = RepositoryDirectory::new(parent.path().join("copy"));
     assert_eq!(directory.copy_to(&copy).unwrap(), files);
+    for (path, original) in authority.iter().zip(&before) {
+        assert_eq!(
+            &fs::read(source_storage.join(path)).unwrap(),
+            original,
+            "copy changed source authority {path:?}"
+        );
+        assert_eq!(
+            &fs::read(copy.storage().join(path)).unwrap(),
+            original,
+            "copy changed staged authority {path:?}"
+        );
+    }
     assert!(copy.is_repository());
     assert_eq!(
         LocalPublicationStore::new(copy.head()).read().unwrap(),
         head
     );
+    let locator = installed_locator(&copy.storage());
+    let sealed = sealed
+        .strip_prefix("packed")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace('\\', "/");
+    for (id, expected) in [(small, sealed.as_str()), (active, "active.segment")] {
+        let source: String = locator
+            .query_row(
+                "SELECT path FROM locator JOIN physical_source ON source_id = id WHERE digest = ?1",
+                [id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, expected, "{id}: incorrect locator source");
+    }
+    let loose = copy.storage().join(loose_relative);
+    assert_eq!(
+        locator
+            .query_row(
+                "SELECT length FROM loose_file WHERE kind = 1 AND digest = ?1 AND pending = 0",
+                [large.as_bytes().as_slice()],
+                |row| row.get::<_, u64>(0)
+            )
+            .unwrap(),
+        fs::metadata(&loose).unwrap().len(),
+    );
+    drop(locator);
     let copied = copy.open_store().unwrap();
     let copied_content = copied.content_store();
     assert_eq!(copied_content.get(small).unwrap(), b"hello wheat");
+    assert_eq!(
+        copied_content.get(active).unwrap(),
+        b"written after sealing"
+    );
     assert_eq!(copied_content.get(large).unwrap().len(), 3 << 20);
     let reader = RepositoryReader::new(&copied, &copied_content);
     let envelope = reader.envelope(head.envelope).await.unwrap();

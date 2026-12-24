@@ -33,7 +33,7 @@ async fn pool() -> (
     RepositoryEnvelopeId,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let content = ContentStore::new(dir.path().join("content"));
     publish_twice(dir, objects, &content).await
 }
@@ -48,7 +48,7 @@ async fn loose_pool() -> (
 ) {
     let dir = tempfile::tempdir().unwrap();
     let objects =
-        PackedObjectStore::open_with_loose_threshold(dir.path().join("storage"), 0).unwrap();
+        PackedObjectStore::create_with_loose_threshold(dir.path().join("storage"), 0).unwrap();
     let content = objects.content_store();
     publish_twice(dir, objects, &content).await
 }

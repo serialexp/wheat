@@ -6,7 +6,8 @@
 //! and prunes the rest. A fast-forward stages only the new commits; a force-push drops
 //! the commits it left behind and keeps the ancestors both sides share; a deleted ref's
 //! own commits go. The whole rollover is one journal transaction, which binds the new
-//! refs last: a failure or a crash leaves the journal as it was, pinned to the old ones.
+//! refs last. A failure before commit leaves the old refs; an ambiguous commit or
+//! close reports an error and a checked open recovers the intact old or new state.
 
 use std::path::Path;
 
@@ -44,7 +45,7 @@ pub struct StageRolloverResult {
 /// Every completed mapping a ref still reaches is authenticated before it is kept: its
 /// change is the commit's import identity, the commit is in Git with the ordered parents
 /// the journal recorded, and its revision, view and application are all in `objects`.
-/// Any failure keeps the journal unchanged. Refs that have not moved leave it untouched,
+/// Before commit, failure leaves the journal unchanged. Refs that have not moved need no rollover,
 /// so a rollover repeated is a no-op. `options` must be those the import is staged with:
 /// they bound the refs, and the journal refuses another LFS policy.
 ///
@@ -62,6 +63,7 @@ pub async fn stage_import_rollover<O: ImmutableObjectStore>(
     let (mut journal, bound) = ImportJournal::open_for_rollover(journal_path, &snapshot)?;
     journal.bind_lfs_policy(options.lfs_policy())?;
     if bound == snapshot {
+        journal.close()?;
         return Ok(StageRolloverResult {
             unchanged: true,
             ..StageRolloverResult::default()
@@ -87,6 +89,7 @@ pub async fn stage_import_rollover<O: ImmutableObjectStore>(
     rollover.mark_reachable()?;
     let retained_completed = authenticate_reachable(&git, &rollover, objects).await?;
     let summary = rollover.finish(&snapshot)?;
+    journal.close()?;
     Ok(StageRolloverResult {
         unchanged: false,
         discovered,

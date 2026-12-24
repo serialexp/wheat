@@ -46,6 +46,7 @@ mod network_import;
 mod network_publish;
 mod packed_append;
 mod packed_open;
+mod packed_publication_validate;
 mod path_history;
 mod publish_content;
 mod publish_contention;
@@ -92,6 +93,7 @@ pub const CASES: &[&str] = &[
     increment_validate::NAME,
     revision_merge::NAME,
     bootstrap_validate::NAME,
+    packed_publication_validate::NAME,
     packed_append::NAME,
     content_repack_plan::NAME,
     packed_open::NAME,
@@ -275,6 +277,7 @@ pub fn run_case(
         increment_validate::NAME => increment_validate::run(&context),
         revision_merge::NAME => revision_merge::run(&context),
         bootstrap_validate::NAME => bootstrap_validate::run(&context),
+        packed_publication_validate::NAME => packed_publication_validate::run(&context),
         packed_append::NAME => packed_append::run(&context),
         content_repack_plan::NAME => content_repack_plan::run(&context),
         packed_open::NAME => packed_open::run(&context),

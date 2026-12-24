@@ -16,6 +16,7 @@ use std::{
 };
 
 use futures::StreamExt;
+use object_store::memory::InMemory;
 use tokio_tungstenite::tungstenite::Message;
 
 use wheat_core::{
@@ -26,9 +27,9 @@ use wheat_protocol::*;
 use wheat_server::registry::Registry;
 use wheat_server::server::{ServerConfig, run_until};
 use wheat_store::{
-    ContentStore, DeltaStep, Durability, ImmutableObjectStore, LocalPublicationStore,
-    LooseObjectStore, ObjectStoreError, RepositoryPublisher, RepositoryReader, RepositoryStore,
-    SeparateRepositoryStore, StoredObject, StructuralDelta, StructuralDeltaLimits,
+    ContentStore, DeltaStep, Durability, ImmutableObjectStore, LocalPublicationStore, NetworkStore,
+    ObjectStoreAdapter, ObjectStoreError, PackedObjectStore, RepositoryPublisher, RepositoryReader,
+    RepositoryStore, SeparateRepositoryStore, StoredObject, StructuralDelta, StructuralDeltaLimits,
 };
 
 use support::{
@@ -45,11 +46,13 @@ const OP: u64 = 1;
 struct Publishing {
     addr: SocketAddr,
     _shutdown: tokio::sync::oneshot::Sender<()>,
-    server_objects: LooseObjectStore,
+    _client_packed: Option<PackedObjectStore>,
+    server_objects: ObjectStoreAdapter,
     server_content: ContentStore,
+    server_heads: LocalPublicationStore,
     /// The server's head before any publish.
     base: (u64, RepositoryEnvelopeId),
-    client_objects: LooseObjectStore,
+    client_objects: ObjectStoreAdapter,
     client_content: ContentStore,
     client_heads: LocalPublicationStore,
     repository: Repository,
@@ -58,22 +61,27 @@ struct Publishing {
     _client_dir: tempfile::TempDir,
 }
 
-/// Stores that skip syncs: the tests write thousands of objects and blobs one at
-/// a time.
-fn scratch_store(dir: &tempfile::TempDir) -> LooseObjectStore {
-    LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred)
+/// In memory: the tests write thousands of objects one at a time, and a loose store
+/// would sync each on its own.
+fn scratch_store() -> ObjectStoreAdapter {
+    ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects")
 }
 
+/// Skips syncs, for the same reason.
 fn scratch_content(dir: &tempfile::TempDir) -> ContentStore {
     ContentStore::with_durability(dir.path().join("content"), Durability::Deferred)
 }
 
 /// The server's store, whose seal fails: it stands for a store that buffers
 /// objects and cannot make them durable.
-struct SealFails(LooseObjectStore);
+struct SealFails(ObjectStoreAdapter);
 
 #[async_trait::async_trait]
 impl ImmutableObjectStore for SealFails {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.0.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.0.put_if_absent(id, bytes).await
     }
@@ -93,12 +101,16 @@ impl ImmutableObjectStore for SealFails {
 
 /// The server's store, counting the writes that reach it.
 struct CountsWrites {
-    store: LooseObjectStore,
+    store: ObjectStoreAdapter,
     writes: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl ImmutableObjectStore for CountsWrites {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.store.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.store.put_if_absent(id, bytes).await
@@ -125,6 +137,7 @@ impl ImmutableObjectStore for CountsWrites {
 /// What the server's store does besides storing.
 enum Served {
     Plain,
+    SharedContent(PackedObjectStore),
     SealFails,
     CountsWrites(Arc<AtomicUsize>),
 }
@@ -136,12 +149,24 @@ impl Publishing {
 
     async fn start_with(served: Served) -> Self {
         let server_dir = tempfile::tempdir().unwrap();
-        let server_objects = scratch_store(&server_dir);
-        let server_content = scratch_content(&server_dir);
+        let server_objects = scratch_store();
+        let server_content = match &served {
+            Served::SharedContent(shared) => shared.content_store(),
+            _ => scratch_content(&server_dir),
+        };
         let server_heads = LocalPublicationStore::new(server_dir.path().join("repository.head"));
         let client_dir = tempfile::tempdir().unwrap();
-        let client_objects = scratch_store(&client_dir);
-        let client_content = scratch_content(&client_dir);
+        let client_objects = scratch_store();
+        let client_packed = match &served {
+            Served::SharedContent(_) => {
+                Some(PackedObjectStore::create(client_dir.path().join("packed")).unwrap())
+            }
+            _ => None,
+        };
+        let client_content = match &client_packed {
+            Some(packed) => packed.content_store(),
+            None => scratch_content(&client_dir),
+        };
         let client_heads = LocalPublicationStore::new(client_dir.path().join("repository.head"));
 
         let readme = b"read me";
@@ -173,6 +198,10 @@ impl Publishing {
                 server_objects.clone(),
                 content,
             )),
+            Served::SharedContent(shared) => Box::new(NetworkStore::new(
+                SeparateRepositoryStore::new(server_objects.clone(), scratch_content(&server_dir)),
+                shared,
+            )),
             Served::SealFails => Box::new(SeparateRepositoryStore::new(
                 SealFails(server_objects.clone()),
                 content,
@@ -185,7 +214,7 @@ impl Publishing {
                 content,
             )),
         };
-        let registry = Registry::single_with_stores(REPO.to_string(), served, server_heads);
+        let registry = Registry::single_with_stores(REPO.to_string(), served, server_heads.clone());
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         let (ready, ready_rx) = tokio::sync::oneshot::channel();
         let any_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -197,8 +226,10 @@ impl Publishing {
         Self {
             addr: ready_rx.await.unwrap(),
             _shutdown: shutdown,
+            _client_packed: client_packed,
             server_objects,
             server_content,
+            server_heads,
             base: (head.generation, head.envelope),
             client_objects,
             client_content,
@@ -213,9 +244,11 @@ impl Publishing {
     /// Adds a change writing `files` on the client and records it under a new
     /// envelope, which is returned.
     async fn propose(&mut self, files: &[(String, Vec<u8>)]) -> RepositoryEnvelopeId {
-        for (_, value) in files {
-            self.client_content.put(value).unwrap();
-        }
+        let values: Vec<_> = files
+            .iter()
+            .map(|(_, value)| wheat_core::VerifiedContent::new(value.as_slice()))
+            .collect();
+        self.client_content.put_many(&values, 1).unwrap();
         let base_view = self.repository.base_view().id;
         let (_, outcome) = self
             .repository
@@ -544,7 +577,11 @@ async fn pushed_objects_and_blobs_the_publish_does_not_need_are_not_stored() {
         publishing.server_objects.get(junk_id).await,
         Err(ObjectStoreError::Missing(_))
     ));
-    assert!(!publishing.server_content.contains(ContentId::of(&stray)));
+    assert!(
+        !publishing
+            .server_content
+            .observed_contains(ContentId::of(&stray))
+    );
 }
 
 #[tokio::test]
@@ -580,7 +617,11 @@ async fn a_pushed_blob_that_does_not_match_its_id_is_refused() {
     assert!(rounds.is_empty(), "{rounds:?}");
     let refusal = expect_refusal(&mut ws).await;
     assert!(refusal.contains("content identity mismatch"), "{refusal}");
-    assert!(!publishing.server_content.contains(ContentId::of(&notes)));
+    assert!(
+        !publishing
+            .server_content
+            .observed_contains(ContentId::of(&notes))
+    );
     publishing.assert_head_unchanged().await;
 }
 
@@ -656,7 +697,10 @@ async fn a_publish_whose_objects_cannot_be_sealed_leaves_the_head_alone() {
 
 #[tokio::test]
 async fn a_publish_larger_than_one_round_leaves_the_server_complete() {
-    let mut publishing = Publishing::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = PackedObjectStore::create(dir.path().join("shared-content")).unwrap();
+    // Production's content store: a loose one would sync each blob on its own.
+    let mut publishing = Publishing::start_with(Served::SharedContent(shared)).await;
     // Thousands of directories: the root tree names them all at once, so one
     // step of the walk finds more missing objects than a round may ask for.
     let proposed = publishing
@@ -751,6 +795,171 @@ async fn content_is_asked_for_only_where_the_head_lacks_it() {
     assert_eq!(asked, [ContentId::of(&notes)]);
 }
 
+const SHARED_BLOB: &[u8] = b"a loose blob in the shared content store";
+
+fn shared_content_store(root: &std::path::Path) -> PackedObjectStore {
+    // The fixture's initial README stays packed; the proposed blob is loose.
+    PackedObjectStore::create_with_loose_threshold(root.join("shared-content"), 16).unwrap()
+}
+
+async fn shared_content_control(preseed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_content_store(dir.path());
+    let mut publishing = Publishing::start_with(Served::SharedContent(shared.clone())).await;
+    let id = ContentId::of(SHARED_BLOB);
+    if preseed {
+        assert_eq!(publishing.server_content.put(SHARED_BLOB).unwrap(), id);
+        assert!(shared.stored_bytes().unwrap().loose_content > 0);
+    } else {
+        assert!(!publishing.server_content.observed_contains(id));
+    }
+    let proposed = publishing
+        .propose(&[("shared.txt".to_owned(), SHARED_BLOB.to_vec())])
+        .await;
+    let mut ws = publishing.request(proposed).await;
+    upload_objects(&mut ws, OP, &publishing.client_objects, Upload::Whole).await;
+    let (result, asked) = upload_content_and_commit(&mut ws, OP, &publishing.client_content).await;
+
+    assert_published(&result, proposed);
+    if preseed {
+        assert!(
+            asked.is_empty(),
+            "settled shared blob was requested: {asked:?}"
+        );
+    } else {
+        assert_eq!(asked, [id]);
+    }
+    assert_eq!(publishing.server_content.get(id).unwrap(), SHARED_BLOB);
+    assert!(shared.stored_bytes().unwrap().loose_content > 0);
+    let (head, receipts) = publishing.server_heads.read_with_receipts().unwrap();
+    assert_eq!(head.envelope, proposed);
+    assert_eq!(head.generation, publishing.base.0 + 1);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0].receipt.as_slice(),
+        result.receipt_id.bytes.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn shared_content_missing_is_requested_before_publication() {
+    shared_content_control(false).await;
+}
+
+#[tokio::test]
+async fn shared_content_settled_is_reused_before_publication() {
+    shared_content_control(true).await;
+}
+
+#[cfg(all(target_os = "macos", feature = "publication-test-faults"))]
+#[tokio::test]
+async fn shared_content_pending_cannot_authorize_publication() {
+    use std::{env, process::Command, time::Duration};
+
+    use wheat_store::ContentStoreError;
+
+    // The existing fault hook reads process-local environment once. Run the
+    // fixture in an isolated child instead of mutating this test runner's env.
+    const CHILD: &str = "WHEAT_TEST_PENDING_SHARED_CONTENT_CHILD";
+    const ENOSPC: i32 = 28; // Darwin errno; not a real disk-full condition.
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "publish_test::shared_content_pending_cannot_authorize_publication",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "WHEAT_PUBLICATION_TEST_FAIL_BARRIER",
+                "store.packed-loose-content.batch",
+            )
+            .env("WHEAT_PUBLICATION_TEST_FAIL_ERRNO", ENOSPC.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "pending shared-content child ({:?}):\n{stdout}\n{stderr}",
+            output.status
+        );
+        return;
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared_content_store(dir.path());
+        let mut publishing = Publishing::start_with(Served::SharedContent(shared.clone())).await;
+        let before = publishing.server_heads.read_with_receipts().unwrap();
+        assert!(before.1.is_empty());
+
+        let id = ContentId::of(SHARED_BLOB);
+        let failure = publishing.server_content.put(SHARED_BLOB);
+        assert!(
+            matches!(&failure, Err(ContentStoreError::Io(error)) if error.raw_os_error() == Some(ENOSPC)),
+            "the owner's post-install barrier must fail: {failure:?}"
+        );
+        // Diagnostic visibility is deliberate. Unsettled bytes still cannot
+        // authorize another publish's upload skip or its head/receipt.
+        assert!(
+            publishing
+                .server_content
+                .existing_ids(&[id])
+                .unwrap()
+                .contains(&id)
+        );
+        assert_eq!(publishing.server_content.get(id).unwrap(), SHARED_BLOB);
+        assert_eq!(shared.stored_bytes().unwrap().loose_content, 0);
+
+        let proposed = publishing
+            .propose(&[("shared.txt".to_owned(), SHARED_BLOB.to_vec())])
+            .await;
+        let mut ws = publishing.request(proposed).await;
+        upload_objects(&mut ws, OP, &publishing.client_objects, Upload::Whole).await;
+        let first = recv_msg(&mut ws).await;
+        let result = match &first {
+            WheatProtocolMessage::PublishResult(result) => result.clone(),
+            WheatProtocolMessage::ContentComplete(complete) => {
+                // On the bad path the server didn't ask for the candidate. Do
+                // not stop at ContentComplete: attempt the commit and observe
+                // whether it actually persisted a head and receipt.
+                assert_eq!(complete.op_id, OP);
+                send_msg(
+                    &mut ws,
+                    &WheatProtocolMessage::PublishCommit(PublishCommitOutput {
+                        message_type: 0x47,
+                        op_id: OP,
+                    }),
+                )
+                .await;
+                loop {
+                    match recv_msg(&mut ws).await {
+                        WheatProtocolMessage::PublishProgress(_) => continue,
+                        WheatProtocolMessage::PublishResult(result) => break result,
+                        other => panic!("expected PublishResult, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected a planning error, not {other:?}"),
+        };
+        let after = publishing.server_heads.read_with_receipts().unwrap();
+        assert_eq!(shared.stored_bytes().unwrap().loose_content, 0);
+        assert!(
+            matches!(first, WheatProtocolMessage::PublishResult(_))
+                && matches!(result.status, PublishResultStatus::PublishStatusError(_))
+                && result.op_id == OP
+                && result.new_generation == before.0.generation
+                && result.new_envelope.bytes == before.0.envelope.as_bytes()
+                && result.receipt_id.bytes == [0; 16]
+                && after == before,
+            "pending shared content must fail during planning without an upload skip, head move, or receipt: first={first:?}, result={result:?}, before={before:?}, after={after:?}"
+        );
+    })
+    .await
+    .expect("pending shared-content publish stalled");
+}
+
 /// Content is staged with the objects and stored only when the publish is accepted.
 #[tokio::test]
 async fn content_of_a_publish_that_is_never_committed_is_not_stored() {
@@ -783,7 +992,11 @@ async fn content_of_a_publish_that_is_never_committed_is_not_stored() {
         WheatProtocolMessage::ContentComplete(_)
     ));
 
-    assert!(!publishing.server_content.contains(ContentId::of(&notes)));
+    assert!(
+        !publishing
+            .server_content
+            .observed_contains(ContentId::of(&notes))
+    );
     publishing.assert_head_unchanged().await;
 }
 

@@ -138,13 +138,11 @@ struct Served {
 async fn serve(naming: Arc<Recording>) -> Served {
     let dir = tempfile::tempdir().unwrap();
     let client_dir = tempfile::tempdir().unwrap();
-    let objects =
-        LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred);
+    let objects = LooseObjectStore::new(dir.path().join("objects"));
     let blobs = Arc::new(Blobs::default());
     let content = ContentStore::over_blobs(Arc::clone(&blobs) as Arc<dyn ContentBlobStore>);
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
-    let client_objects =
-        LooseObjectStore::with_durability(client_dir.path().join("objects"), Durability::Deferred);
+    let client_objects = LooseObjectStore::new(client_dir.path().join("objects"));
     let client =
         ContentStore::with_durability(client_dir.path().join("content"), Durability::Deferred);
     let client_heads = LocalPublicationStore::new(client_dir.path().join("repository.head"));

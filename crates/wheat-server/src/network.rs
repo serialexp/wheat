@@ -139,6 +139,10 @@ impl Deref for Network {
 // and keep the network open meanwhile.
 #[async_trait]
 impl ImmutableObjectStore for Network {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.store.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -496,10 +500,12 @@ mod tests {
     #[test]
     fn a_network_open_already_is_shared_and_closed_with_its_last_user() {
         let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("storage");
+        drop(PackedObjectStore::create(&storage).unwrap());
         let networks = OpenNetworks::default();
         let opens = Cell::new(0);
 
-        let first = networks.open(&1, opener(directory.path(), &opens)).unwrap();
+        let first = networks.open(&1, opener(&storage, &opens)).unwrap();
         let second = networks
             .open(&1, || -> Result<_, ObjectStoreError> {
                 panic!("the open network is shared")
@@ -513,9 +519,9 @@ mod tests {
         drop(second);
         assert!(networks.is_empty(), "the closed network is forgotten");
         // Closed means the store's lock is released.
-        drop(PackedObjectStore::open(directory.path()).unwrap());
+        drop(PackedObjectStore::open(&storage).unwrap());
 
-        let again = networks.open(&1, opener(directory.path(), &opens)).unwrap();
+        let again = networks.open(&1, opener(&storage, &opens)).unwrap();
         assert_eq!(opens.get(), 2);
         drop(again);
     }
@@ -584,6 +590,7 @@ mod tests {
     #[test]
     fn a_network_reopened_while_closing_waits_for_its_store_to_close() {
         let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("storage");
         let networks = OpenNetworks::default();
         let open = Arc::new(AtomicUsize::new(0));
         let (dropping_tx, dropping) = std::sync::mpsc::sync_channel(1);
@@ -592,7 +599,7 @@ mod tests {
             .open(&1, || {
                 open.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, ObjectStoreError>(Box::new(SlowToClose {
-                    inner: PackedObjectStore::open(directory.path())?,
+                    inner: PackedObjectStore::create(&storage)?,
                     open: Arc::clone(&open),
                     dropping: dropping_tx,
                     close: Mutex::new(close_rx),
@@ -606,12 +613,11 @@ mod tests {
         let reopening = std::thread::spawn({
             let networks = networks.clone();
             let open = Arc::clone(&open);
-            let directory = directory.path().to_path_buf();
             move || {
                 networks
                     .open(&1, || {
                         assert_eq!(open.load(Ordering::SeqCst), 0, "the old store is open");
-                        PackedObjectStore::open(directory)
+                        PackedObjectStore::open(storage)
                             .map(|store| Box::new(store) as Box<dyn RepositoryStore>)
                     })
                     .unwrap()

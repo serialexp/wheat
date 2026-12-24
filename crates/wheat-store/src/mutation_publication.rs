@@ -76,17 +76,20 @@ pub(crate) async fn labels_after<O: ImmutableObjectStore>(
     Ok(manifest.id())
 }
 
-/// A sealed repository-head transition whose envelope has already been persisted.
-///
-/// Values can only be produced by [`prepare_mutation_publication`]. Keeping the transition sealed
-/// prevents callers from finalizing an arbitrary head without first writing its envelope.
-pub struct PreparedMutationPublication {
+/// A prepared transition, not yet publication authority. Its envelope may
+/// still be buffered. Finalization must admit its structure and added content
+/// from the destination before changing the head.
+pub struct PreparedMutationPublication<'a, P> {
+    objects: &'a dyn ImmutableObjectStore,
+    content: &'a ContentStore,
+    publications: &'a P,
+    mutation: PreparedRepositoryMutation,
     expected: RepositoryHead,
     proposed: RepositoryHead,
     _sealed: (),
 }
 
-impl PreparedMutationPublication {
+impl<P> PreparedMutationPublication<'_, P> {
     /// The head against which this publication was prepared.
     #[must_use]
     pub fn expected(&self) -> RepositoryHead {
@@ -103,40 +106,34 @@ impl PreparedMutationPublication {
 /// Persist the final envelope for a prepared mutation without advancing the repository head.
 ///
 /// `objects` may be a buffering store. The caller is responsible for making its writes durable
-/// before passing the returned value to [`finalize_mutation_publication`]. The current head is
-/// checked before the old envelope is read, matching the stale-error behavior of ordinary
-/// mutation publication.
-pub async fn prepare_mutation_publication<O: ImmutableObjectStore, P: PublicationStore>(
-    objects: &O,
-    content: &ContentStore,
-    publications: &P,
-    expected: RepositoryHead,
+/// before passing the returned value to [`finalize_mutation_publication`]. The publication
+/// replaces the head the mutation was built on and no other: the mutation's state is derived
+/// from that head's, so over a later one it would drop what the later head added. The current
+/// head is checked before the old envelope is read, matching the stale-error behavior of
+/// ordinary mutation publication.
+pub async fn prepare_mutation_publication<'a, O: ImmutableObjectStore, P: PublicationStore>(
+    objects: &'a O,
+    content: &'a ContentStore,
+    publications: &'a P,
     mutation: PreparedRepositoryMutation,
-) -> Result<PreparedMutationPublication, RepositoryMutationError> {
-    prepare_mutation_publication_moving_label(
-        objects,
-        content,
-        publications,
-        expected,
-        mutation,
-        None,
-    )
-    .await
+) -> Result<PreparedMutationPublication<'a, P>, RepositoryMutationError> {
+    prepare_mutation_publication_moving_label(objects, content, publications, mutation, None).await
 }
 
 /// [`prepare_mutation_publication`], moving `label_move`'s label in the same envelope.
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn prepare_mutation_publication_moving_label<
+    'a,
     O: ImmutableObjectStore,
     P: PublicationStore,
 >(
-    objects: &O,
-    content: &ContentStore,
-    publications: &P,
-    expected: RepositoryHead,
+    objects: &'a O,
+    content: &'a ContentStore,
+    publications: &'a P,
     mutation: PreparedRepositoryMutation,
     label_move: Option<&LabelMove>,
-) -> Result<PreparedMutationPublication, RepositoryMutationError> {
+) -> Result<PreparedMutationPublication<'a, P>, RepositoryMutationError> {
+    let expected = mutation.expected();
     let actual = publications
         .read()
         .map_err(RepositoryPublicationError::from)?;
@@ -154,27 +151,40 @@ pub async fn prepare_mutation_publication_moving_label<
     objects
         .put_if_absent(envelope.id().into(), &envelope.canonical_bytes())
         .await?;
+    mutation.require_durable_content(content)?;
     let proposed = expected
         .next(envelope.id())
         .map_err(RepositoryPublicationError::from)?;
 
     Ok(PreparedMutationPublication {
+        objects,
+        content,
+        publications,
+        mutation,
         expected,
         proposed,
         _sealed: (),
     })
 }
 
-/// Atomically install a previously prepared mutation envelope.
+/// Admit a prepared mutation and atomically install it at the destination selected at preparation.
 ///
 /// This compare-and-advance is the authoritative concurrency check. On failure the publication is
 /// left unchanged; immutable objects prepared by the losing writer may safely remain stored.
 #[tracing::instrument(level = "debug", skip_all)]
-pub fn finalize_mutation_publication<P: PublicationStore>(
-    publications: &P,
-    prepared: PreparedMutationPublication,
+pub async fn finalize_mutation_publication<P: PublicationStore>(
+    prepared: PreparedMutationPublication<'_, P>,
 ) -> Result<RepositoryHead, RepositoryMutationError> {
-    match publications.compare_and_advance(prepared.expected, prepared.proposed) {
+    crate::structural_admission::AdmittedObjects::new(&prepared.objects)?
+        .require_transition(prepared.expected.envelope, prepared.proposed.envelope)
+        .await?;
+    prepared
+        .mutation
+        .require_durable_content(prepared.content)?;
+    match prepared
+        .publications
+        .compare_and_advance(prepared.expected, prepared.proposed)
+    {
         Ok(()) => Ok(prepared.proposed),
         Err(PublicationError::Stale { expected, actual }) => {
             Err(RepositoryMutationError::Stale { expected, actual })

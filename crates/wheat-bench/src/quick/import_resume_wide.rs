@@ -35,7 +35,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     build_git_history(&git, files)?;
     recorder.wall("git_fixture", started.elapsed().as_secs_f64());
 
-    let scratch = Scratch::open(&context.scratch.join("wheat"))?;
+    let scratch = Scratch::create(&context.scratch.join("wheat"))?;
     let journal = context.scratch.join("import.sqlite");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

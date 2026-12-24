@@ -20,7 +20,8 @@ use wheat_core::{
     text_capture::{CaptureKind, LineEndings, StreamingCapture},
 };
 use wheat_store::{
-    CheckedReader, ContentStore, ContentStoreError, ContentWriteBatch, StreamExpectation,
+    CheckedReader, CommitContentSource, ContentStore, ContentStoreError, ContentWriteBatch,
+    StreamExpectation,
 };
 
 use super::{
@@ -150,7 +151,7 @@ pub(crate) fn tree_edits(
     git: &gix::Repository,
     commit: &gix::Commit<'_>,
     commit_oid: &[u8],
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     journal: Option<&ImportJournal>,
     settings: &ImportSettings<'_>,
     parent_values: Option<&ParentValues>,
@@ -168,10 +169,12 @@ pub(crate) fn tree_edits(
         })
         .transpose()?;
 
+    let content = source.store();
     let mut diff = TreeDiff {
         git,
         commit: commit.id,
         store: content,
+        source,
         journal,
         settings,
         batch: ContentWriteBatch::new(content),
@@ -219,6 +222,7 @@ struct TreeDiff<'a> {
     git: &'a gix::Repository,
     commit: gix::ObjectId,
     store: &'a ContentStore,
+    source: CommitContentSource<'a>,
     journal: Option<&'a ImportJournal>,
     settings: &'a ImportSettings<'a>,
     batch: ContentWriteBatch<'a>,
@@ -458,8 +462,8 @@ impl TreeDiff<'_> {
         if !kept_literally
             && pointer.extensions.is_empty()
             && self.settings.lfs.is_some()
-            && self.store.contains(inherited.content)
             && let Some(journal) = self.journal
+            && self.source.is_available(inherited.content)?
             && journal.lfs_object(&pointer.oid, pointer.size)?.is_none()
         {
             journal.record_lfs_object(
@@ -621,7 +625,7 @@ impl TreeDiff<'_> {
             None => None,
         };
         let decision = match recorded {
-            Some(LfsDecision::Expanded(content)) if self.store.contains(content) => {
+            Some(LfsDecision::Expanded(content)) if self.source.is_available(content)? => {
                 LfsDecision::Expanded(content)
             }
             Some(LfsDecision::Missing) => LfsDecision::Missing,
@@ -808,7 +812,7 @@ impl TreeDiff<'_> {
         if before
             && let Some(journal) = self.journal
             && let Some(content) = journal.blob_content(oid.as_bytes(), symlink)?
-            && self.store.contains(content)
+            && self.source.is_available(content)?
         {
             return Ok(FileValue { content, kind });
         }
@@ -838,7 +842,7 @@ impl TreeDiff<'_> {
             )
         };
 
-        if !self.store.contains(content) {
+        if !self.source.is_available(content)? {
             // Its stored length is known, so past the threshold it is cut into chunks
             // from the first byte rather than buffered up to the threshold.
             let mut writer = self.store.writer_for_length(stored_length);

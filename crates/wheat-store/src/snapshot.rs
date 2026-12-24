@@ -15,7 +15,7 @@ use wheat_core::{
 
 use crate::{
     ContentStore, ContentStoreError, ImmutableObjectStore, ObjectStoreError, PublicationError,
-    PublicationStore, RepositoryHead, RepositoryPublicationError, RepositoryReader, StoredObject,
+    PublicationStore, RepositoryHead, RepositoryPublicationError, StoredObject,
     content_manifest::{ManifestChunks, StoredBlob},
     object_graph::{self, MalformedRadix, Reference},
 };
@@ -1075,11 +1075,13 @@ pub async fn restore_snapshot_from<
     }
     let stores = Stores { objects, content };
     copy_payload(source, &manifest, &stores, limits).await?;
-    let reader = RepositoryReader::new(objects, content);
-    reader.validate_envelope(manifest.envelope).await?;
+    objects.seal().await?;
+    let publisher = crate::RepositoryPublisher::new(objects, content, publications);
+    let head = publisher
+        .prepare_initial_head(manifest.head, |_| {})
+        .await?;
     check_exact_closure(objects, content, &manifest, limits).await?;
-    publications.initialize(manifest.head)?;
-    Ok(manifest.head)
+    Ok(head.initialize()?)
 }
 
 /// Stages the snapshot `source` holds, whose manifest is `manifest` (from
@@ -1295,7 +1297,7 @@ async fn exact_closure_inventory<O: ImmutableObjectStore>(
             break;
         }
         for &id in &ids {
-            let length = content.logical_length(id)?;
+            let length = content.observe().logical_length(id)?;
             if !crate::content_store::is_chunked_length(length) {
                 let bytes = usize::try_from(length)
                     .map_err(|_| SnapshotError::LimitExceeded("item bytes"))?;

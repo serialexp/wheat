@@ -15,6 +15,9 @@ wheat-bench/src/corpus/fixture.rs	directory_size	metadata.is_file()
 wheat-bench/src/corpus/mod.rs	<module>	symlink
 # Canonicalize the explicitly selected Git corpus source as a read-only discovery operation.
 wheat-bench/src/corpus/mod.rs	run	fs::canonicalize(source)
+# Allocate the benchmark's own run directory under the selected scratch root and one synthetic file in its generated fixture workspace.
+wheat-bench/src/corpus/mod.rs	run	tempfile::Builder::new() .prefix("wheat-gothab-profile-") .tempdir_in(scratch_root)
+wheat-bench/src/corpus/mod.rs	create_descendant_file	tempfile::Builder::new() .prefix("wheat-profile-added-") .tempfile_in(workspace)
 # Read preimages and edit/restore selected regular/executable files and fixed synthetic paths in the benchmark-created working fixture, not the selected source corpus; assumes a trusted developer-selected corpus and cooperative fixture control.
 wheat-bench/src/corpus/mod.rs	run	fs::read(&readme)
 wheat-bench/src/corpus/mod.rs	run	fs::read(&regular)
@@ -53,6 +56,10 @@ wheat-bench/src/lib.rs	publish	fs::write(&destination.report, report.canonical_j
 # Benchmark launcher exchanges timing/exit information through its per-operation report file.
 wheat-bench/src/measure.rs	time	std::fs::write(report, serde_json::to_vec(&launched)?)
 wheat-bench/src/measure.rs	run_capturing	std::fs::read(report.path())
+# Private scratch report and stdout/stderr captures for one measured subprocess. The two anonymous captures are separate files.
+wheat-bench/src/measure.rs	run_capturing	tempfile::NamedTempFile::new_in(scratch)
+wheat-bench/src/measure.rs	run_capturing	tempfile::tempfile_in(scratch)
+wheat-bench/src/measure.rs	run_capturing	tempfile::tempfile_in(scratch)
 # Measure or reset this process’s Linux peak RSS using fixed procfs paths.
 wheat-bench/src/measure.rs	high_water_mark_bytes	std::fs::read_to_string("/proc/self/status")
 wheat-bench/src/measure.rs	reset_high_water_mark	std::fs::write("/proc/self/clear_refs", "5")
@@ -74,6 +81,8 @@ wheat-bench/src/quick/conflicts.rs	measure_conflicts	fs::remove_file(&index_file
 wheat-bench/src/quick/content_gc.rs	measure	fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
 wheat-bench/src/quick/content_gc.rs	measure	fs::remove_dir_all(root)
+# Private scratch directory for this benchmark's synthetic large-blob fixture.
+wheat-bench/src/quick/content_large_blob.rs	run	tempfile::tempdir_in(&context.scratch)
 # Measure on-disk content storage in a fixture created and controlled by this benchmark.
 wheat-bench/src/quick/content_large_blob.rs	directory_bytes	std::fs::read_dir(&directory)
 # Inspect the enumerated entry’s file type, not a Path query.
@@ -87,9 +96,13 @@ wheat-bench/src/quick/fetch_incremental.rs	History::revise	std::fs::write(self.w
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
 wheat-bench/src/quick/git_pull_incremental.rs	run	fs::create_dir_all(&side_context.scratch)
 wheat-bench/src/quick/git_pull_incremental.rs	pull_side	fs::create_dir_all(&source)
+# Private scratch directory for the synthetic receipt store.
+wheat-bench/src/quick/head_receipts.rs	run	tempfile::tempdir_in(&context.scratch)
 # Measure generated receipt size inside the benchmark’s private fixture store.
 wheat-bench/src/quick/head_receipts.rs	run	std::fs::metadata(&path)
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/history.rs	Scratch::create	std::fs::create_dir_all(root)
+wheat-bench/src/quick/history.rs	Scratch::open	std::fs::create_dir_all(root)
 wheat-bench/src/quick/import_finalize.rs	run	fs::create_dir_all(&git_root)
 # Build or serve LFS test objects inside the benchmark-owned payload directory; names are generated object IDs or staging names.
 wheat-bench/src/quick/import_lfs.rs	LfsStore::new	fs::create_dir_all(&root)
@@ -141,10 +154,17 @@ wheat-bench/src/submodule_stage_fixture.rs	write_fixture	File::create_new(path)
 wheat-bench/src/quick/mirror.rs	measure	std::fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
 wheat-bench/src/quick/mirror.rs	measure	std::fs::remove_dir_all(root)
+# Private scratch directory for a quick benchmark run under the operator-selected scratch root.
+wheat-bench/src/quick/mod.rs	run_case	tempfile::Builder::new() .prefix(&format!("wheat-bench-{name}-")) .tempdir_in(scratch_root)
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
 wheat-bench/src/quick/network_import.rs	measure_import	std::fs::create_dir(target.root())
+# Private scratch directories for the synthetic network publication and packed-store benchmarks.
+wheat-bench/src/quick/network_publish.rs	run	tempfile::tempdir_in(&context.scratch)
+wheat-bench/src/quick/packed_append.rs	run	tempfile::tempdir_in(&context.scratch)
+wheat-bench/src/packed_publication_fixture.rs	run	tempfile::tempdir_in(root)
+wheat-bench/src/quick/packed_open.rs	run	tempfile::tempdir_in(&context.scratch)
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
-wheat-bench/src/quick/packed_append.rs	run	std::fs::metadata(root.path().join("packed/active.segment"))
+wheat-bench/src/quick/packed_append.rs	run	std::fs::metadata(storage.join("packed/active.segment"))
 # Inspect packed payload layout or size in the benchmark-created store.
 wheat-bench/src/quick/packed_open.rs	run	std::fs::read_dir(storage.join("content-generations"))
 # Inspect the enumerated entry’s file type, not a Path query.
@@ -170,6 +190,7 @@ wheat-bench/src/quick/publish_contention.rs	Level::run	std::fs::create_dir_all(&
 wheat-bench/src/quick/remote_latency.rs	run	fs::create_dir_all(parent)
 wheat-bench/src/quick/remote_latency.rs	run	fs::write(&path, format!("small file {index}\n").repeat(4))
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
+wheat-bench/src/quick/repository_copy.rs	measure_size	std::fs::create_dir_all(source.root())
 wheat-bench/src/quick/revision_merge.rs	Change::create	fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
 wheat-bench/src/quick/server_restore.rs	measure	std::fs::remove_dir_all(root)
@@ -177,8 +198,6 @@ wheat-bench/src/quick/server_restore.rs	measure	std::fs::remove_dir_all(root)
 wheat-bench/src/quick/server_stage.rs	measure	std::fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
 wheat-bench/src/quick/server_stage.rs	measure	std::fs::remove_dir_all(root)
-# Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
-wheat-bench/src/quick/snapshot_export.rs	measure_size	std::fs::remove_dir_all(root.join("source").join("content"))
 # Create, populate or inspect this benchmark’s synthetic scratch repository, workspace or payload; only the tool and its cooperating fixtures control these paths.
 wheat-bench/src/quick/state_scan.rs	measure	fs::create_dir_all(root)
 # Benchmark-controlled fixture teardown or deliberate fixture state removal; assumes no independent writers or path replacement.
@@ -442,8 +461,8 @@ wheat-desktop/src/app.rs	App::activate	self.workspace.restore(&mut self.pending)
 # Dispatch a desktop restore action, not a filesystem API.
 wheat-desktop/src/workspace_screen.rs	WorkspaceScreen::draw_capture	self.restore(pending)
 # Probe the selected bare projection root before opening it; provision its parent before initializing a missing projection. Neither operation is a workspace-relative traversal or an identity check.
-# SQLite VFS pathname handoff with NOFOLLOW and held-parent checks of the journal and exact sidecars. Later VFS calls require a cooperative namespace.
-wheat-git/src/journal.rs	connect	Connection::open_with_flags(parent.join(name), flags)
+# Stock SQLite VFS pathname handoff with NOFOLLOW and, on Linux/macOS, held-parent checks of the journal and exact sidecars. Later VFS calls require a cooperative namespace.
+wheat-git/src/journal/connection.rs	open_stock	Connection::open_with_flags(parent.join(name), flags)
 # Read-only bare projection layout checks. These pathname probes do not pin the directory; the POSIX subprocess handoff uses the independently held projection.
 wheat-git/src/push.rs	validate_projection	path.is_dir()
 wheat-git/src/push.rs	validate_projection	path.join("HEAD").is_file()
@@ -465,15 +484,84 @@ wheat-server/src/main.rs	main	exchange_dir.is_dir()
 wheat-server/src/main.rs	main	repos_dir.is_dir()
 # Dispatch to the network repository opener using a repository name; storage owns path handling.
 wheat-server/src/registry.rs	Registry::get	opener.open(name)
-# SQLite VFS: operator-selected content GC mark database; opening the DB is not packed generation selection.
-wheat-store/src/content_gc.rs	ContentMarks::create	path.exists()
-wheat-store/src/content_gc.rs	ContentMarks::create	Connection::open(path)
-wheat-store/src/content_gc.rs	ContentMarks::open_finished	path.is_file()
-wheat-store/src/content_gc.rs	ContentMarks::open_finished	Connection::open(path)
-wheat-store/src/content_gc.rs	ContentMarks::seal	std::fs::File::open(&self.path)
+# SQLite VFS: open the caller-selected mark database after held parent, sidecar and descriptor checks.
+wheat-store/src/content_gc.rs	MarkFile::connect	Connection::open_with_flags(parent.join(name), flags)
 # Descriptor: size the already-open content envelope, not its pathname.
 wheat-store/src/content_store.rs	read_envelope	file.metadata()
-wheat-store/src/content_store.rs	ContentStore::read_local_logical_length	file.metadata()
+wheat-store/src/content_store.rs	read_loose_header	file.metadata()
+# Descriptor: open only the fixed OS root or working directory, then walk normal components from that handle without following symlinks.
+wheat-store/src/directory_fs.rs	platform::Directory::open_path	fs::open(base, DIR_FLAGS, Mode::empty())
+# Descriptor: open or provision a single validated child or leaf under the held parent; no-follow opens and regular-file checks apply to file leaves.
+wheat-store/src/directory_fs.rs	platform::open_file	fs::openat( parent, component(name)?, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::from_raw_mode(0o600), )
+wheat-store/src/directory_fs.rs	platform::open_file	file.metadata()?.is_file()
+wheat-store/src/directory_fs.rs	platform::open_file	file.metadata()
+wheat-store/src/directory_fs.rs	platform::Directory::child	fs::openat(&self.0, component(name)?, DIR_FLAGS, Mode::empty())
+wheat-store/src/directory_fs.rs	platform::Directory::mkdir	fs::mkdirat( &self.0, component(name)?, Mode::from_raw_mode(0o777), )
+wheat-store/src/directory_fs.rs	platform::Directory::open_private_file	file.metadata()
+# Descriptor: no-follow metadata of a validated child name relative to the held directory, or identity from held directory descriptors.
+wheat-store/src/directory_fs.rs	platform::Directory::private_file_len	fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::device	fs::fstat(&self.0)
+wheat-store/src/directory_fs.rs	platform::Directory::verify_path	fs::fstat(&self.0)
+wheat-store/src/directory_fs.rs	platform::Directory::verify_path	fs::fstat(&current.0)
+wheat-store/src/directory_fs.rs	platform::Directory::has_file	fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::regular_file_len	fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::contains	fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::matches	fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::matches	fs::fstat(&child.0)
+# Descriptor: enumerate or walk single names returned by the held directory stream; inspect without following links, descend via no-follow opens and check held descriptor devices.
+wheat-store/src/directory_fs.rs	platform::Directory::names	fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::walk_checkout	fs::fstat(&self.0)
+wheat-store/src/directory_fs.rs	platform::Directory::walk_entries_on_volume::walk_stream	fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::Directory::walk_entries_on_volume::walk_stream	fs::openat(parent, name, DIR_FLAGS, Mode::empty())
+wheat-store/src/directory_fs.rs	platform::check_volume	fs::fstat(fd)
+wheat-store/src/directory_fs.rs	platform::WalkEntry::sync	fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	platform::WalkEntry::file_len	fs::statat(parent, *name, AtFlags::SYMLINK_NOFOLLOW)
+# Descriptor: mutate validated or enumerated single names under held parents; install uses no-replace, replacement is explicit, and removal does not follow the leaf.
+wheat-store/src/directory_fs.rs	platform::Directory::replace	fs::renameat( &self.0, component(from)?, &self.0, component(to)?, )
+wheat-store/src/directory_fs.rs	platform::Directory::install	fs::renameat_with( &self.0, component(from)?, &destination.0, component(to)?, RenameFlags::NOREPLACE, )
+wheat-store/src/directory_fs.rs	platform::Directory::unlink	fs::unlinkat(&self.0, component(name)?, AtFlags::empty())
+wheat-store/src/directory_fs.rs	platform::WalkEntry::remove_file	fs::unlinkat(parent, *name, AtFlags::empty())
+wheat-store/src/directory_fs.rs	platform::Directory::remove_child_inner	fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
+wheat-store/src/directory_fs.rs	platform::Directory::remove_child_inner	fs::unlinkat(parent, name, AtFlags::empty())
+wheat-store/src/directory_fs.rs	platform::Directory::rmdir	fs::unlinkat(&self.0, component(name)?, AtFlags::REMOVEDIR)
+# Descriptor: ascend only through the literal parent of a held directory; compare held identities to stop at the filesystem root.
+wheat-store/src/directory_fs.rs	platform::Directory::visit_ancestors	fs::openat(&current, "..", DIR_FLAGS, Mode::empty())
+wheat-store/src/directory_fs.rs	platform::Directory::visit_ancestors	fs::fstat(&current)
+wheat-store/src/directory_fs.rs	platform::Directory::visit_ancestors	fs::fstat(&parent)
+# Descriptor: verify a mark database name without following the leaf or opening a new SQLite descriptor, and compare already-open segment descriptors after reopen.
+wheat-store/src/directory_fs.rs	PrivateDirectory::verify_private_file	fs::statat(self.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)
+wheat-store/src/directory_fs.rs	PrivateDirectory::verify_private_file	fs::fstat(witness)
+wheat-store/src/directory_fs.rs	PrivateDirectory::reopen_writer	expected.metadata()
+wheat-store/src/directory_fs.rs	PrivateDirectory::reopen_writer	file.metadata()
+# Descriptor: check a single validated leaf against its retained descriptor before unlinking it by name.
+wheat-store/src/directory_fs.rs	PrivateDirectory::unlink_open_file	rustix::fs::statat(&self.directory.0, name, AtFlags::SYMLINK_NOFOLLOW)
+# Platform fallback: targets without the held backend provision or inspect directories by name in the cooperatively controlled store namespace.
+wheat-store/src/directory_fs.rs	PrivateDirectory::open	std::fs::create_dir_all(path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::ensure_child	std::fs::create_dir(&path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::ensure_child	path.is_dir()
+wheat-store/src/directory_fs.rs	PrivateDirectory::open_child	std::fs::symlink_metadata(&path)?.is_dir()
+wheat-store/src/directory_fs.rs	PrivateDirectory::open_child	std::fs::symlink_metadata(&path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::provision_child	std::fs::create_dir_all(&path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::names	std::fs::read_dir(&self.path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::names	kind.is_dir()
+wheat-store/src/directory_fs.rs	PrivateDirectory::names	kind.is_file()
+wheat-store/src/directory_fs.rs	PrivateDirectory::create_directory	std::fs::create_dir(&path)
+# Platform fallback: non-Linux/macOS file opens and leaf inspection under the stored private-directory pathname, not held-descriptor enforcement.
+wheat-store/src/directory_fs.rs	PrivateDirectory::read_file	File::open(self.path.join(name))
+wheat-store/src/directory_fs.rs	PrivateDirectory::write_file	std::fs::OpenOptions::new() .read(true) .write(true) .create(create) .truncate(false) .open(self.path.join(name))
+wheat-store/src/directory_fs.rs	PrivateDirectory::write_file	std::fs::OpenOptions::new() .read(true) .write(true) .create(create)
+wheat-store/src/directory_fs.rs	PrivateDirectory::create_file	File::create_new(self.path.join(name))
+wheat-store/src/directory_fs.rs	PrivateDirectory::create_read_write	std::fs::OpenOptions::new() .read(true) .write(true) .create_new(true) .open(self.path.join(name))
+wheat-store/src/directory_fs.rs	PrivateDirectory::regular_file_len	std::fs::symlink_metadata(self.path.join(name))
+wheat-store/src/directory_fs.rs	PrivateDirectory::regular_file_len	metadata.is_file()
+# Platform fallback: publish, replace, or retire names in the cooperatively controlled portable store/stage namespace; these path operations do not authenticate parent identity.
+wheat-store/src/directory_fs.rs	PrivateDirectory::install_directory	std::fs::rename(self.path.join(from), self.path.join(to))
+wheat-store/src/directory_fs.rs	PrivateDirectory::remove_directory	std::fs::remove_dir_all(&stage.path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::remove_empty_directory	std::fs::remove_dir(&child.path)
+wheat-store/src/directory_fs.rs	PrivateDirectory::install_into	std::fs::hard_link(&from, destination.path.join(to))
+wheat-store/src/directory_fs.rs	PrivateDirectory::install_into	std::fs::remove_file(from)
+wheat-store/src/directory_fs.rs	PrivateDirectory::replace	std::fs::rename(self.path.join(from), self.path.join(to))
+wheat-store/src/directory_fs.rs	PrivateDirectory::unlink	std::fs::remove_file(self.path.join(name))
 # SQLite VFS: the three rebuildable indexes require a pathname after exact entry and parent checks.
 wheat-store/src/disposable_index.rs	open	Connection::open_with_flags(parent.join(name), flags)
 # Platform fallback: syncing the directory via pathname on targets without the held Linux/macOS implementation.
@@ -483,15 +571,11 @@ wheat-store/src/lib.rs	packed_segment_reader::read_loose_envelope	File::open(pat
 # Descriptor: size the already-open envelope, not its pathname.
 wheat-store/src/lib.rs	packed_segment_reader::read_loose_envelope	file.metadata()
 wheat-store/src/loose.rs	LooseObjectStore::decode_file	file.metadata()
-# Standalone read: existence check on the caller-selected quiesced network before export.
-wheat-store/src/network_bundle.rs	RepositoriesDirectory::export_network	directory.root().is_dir()
 # Standalone read: inspect caller-selected bundle data; import independently uses held descriptors.
 wheat-store/src/network_bundle.rs	read_bundle_manifest	fs::read(bundle.join(MANIFEST))
 wheat-store/src/network_bundle.rs	read_bundle_content_chunk	fs::read(&path)
 # Descriptor: metadata on the already-open no-follow bundle record.
 wheat-store/src/network_bundle.rs	read_bundle_record	file.metadata()
-# Standalone read: hash a payload from the caller-selected quiesced source during export.
-wheat-store/src/network_bundle.rs	copy_hashed	File::open(source)
 # Descriptor: metadata on the already-open no-follow structure file.
 wheat-store/src/network_import.rs	copy_incoming	opened.metadata()
 # Descriptor: metadata on the active segment's opened file.
@@ -503,28 +587,34 @@ wheat-store/src/packed/active.rs	ActiveSegment::open_read_only	file.metadata()
 # Private scratch: SQLite opens an operation-private tempfile outside the source bundle.
 wheat-store/src/packed/bundle_source.rs	Scratch::new	Connection::open(file.path())
 # Descriptor: metadata on already-open readers or no-follow files.
-wheat-store/src/packed/bundle_source.rs	BundleSource::index	reader.metadata()
+wheat-store/src/packed/bundle_source.rs	BundleSource::index_with_handle_limit	reader.metadata()
 wheat-store/src/packed/bundle_source.rs	BundleSource::loose_header	file.metadata()
 wheat-store/src/packed/bundle_source.rs	open_segment	file.metadata()
 wheat-store/src/packed/bundle_source.rs	read_small	file.metadata()
-wheat-store/src/packed/catalog.rs	PackedCatalog::lookup_authority	file.metadata()
+wheat-store/src/packed/catalog.rs	PackedCatalog::hold_cold_sealed	file.metadata()
 wheat-store/src/packed/catalog.rs	PackedCatalog::seal_active	reader.metadata()
 wheat-store/src/packed/catalog.rs	PackedCatalog::load_sealed_readers	file.metadata()
 # Platform fallback: targets without the held Linux/macOS backend check the SQLite locator by pathname.
-wheat-store/src/packed/catalog.rs	validate_index_files	parent.join(LOCATOR_FILE).exists()
-# SQLite VFS: stock SQLite requires a pathname; Linux/macOS guard with catalog lock, held-directory identity checks, and SQLITE_OPEN_NOFOLLOW under cooperative directory control.
-wheat-store/src/packed/catalog.rs	connect_index	Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)
+wheat-store/src/packed/catalog_locator.rs	validate_index_files	parent.join(LOCATOR_FILE).exists()
+# SQLite VFS: the stock locator connection hands SQLite a pathname; on Linux/macOS a catalog lock, held-parent/exact-leaf checks and NOFOLLOW protect the cooperative namespace. The Darwin checked connection uses the distinct strict VFS handoff below.
+wheat-store/src/packed/catalog_locator.rs	connect_stock	Connection::open_with_flags(parent.join(LOCATOR_FILE), flags)
+# Private scratch: uninstalled segment builder for remote scratch and fixtures; the local catalog uses held-directory reservation instead.
+wheat-store/src/packed/segment.rs	SegmentBuilder::new	NamedTempFile::new_in(directory)
 # Descriptor: metadata on already-open files or authenticated readers.
 wheat-store/src/packed/catalog.rs	rollback_repack_segments	reader.metadata()
 wheat-store/src/packed/collect.rs	build_collection	file.metadata()
-wheat-store/src/packed/generation_reader.rs	GenerationReader::shard	pack.metadata()
+wheat-store/src/packed/generation_reader.rs	OpenShard::load	pack.metadata()
 wheat-store/src/packed/segment.rs	SegmentReader::open	file.metadata()
 wheat-store/src/packed/segment.rs	claimed_object_count	file.metadata()
 wheat-store/src/packed/store.rs	SelectedContentGeneration::stamps	file.metadata()
 wheat-store/src/packed/store.rs	SelectedContentGeneration::validate	file.metadata()
 # Descriptor: inspect the held regular witness and directories, never their paths.
-wheat-store/src/publication_barrier.rs	PublicationBarrier::new	witness.metadata()
-wheat-store/src/publication_barrier.rs	PublicationBarrier::new	metadata.is_file()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::from_witness	witness.file().metadata()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::from_witness	metadata.is_file()
+# Descriptor: check that the already-open file is regular and on the barrier's device before syncing it.
+wheat-store/src/publication_barrier.rs	PublicationBarrier::sync_regular_file	file.metadata()
+wheat-store/src/publication_barrier.rs	PublicationBarrier::sync_regular_file	metadata.is_file()
+# Descriptor: verify the held directory, not its path.
 wheat-store/src/publication_barrier.rs	PublicationBarrier::inspect_directory	directory.metadata()
 wheat-store/src/publication_barrier.rs	PublicationBarrier::inspect_directory	metadata.is_dir()
 # Private scratch: create-new diagnostic file only in the test fixture's selected trace directory.
@@ -545,11 +635,6 @@ wheat-store/src/repository_directory.rs	RepositoryDirectory::files	fs::read_dir(
 # Descriptor: the type of an enumerated DirEntry, not a Path method.
 wheat-store/src/repository_directory.rs	RepositoryDirectory::files	file_type.is_dir()
 wheat-store/src/repository_directory.rs	RepositoryDirectory::files	file_type.is_file()
-# Private scratch: create parent and leaf payloads inside the unpublished destination stage.
-wheat-store/src/repository_directory.rs	copy_files	fs::create_dir_all(parent)
-wheat-store/src/repository_directory.rs	copy_files	File::create_new(&target)
-# Standalone read: copy a payload from the caller-selected quiesced source into the private stage.
-wheat-store/src/repository_directory.rs	copy_files	File::open(source.join(&file.path))
 # Standalone read: record size of a file in the caller-selected copy source listing, via DirEntry.
 wheat-store/src/repository_directory.rs	RepositoryFile::new	entry.metadata()
 # Descriptor: already-open marker and name lock; do not resolve a path.
@@ -558,7 +643,28 @@ wheat-store/src/repository_directory.rs	NameLock::identity	self.file.metadata()
 # Private scratch: SQLite requires the name of the owned operation-private tempfile.
 wheat-store/src/snapshot.rs	ClosureWalk::new	Connection::open(file.path())
 wheat-store/src/verification_scratch.rs	VerificationScratch::new	Connection::open(file.path())
+# Descriptor: verify a re-walked parent against the enrolled descriptor; establish device and file type from held parent and witness descriptors.
+wheat-store/src/strict_sqlite.rs	Database::verify_parent	live.held().file().metadata()
+wheat-store/src/strict_sqlite.rs	Database::verify_parent	self.parent.metadata()
+wheat-store/src/strict_sqlite.rs	StrictDatabase::new	parent.metadata()
+wheat-store/src/strict_sqlite.rs	StrictDatabase::new	witness.metadata()
+wheat-store/src/strict_sqlite.rs	StrictDatabase::new	witness_meta.is_file()
+# Descriptor: inspect only an enrolled database or exact sidecar leaf relative to its held parent, without following the leaf.
+wheat-store/src/strict_sqlite.rs	Database::leaf_inode	rustix::fs::statat( &self.parent, &self.leaves[kind as usize], AtFlags::SYMLINK_NOFOLLOW, )
+# SQLite VFS: hand SQLite the exact enrolled database name with NOFOLLOW and the checked Darwin VFS. Its main file and exact sidecars rely on cooperative namespace control.
+wheat-store/src/strict_sqlite.rs	StrictDatabase::open_with_creation	Connection::open_with_flags_and_vfs(path, flags, VFS_NAME)
+# Descriptor: after parent and leaf checks, retire just the exact enrolled SQLite sidecar relative to its held parent; the database itself is rejected.
+wheat-store/src/strict_sqlite/vfs.rs	delete	rustix::fs::unlinkat( &db.parent, &db.leaves[kind as usize], rustix::fs::AtFlags::empty(), )
 # Write tracing output to the operator-selected diagnostic path, not a workspace-derived path.
 wheat-trace/src/lib.rs	SpanTrace::drop	File::create(path)
 # Inspect tracing span metadata, not a Path query.
 wheat-trace/src/lib.rs	Recorder::on_close	span.metadata()
+# Descriptor: one-link check on the no-follow file opened relative to the held stage walker.
+wheat-store/src/directory_fs.rs	platform::WalkEntry::read_private_file	file.metadata()
+# Descriptor: exact-end length from the held active segment, without recovery/truncation.
+wheat-store/src/packed/active.rs	ActiveSegment::scan_exact	file.metadata()
+# Descriptor: volume identity of the exclusive held stage lock; authenticated metadata from a held sealed segment reader.
+wheat-store/src/packed/staged_locator.rs	reconstruct	lock.metadata()
+wheat-store/src/packed/staged_locator.rs	reconstruct	reader.metadata()
+# Descriptor: verify copied leaf volume and length on the same held file used to authenticate bytes.
+wheat-store/src/packed/staged_locator.rs	authenticate_inventory	file.metadata()

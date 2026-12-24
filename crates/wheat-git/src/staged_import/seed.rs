@@ -19,7 +19,8 @@ use crate::journal::{ImportJournal, NativeResult};
 
 /// Opens (or creates) the journal of `git_path`'s import with `options`, bound to the
 /// repository's current refs and to the options' LFS policy, as [`super::stage_import`]
-/// would: for seeding it before the first stage.
+/// would: for seeding it before the first stage. The caller owns its lifetime;
+/// use [`ImportJournal::close`] after the last batch to check SQLite shutdown.
 pub fn open_journal(
     git_path: impl AsRef<Path>,
     journal_path: impl AsRef<Path>,
@@ -53,7 +54,8 @@ impl ImportJournal {
     /// view exist and relate as the importer writes them, its revision's provenance names
     /// the commit and its ordered parents, and its application builds on its first
     /// parent's seeded view (the empty view for a root). A missing object or any mismatch
-    /// fails the call, and nothing of it is kept.
+    /// fails the call and nothing of it is kept. A durability error from COMMIT
+    /// is ambiguous; a fresh checked open recovers the intact journal.
     ///
     /// Mappings may come in any order and across calls, as [`ImportJournal::completed`]
     /// pages them; a mapping whose first parent has not been seeded yet waits for it,
@@ -97,7 +99,7 @@ impl ImportJournal {
             };
             let target = verify_mapping_objects(
                 &cached,
-                content,
+                wheat_store::CommitContentSource::checked(content),
                 oid,
                 *mapping,
                 &parents,

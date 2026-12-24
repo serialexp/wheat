@@ -10,6 +10,7 @@
 //!   wheat-server --data-dir ./my-repo --config wheat-server.toml --listen 0.0.0.0:7420
 //!   wheat-server --repos-dir ./repos --config wheat-server.toml --listen 0.0.0.0:7420 \
 //!     --tls-cert fullchain.pem --tls-key key.pem              # serve wheat+tls://
+//!   wheat-server init-content --repos-dir ./repos        # before first serve on macOS
 //!   openssl rand -hex 32 | wheat-server hash-token        # hash for token_hashes
 //!
 //! Without a config file that has an `[auth]` table, the server lets anyone in
@@ -18,9 +19,9 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -29,6 +30,7 @@ use wheat_server::access::{MAX_AUTH_TOKEN_BYTES, token_hash_hex};
 use wheat_server::config::FileConfig;
 use wheat_server::registry::{Registry, RegistryLimits};
 use wheat_server::server::{ServerConfig, run};
+use wheat_store::{ObjectStoreError, RepositoriesDirectory};
 
 #[derive(Clone, Debug, Default, clap::ValueEnum)]
 enum StoreMode {
@@ -43,6 +45,13 @@ enum StoreMode {
 enum ServerCommand {
     /// Read a token from stdin and print the hash to put in `token_hashes`.
     HashToken,
+    /// Initialize shared content in a new repositories directory, then exit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    InitContent {
+        /// Existing directory with no shared content store or repository state.
+        #[arg(long)]
+        repos_dir: PathBuf,
+    },
 }
 
 #[derive(Parser)]
@@ -72,7 +81,8 @@ struct Cli {
     /// Serve every repository under this directory (`names/<owner>/<repo>` says
     /// which fork network under `networks/` holds it), each opened when first asked
     /// for and closed when idle. Content is kept once for every network, in
-    /// `content/`, which this process holds open while it serves.
+    /// `content/`, which this process holds open while it serves. On macOS, first
+    /// run `wheat-server init-content --repos-dir <PATH>` for a new directory.
     #[arg(long, conflicts_with_all = ["name", "store"])]
     repos_dir: Option<PathBuf>,
 
@@ -123,9 +133,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    if let Some(ServerCommand::HashToken) = cli.command {
-        println!("{}", hash_token_from_stdin()?);
-        return Ok(());
+    match cli.command {
+        Some(ServerCommand::HashToken) => {
+            println!("{}", hash_token_from_stdin()?);
+            return Ok(());
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(ServerCommand::InitContent { repos_dir }) => {
+            let repositories = RepositoriesDirectory::new(repos_dir);
+            repositories
+                .initialize_content()
+                .and_then(|store| store.close())
+                .map_err(|error| {
+                    format!(
+                        "could not initialize shared content at {}: {error:?}",
+                        repositories.content().display()
+                    )
+                })?;
+            return Ok(());
+        }
+        None => {}
     }
     let file_config = match &cli.config {
         Some(path) => FileConfig::load(path)?,
@@ -153,7 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !repos_dir.is_dir() {
             return Err(format!("--repos-dir {} is not a directory", repos_dir.display()).into());
         }
-        let registry = Registry::from_repos_dir(repos_dir, RegistryLimits::default())?;
+        let registry = Registry::from_repos_dir(repos_dir, RegistryLimits::default())
+            .map_err(|error| shared_content_open_error(repos_dir, &error))?;
         return serve(cli.listen, registry, server_config).await;
     }
     let data_dir = cli
@@ -179,6 +207,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     serve(cli.listen, registry, server_config).await
+}
+
+fn shared_content_open_error(repos_dir: &Path, error: &ObjectStoreError) -> String {
+    let content = RepositoriesDirectory::new(repos_dir).content();
+    if cfg!(target_os = "macos")
+        && let ObjectStoreError::Io(cause) = error
+        && cause.kind() == ErrorKind::NotFound
+    {
+        return format!(
+            "cannot open shared content at {}: {cause}. For a new repositories directory, run \
+             `wheat-server init-content --repos-dir <PATH>` with the same --repos-dir. \
+             Do not use it to repair an existing repositories directory.",
+            content.display()
+        );
+    }
+    format!(
+        "cannot open shared content at {}: {error:?}",
+        content.display()
+    )
 }
 
 /// Serves `registry` until interrupted.

@@ -1,0 +1,7 @@
+layout	scale	records	record_bytes	wall_seconds	content_reads	content_read_bytes	catalog_lookups	locator_hits	locator_recounts	process_peak_rss_bytes
+tmp-default	smoke	65	8	0.007939250	65	520	101	101	0	12288000
+tmp-default	full	4097	8	0.025233416	4097	32776	5149	5149	0	98746368
+tmp-default	full	32769	8	0.296295541	32769	262152	46427	46427	0	98746368
+apfs-case-sensitive	smoke	65	8	0.002749667	65	520	101	101	0	12599296
+apfs-case-sensitive	full	4097	8	0.033929542	4097	32776	5149	5149	0	98762752
+apfs-case-sensitive	full	32769	8	0.246363083	32769	262152	46427	46427	0	98762752

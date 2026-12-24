@@ -5,17 +5,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use wheat_core::{
     ApplicationId, ApplicationRecord, ApplicationResultRecord, AppliedEditEvidence, ByteRange,
-    CanonicalObjectError, Change, ChangeId, ChangeObjectId, ChangeProposal, ContentIo, EditId,
-    HistoryKey, RevisionId, RevisionRecord, Tree, ViewId, ViewOrder, ViewRecord,
-    decode_view_record,
-    edit_application::{ApplicationError, ApplicationLimits, ApplicationOutcome, apply_edits},
+    CanonicalObjectError, Change, ChangeId, ChangeObjectId, ChangeProposal, ContentId, ContentIo,
+    EditId, HistoryKey, RevisionId, RevisionRecord, Tree, VerifiedContent, ViewId, ViewOrder,
+    ViewRecord, decode_view_record,
+    edit_application::{
+        ApplicationError, ApplicationLimits, ApplicationOutcome, ContentSource, apply_edits,
+    },
 };
 
 use crate::{
     ApplicationMapError, ApplicationMapStore, ChangeSetStore, CollectionError, ConflictSetStore,
     ContentMapError, ContentMapStore, ContentStore, ContentStoreError, HistoryMapError,
     HistoryMapStore, ImmutableObjectStore, MerkleTreeError, MerkleTreeStore, ObjectKind,
-    ObjectStoreError, RevisionMapError, RevisionMapStore, TreeEdit, merkle_tree::TreePathShape,
+    ObjectStoreError, PackedObjectStore, PendingRepository, RepositoryDirectoryError,
+    RepositoryHead, RevisionMapError, RevisionMapStore, TreeEdit, content_io::ReplayContent,
+    merkle_tree::TreePathShape,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,20 +72,124 @@ pub enum CommitWriterError {
 
 type Result<T> = std::result::Result<T, CommitWriterError>;
 
+/// The read side of a commit application. Only a verified private repository
+/// stage can opt into reading provisional content; this is not a publication proof.
+#[derive(Clone, Copy)]
+pub struct CommitContentSource<'a> {
+    content: &'a ContentStore,
+    private_stage: bool,
+}
+
+impl<'a> CommitContentSource<'a> {
+    #[must_use]
+    pub fn checked(content: &'a ContentStore) -> Self {
+        Self {
+            content,
+            private_stage: false,
+        }
+    }
+
+    #[must_use]
+    pub fn store(self) -> &'a ContentStore {
+        self.content
+    }
+
+    /// Whether commit application can reuse this content. Only the source
+    /// derived from a bound private stage may reuse provisional content; that
+    /// reuse is not publication evidence.
+    pub fn is_available(self, id: ContentId) -> std::result::Result<bool, ContentStoreError> {
+        if !self.private_stage {
+            return self.content.prove_present(id).map(|proof| proof.is_some());
+        }
+        match self.content.confirm_readable(id) {
+            Ok(()) => Ok(true),
+            Err(ContentStoreError::Missing(missing)) if missing == id => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl ContentSource for CommitContentSource<'_> {
+    type Error = ContentStoreError;
+
+    fn resolve(&mut self, id: ContentId) -> std::result::Result<VerifiedContent, Self::Error> {
+        self.content.get_verified(id)
+    }
+
+    fn confirm(
+        &mut self,
+        id: ContentId,
+    ) -> std::result::Result<Option<VerifiedContent>, Self::Error> {
+        if self.private_stage {
+            ReplayContent(self.content).confirm(id)
+        } else {
+            self.content.confirm(id).map(|()| None)
+        }
+    }
+
+    fn logical_length(&mut self, id: ContentId) -> std::result::Result<Option<u64>, Self::Error> {
+        self.content.known_length(id)
+    }
+}
+
+/// A pending repository bound to its verified deferred object and content stores.
+/// This grants access to a private stage, not publication authority. Close its
+/// writers and sync the stage before installing it.
+pub struct PrivateStageCommitContent<'a> {
+    stage: &'a PendingRepository,
+    objects: &'a PackedObjectStore,
+    content: ContentStore,
+}
+
+impl PrivateStageCommitContent<'_> {
+    #[must_use]
+    pub fn objects(&self) -> &PackedObjectStore {
+        self.objects
+    }
+
+    #[must_use]
+    pub fn source(&self) -> CommitContentSource<'_> {
+        CommitContentSource {
+            content: &self.content,
+            private_stage: true,
+        }
+    }
+
+    /// Record a candidate head in this exact stage, not in a live repository.
+    pub fn initialize_private_head(
+        &self,
+        head: RepositoryHead,
+    ) -> std::result::Result<(), RepositoryDirectoryError> {
+        self.stage.initialize_private_head(head)
+    }
+}
+
+impl PendingRepository {
+    /// Bind commit application to the deferred packed store under this held stage.
+    pub fn verified_commit_content<'a>(
+        &'a self,
+        objects: &'a PackedObjectStore,
+    ) -> std::result::Result<PrivateStageCommitContent<'a>, RepositoryDirectoryError> {
+        self.verified_directory()?;
+        objects.verify_deferred_stage(self)?;
+        Ok(PrivateStageCommitContent {
+            stage: self,
+            objects,
+            content: objects.content_store(),
+        })
+    }
+}
+
 pub struct PersistedCommitWriter<'a, O> {
     objects: &'a O,
-    content: &'a ContentStore,
+    source: CommitContentSource<'a>,
     limits: ApplicationLimits,
 }
 
 impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
     #[must_use]
     pub fn new(objects: &'a O, content: &'a ContentStore) -> Self {
-        Self {
-            objects,
-            content,
-            limits: ApplicationLimits::default(),
-        }
+        Self::with_limits(objects, content, ApplicationLimits::default())
     }
 
     #[must_use]
@@ -90,9 +198,18 @@ impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
         content: &'a ContentStore,
         limits: ApplicationLimits,
     ) -> Self {
+        Self::with_content_source(objects, CommitContentSource::checked(content), limits)
+    }
+
+    #[must_use]
+    pub fn with_content_source(
+        objects: &'a O,
+        source: CommitContentSource<'a>,
+        limits: ApplicationLimits,
+    ) -> Self {
         Self {
             objects,
-            content,
+            source,
             limits,
         }
     }
@@ -172,7 +289,7 @@ impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
                 .edits
                 .iter()
                 .map(|(id, edit)| (*id, edit.clone())),
-            wheat_core::FromContentIo(self.content),
+            self.source,
             self.limits,
         )
         .map_err(CommitWriterError::Application)?;
@@ -204,13 +321,15 @@ impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
             }
         }
 
-        // Generated blobs must be durable before any metadata can refer to them.
+        // Persist generated blobs before writing the metadata that names them.
+        // The destination decides durability: a private stage is synced at install.
         // Use delta compression when we know the old version of the same file.
+        let store = self.source.store();
         for (id, content) in &output.generated_content {
             if let Some(&base_id) = base_hints.get(id) {
-                self.content.put_with_base(content.borrowed(), base_id)?;
+                store.put_with_base(content.borrowed(), base_id)?;
             } else {
-                self.content.store_generated(content.borrowed())?;
+                store.store_generated(content.borrowed())?;
             }
         }
 
@@ -278,7 +397,7 @@ impl<'a, O: ImmutableObjectStore> PersistedCommitWriter<'a, O> {
         let application = ApplicationRecord {
             revision_id,
             target_view: parent,
-            order: crate::RepositoryReader::new(self.objects, self.content)
+            order: crate::RepositoryReader::new(self.objects, store)
                 .application_order(&parent_record, proposal.id)
                 .await?,
             result: ApplicationResultRecord::Clean {

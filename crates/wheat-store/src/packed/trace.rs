@@ -10,6 +10,71 @@ use crate::loose::ObjectKind;
 
 const OBJECT_KIND_COUNT: usize = ObjectKind::HIGHEST_CODE as usize;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) mod test_content_reads {
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(in crate::packed) enum ReadWork {
+        Payload,
+        SealedAuthentication,
+        /// A content generation's index, or one shard of it.
+        GenerationMetadataRead,
+        SegmentRangeRead,
+        WholePayloadDecode(u64),
+        MetadataBlockDecode(usize),
+        PackedMetadataVerify(usize),
+        LooseMetadataDecode(u64),
+    }
+
+    pub(crate) fn observe_whole_payload_decode(logical_length: u64) {
+        observe(ReadWork::WholePayloadDecode(logical_length));
+    }
+
+    pub(crate) fn observe_metadata_block_decode(logical_length: usize) {
+        observe(ReadWork::MetadataBlockDecode(logical_length));
+    }
+
+    pub(crate) fn observe_loose_metadata_decode(physical_length: u64) {
+        observe(ReadWork::LooseMetadataDecode(physical_length));
+    }
+
+    type Observer = Box<dyn FnMut(ReadWork)>;
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    // Called inline at the work site, so a probe sees its actual writer scope.
+    pub(in crate::packed) fn observe(work: ReadWork) {
+        OBSERVER.with_borrow_mut(|observer| {
+            if let Some(observer) = observer {
+                observer(work);
+            }
+        });
+    }
+
+    /// Observe a validation future driven by the calling thread only.
+    pub(in crate::packed) async fn capture<T>(
+        observer: impl FnMut(ReadWork) + 'static,
+        run: impl Future<Output = T>,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OBSERVER.with_borrow_mut(|observer| *observer = None);
+            }
+        }
+
+        OBSERVER.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "nested packed payload capture");
+            *slot = Some(Box::new(observer));
+        });
+        let _reset = Reset;
+        run.await
+    }
+}
+
 /// Cumulative packed-store activity captured with bounded, constant-memory counters.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PackedStoreTraceSnapshot {
@@ -119,6 +184,8 @@ impl PackedStoreTraceCounters {
     pub(crate) fn content_get(&self, bytes: usize) {
         self.content_gets.fetch_add(1, Ordering::Relaxed);
         Self::add(&self.content_get_bytes, bytes);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        test_content_reads::observe(test_content_reads::ReadWork::Payload);
     }
 
     pub(crate) fn content_put_batch(&self, attempts: usize, bytes: usize) {

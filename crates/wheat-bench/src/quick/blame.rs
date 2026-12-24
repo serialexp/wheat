@@ -48,7 +48,7 @@ const READS_PER_ORIGIN: f64 = 6.0;
 const PAGE_BUDGET_SECONDS: f64 = 1.0;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let checkpoints = context.scale.pick(vec![2_000, LARGEST], vec![200, 400]);
+    let checkpoints = context.scale.pick(vec![2_000, LARGEST], vec![15, 45]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
     recorder.parameter("files", FILES);
@@ -127,7 +127,7 @@ fn split_mix(value: u64) -> u64 {
 
 async fn measure_blames(root: &Path, checkpoints: &[usize], recorder: &mut Recorder) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

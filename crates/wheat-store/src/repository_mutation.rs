@@ -84,7 +84,7 @@ pub struct PreparedRepositoryMutation {
     state: RepositoryStateId,
     resulting_view: ViewId,
     objects: usize,
-    content: usize,
+    added_content: Vec<ContentId>,
     _sealed: (),
 }
 
@@ -105,7 +105,19 @@ impl PreparedRepositoryMutation {
     /// stored and intact.
     #[must_use]
     pub fn content_count(&self) -> usize {
-        self.content
+        self.added_content.len()
+    }
+
+    /// The head whose state this transition starts from, the only one it may replace.
+    pub(crate) fn expected(&self) -> RepositoryHead {
+        self.expected
+    }
+
+    pub(crate) fn require_durable_content(&self, content: &ContentStore) -> Result<()> {
+        content
+            .require_publication_closure(&self.added_content, false, false)
+            .map_err(RepositoryPublicationError::Content)?;
+        Ok(())
     }
 
     /// A transition to `state` that adds no view: the caller stays on `view`.
@@ -119,16 +131,22 @@ impl PreparedRepositoryMutation {
             state,
             resulting_view: view,
             objects: 1,
-            content: 0,
+            added_content: Vec::new(),
             _sealed: (),
         }
     }
+}
+
+enum PublicationTarget {
+    Durable,
+    PrivateStage,
 }
 
 pub struct PersistedRepositoryMutator<'a, O, P> {
     pub(crate) objects: &'a O,
     pub(crate) content: &'a ContentStore,
     pub(crate) publications: &'a P,
+    publication_target: PublicationTarget,
     application_limits: wheat_core::edit_application::ApplicationLimits,
     progress: Option<&'a dyn CompositionProgress>,
 }
@@ -333,6 +351,7 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> PersistedRepositoryMutato
             objects,
             content,
             publications,
+            publication_target: PublicationTarget::Durable,
             application_limits: Default::default(),
             progress: None,
         }
@@ -813,6 +832,12 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> PersistedRepositoryMutato
             .expected
             .next(envelope)
             .map_err(RepositoryPublicationError::from)?;
+        if matches!(self.publication_target, PublicationTarget::Durable) {
+            crate::structural_admission::AdmittedObjects::new(self.objects)?
+                .require_transition(prepared.expected.envelope, proposed.envelope)
+                .await?;
+            prepared.require_durable_content(self.content)?;
+        }
         self.publications
             .compare_and_advance(prepared.expected, proposed)
             .map_err(RepositoryPublicationError::from)?;
@@ -1524,17 +1549,12 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> PersistedRepositoryMutato
                 added.push(*id);
             }
         }
-        tracing::debug_span!("resolve_fresh_content", count = added.len()).in_scope(
-            || -> Result<()> {
-                // Confirmed rather than read, so a long blob is never held whole.
-                for id in &added {
-                    self.content
-                        .confirm(*id)
-                        .map_err(RepositoryPublicationError::Content)?;
-                }
-                Ok(())
-            },
-        )?;
+        tracing::debug_span!("resolve_fresh_content", count = added.len())
+            .in_scope(|| {
+                self.content
+                    .require_publication_closure(&added, false, true)
+            })
+            .map_err(RepositoryPublicationError::Content)?;
         let retained = RetainedSetStore::new(self.objects);
         let retained_changes = retained
             .update_batch(
@@ -1588,7 +1608,7 @@ impl<'a, O: ImmutableObjectStore, P: PublicationStore> PersistedRepositoryMutato
             state: state.id(),
             resulting_view,
             objects: fresh.objects + 1,
-            content: added.len(),
+            added_content: added,
             _sealed: (),
         })
     }
@@ -1741,6 +1761,22 @@ pub(crate) fn descendants(
         }
     }
     found
+}
+
+impl<'a, S: crate::RepositoryStore>
+    PersistedRepositoryMutator<'a, crate::RepositoryStage<S>, crate::PrivateStageHead>
+{
+    /// Publish only to the stage's in-memory tip. This cannot publish to a
+    /// durable head store or produce durable publication authority.
+    #[must_use]
+    pub fn new_private_stage(
+        stage: &'a crate::RepositoryStage<S>,
+        tip: &'a crate::PrivateStageHead,
+    ) -> Self {
+        let mut mutator = Self::new(stage, stage.content(), tip);
+        mutator.publication_target = PublicationTarget::PrivateStage;
+        mutator
+    }
 }
 
 #[cfg(test)]

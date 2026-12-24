@@ -190,7 +190,9 @@ pub async fn author_from_workspace<O: ImmutableObjectStore, P: PublicationStore>
         // A file past the guarded bound on either side changes as a whole.
         let past_bound = |value: Option<wheat_core::FileValue>| -> Result<bool> {
             Ok(match value {
-                Some(value) => store.logical_length(value.content)? > limits.max_input_bytes as u64,
+                Some(value) => {
+                    store.observe().logical_length(value.content)? > limits.max_input_bytes as u64
+                }
                 None => false,
             })
         };
@@ -701,13 +703,11 @@ fn store_long_file(
         kind: file.kind,
     };
     let observed = || format!("cannot authenticate stored content for workspace path {path:?}");
-    match store.logical_length(value.content) {
-        Ok(_) => {
-            store.verify(value.content).with_context(observed)?;
-            return Ok(Some(value));
-        }
-        Err(wheat_store::ContentStoreError::Missing(_)) => {}
-        Err(error) => return Err(error).with_context(observed),
+    if store
+        .verify_present_for_write(value.content)
+        .with_context(observed)?
+    {
+        return Ok(Some(value));
     }
     let changed = || {
         CliFailure::stale(format!(

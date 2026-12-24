@@ -32,7 +32,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let objects = PackedObjectStore::open(&storage)?;
+    let objects = PackedObjectStore::create(&storage)?;
     let content = objects.content_store();
     let mut batch = Vec::with_capacity(BATCH);
     for blob in 0..blobs {

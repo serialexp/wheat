@@ -11,6 +11,8 @@ mod branch_records;
 mod canonical_collections;
 #[path = "../canonical_objects.rs"]
 mod canonical_objects;
+#[path = "../content_presence_boundary.rs"]
+mod content_presence_boundary;
 #[path = "../directory_chunks.rs"]
 mod directory_chunks;
 #[path = "../edit_application.rs"]

@@ -53,7 +53,7 @@ const READS_PER_CHANGE: f64 = 2.0;
 const PAGE_BUDGET_SECONDS: f64 = 0.05;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let size = context.scale.pick(LARGEST, 300);
+    let size = context.scale.pick(LARGEST, 40);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("changes", size);
     recorder.parameter("shared", SHARED);
@@ -88,7 +88,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
 
 async fn measure_conflicts(root: &Path, size: usize, recorder: &mut Recorder) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

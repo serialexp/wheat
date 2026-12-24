@@ -1,8 +1,8 @@
 //! Building histories in process, one published mutation at a time, the way
 //! `wheat change new` and `wheat add` do.
 //!
-//! The stores defer their syncs: with a sync per publication the disk would dominate
-//! and hide how the mutation itself scales.
+//! Objects, content and heads are durable, as in every store that publishes, so a
+//! publication's time includes its syncs.
 
 use std::{
     path::Path,
@@ -22,7 +22,7 @@ use wheat_store::{
     RepositoryPublisher, StoredObject,
 };
 
-/// A scratch repository whose stores defer their syncs.
+/// A scratch repository whose structural objects and heads use real publication.
 pub(crate) struct Scratch {
     pub(crate) objects: PackedObjectStore,
     pub(crate) content: ContentStore,
@@ -30,9 +30,25 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
-    pub(crate) fn open(root: &Path) -> Result<Self> {
+    /// A new repository whose content is in the packed store with its objects, as
+    /// clients and servers keep it.
+    pub(crate) fn create(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let objects = PackedObjectStore::create(root.join("objects"))?;
         Ok(Self {
-            objects: PackedObjectStore::open_deferred(root.join("objects"))?,
+            content: objects.content_store(),
+            objects,
+            heads: LocalPublicationStore::new(root.join("repository.head")),
+        })
+    }
+
+    /// A new repository whose content is in a loose store of its own, at
+    /// `root/content`; content and heads defer their syncs. For `structure_gc`, which
+    /// measures a pool that holds only structure and opens both stores again by path.
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        Ok(Self {
+            objects: PackedObjectStore::create(root.join("objects"))?,
             content: ContentStore::with_durability(root.join("content"), Durability::Deferred),
             heads: LocalPublicationStore::with_durability(
                 root.join("repository.head"),
@@ -94,6 +110,12 @@ impl Counting {
 
 #[async_trait]
 impl ImmutableObjectStore for Counting {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner
+            .structural_publication_store()
+            .map(|_| self as &dyn wheat_store::StructuralPublicationStore)
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -331,4 +353,14 @@ where
         )
         .await?;
     Ok((mutator.publish(prepared).await?, outcome.resulting_view))
+}
+#[async_trait]
+impl wheat_store::StructuralPublicationStore for Counting {
+    async fn get_admitted(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        let object = wheat_store::StructuralPublicationStore::get_admitted(&self.inner, id).await?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes
+            .fetch_add(object.canonical_bytes.len() as u64, Ordering::Relaxed);
+        Ok(object)
+    }
 }

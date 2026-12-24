@@ -204,7 +204,6 @@ pub fn add(
         &objects,
         &local.content,
         &local.heads,
-        expected,
         prepared,
     ))?;
     // Settle the materialized pin before anything is published, so a settlement
@@ -258,7 +257,7 @@ pub fn add(
         .publish()
         .map_err(|error| anyhow::anyhow!(error))?;
     runtime.block_on(objects.flush())?;
-    finalize_mutation_publication(&local.heads, publication)?;
+    runtime.block_on(finalize_mutation_publication(publication))?;
     context.workspace.selected_frontier =
         (resulting_frontier != context.workspace.basis).then_some(resulting_frontier);
     context.workspace.pending_repository_operation = None;
@@ -555,7 +554,6 @@ pub fn create_change(
         &objects,
         &local.content,
         &local.heads,
-        expected,
         prepared,
     ))?;
     context.workspace.pending_repository_operation = Some(PendingRepositoryOperation {
@@ -572,7 +570,7 @@ pub fn create_change(
         .publish()
         .map_err(|error| anyhow::anyhow!(error))?;
     runtime.block_on(objects.flush())?;
-    finalize_mutation_publication(&local.heads, publication)?;
+    runtime.block_on(finalize_mutation_publication(publication))?;
     context.workspace.selected_frontier =
         (resulting_frontier != context.workspace.basis).then_some(resulting_frontier);
     context.workspace.selected_change = Some(change);

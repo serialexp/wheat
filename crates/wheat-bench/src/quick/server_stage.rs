@@ -54,7 +54,7 @@ const READ_GROWTH_PER_BIT: f64 = 15.0;
 const STEPS: [&str; 3] = ["edit", "merge", "join"];
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let checkpoints = context.scale.pick(CHECKPOINTS.to_vec(), vec![20, 60]);
+    let checkpoints = context.scale.pick(CHECKPOINTS.to_vec(), vec![10, 30]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("checkpoints", &checkpoints);
 
@@ -83,6 +83,10 @@ struct Shared(Arc<Counting>);
 
 #[async_trait]
 impl ImmutableObjectStore for Shared {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.0.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -176,7 +180,7 @@ async fn measure(
     recorder: &mut Recorder,
 ) -> Result<Vec<[u64; 3]>> {
     std::fs::create_dir_all(root)?;
-    let scratch = Scratch::open(root)?;
+    let scratch = Scratch::create(root)?;
     let (base, mut head) = scratch.initialize().await?;
     let counting = Arc::new(Counting::new(scratch.objects.clone()));
     let store =

@@ -6,16 +6,21 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use object_store::memory::InMemory;
 use wheat_core::*;
 use wheat_store::*;
 
 pub struct CountingStore {
-    pub inner: LooseObjectStore,
+    pub inner: ObjectStoreAdapter,
     pub reads: AtomicUsize,
 }
 
 #[async_trait]
 impl ImmutableObjectStore for CountingStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.inner.put_if_absent(id, bytes).await
     }
@@ -76,10 +81,9 @@ impl Fixture {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let objects = CountingStore {
-            inner: LooseObjectStore::with_durability(
-                dir.path().join("objects"),
-                Durability::Deferred,
-            ),
+            // In memory: these tests are about history, and a loose store would sync
+            // each record they set up to disk on its own.
+            inner: ObjectStoreAdapter::new(std::sync::Arc::new(InMemory::new()), "objects"),
             reads: AtomicUsize::new(0),
         };
         let content = ContentStore::new(dir.path().join("content"));

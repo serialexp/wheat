@@ -15,9 +15,10 @@ use wheat_core::{
     encode_git_import_source,
 };
 use wheat_store::{
-    ApplicationMapStore, ChunkWalk, CommitWriterError, ConflictSetStore, ContentMapStore,
-    ContentStore, ContentStoreError, ImmutableObjectStore, MerkleTreeError, MerkleTreeStore,
-    PersistedCommitWriter, RepositoryReader, RevisionMapStore, StoredDirectory, TreePathShape,
+    ApplicationMapStore, ChunkWalk, CommitContentSource, CommitWriterError, ConflictSetStore,
+    ContentMapStore, ContentStore, ContentStoreError, ImmutableObjectStore, MerkleTreeError,
+    MerkleTreeStore, PersistedCommitWriter, PrivateStageCommitContent, RepositoryReader,
+    RevisionMapStore, StoredDirectory, TreePathShape,
 };
 
 use crate::{
@@ -88,7 +89,7 @@ pub(crate) fn commit_proposal(
         git,
         &object,
         commit.as_bytes(),
-        content,
+        CommitContentSource::checked(content),
         None,
         &tree_diff::ImportSettings::default(),
         None,
@@ -311,7 +312,7 @@ pub async fn stage_import<O: ImmutableObjectStore>(
         git_path.as_ref(),
         journal_path.as_ref(),
         objects,
-        content,
+        CommitContentSource::checked(content),
         max_commits,
         options,
         true,
@@ -319,19 +320,18 @@ pub async fn stage_import<O: ImmutableObjectStore>(
     .await
 }
 
-pub(crate) async fn stage_import_deferred<O: ImmutableObjectStore>(
+pub(crate) async fn stage_import_deferred(
     git_path: &Path,
     journal_path: &Path,
-    objects: &O,
-    content: &ContentStore,
+    target: &PrivateStageCommitContent<'_>,
     max_commits: Option<usize>,
     options: &StageImportOptions<'_>,
 ) -> Result<StagedImportResult, StagedImportError> {
     stage_import_inner(
         git_path,
         journal_path,
-        objects,
-        content,
+        target.objects(),
+        target.source(),
         max_commits,
         options,
         false,
@@ -344,7 +344,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
     git_path: &Path,
     journal_path: &Path,
     objects: &O,
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     max_commits: Option<usize>,
     options: &StageImportOptions<'_>,
     durable_journal: bool,
@@ -369,10 +369,13 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
     let discovery_pending = discover(&git, &mut journal, &branches)?;
 
     // Writes deliberately go directly to the buffered backing store: a cache hit
-    // must never make a pending write appear durable. Reads after each flush use
+    // must never substitute for storing an object. Durable staging flushes to
+    // disk; private staging only flushes to its deferred store. Reads use
     // one invocation-local cache shared by all verifiers and Merkle traversals.
     let batch = wheat_store::BatchObjectStore::new(objects, 1024, 8 * 1024 * 1024);
-    let writer = PersistedCommitWriter::with_limits(&batch, content, import_application_limits());
+    let content = source.store();
+    let writer =
+        PersistedCommitWriter::with_content_source(&batch, source, import_application_limits());
     let empty = writer.empty_view().await?;
     batch.flush().await.map_err(CommitWriterError::from)?;
     let cached = cache::CachedObjects::new(objects, CACHE_ENTRIES, CACHE_BYTES);
@@ -393,7 +396,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             }
             if authenticate_completed_parents(
                 &cached,
-                content,
+                source,
                 &journal,
                 empty,
                 oid,
@@ -405,7 +408,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             .is_err()
                 || verify_mapping(
                     &cached,
-                    content,
+                    source,
                     &journal,
                     empty,
                     oid,
@@ -448,7 +451,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
         };
         authenticate_completed_parents(
             &cached,
-            content,
+            source,
             &journal,
             empty,
             &work.oid,
@@ -471,7 +474,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             &commit,
             &work.oid,
             &cached,
-            content,
+            source,
             &journal,
             &settings,
             parent_view,
@@ -516,13 +519,12 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
     }
     if !prepared.is_empty() {
         // Buffered reads are not proof of durability. One bounded flush covers the
-        // staged group. Freshly written mappings were derived from authenticated
-        // parents by PersistedCommitWriter; verify their top-level durable records
-        // before promotion. Final publication performs the exhaustive replay/tree
-        // authentication once across the whole pinned import.
+        // staged group. Verify the top-level records in the backing store before
+        // journal promotion. The private journal remains provisional along with
+        // its backing store. Finalization performs exhaustive authentication.
         batch.flush().await.map_err(CommitWriterError::from)?;
         for (oid, native) in &prepared {
-            verify_durable_mapping(&cached, content, oid, *native).await?;
+            verify_flushed_mapping(&cached, content, oid, *native).await?;
         }
         journal.complete_many(&prepared)?;
     }
@@ -543,6 +545,7 @@ async fn stage_import_inner<O: ImmutableObjectStore>(
             },
         );
     }
+    journal.close()?;
     Ok(StagedImportResult {
         complete,
         completed_commits,
@@ -562,18 +565,18 @@ async fn commit_edits<O: ImmutableObjectStore>(
     commit: &gix::Commit<'_>,
     oid: &[u8],
     objects: &O,
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     journal: &ImportJournal,
     settings: &tree_diff::ImportSettings<'_>,
     parent_view: wheat_core::ViewId,
 ) -> Result<wheat_core::RevisionEdits, StagedImportError> {
     let paths =
-        match tree_diff::tree_edits(git, commit, oid, content, Some(journal), settings, None)? {
+        match tree_diff::tree_edits(git, commit, oid, source, Some(journal), settings, None)? {
             tree_diff::TreeEdits::Edits(edits) => return Ok(edits),
             tree_diff::TreeEdits::NeedsParentValues(paths) => paths,
         };
     let bad = |why: String| StagedImportError::InvalidMapping(hex(oid), why);
-    let view = RepositoryReader::new(objects, content)
+    let view = RepositoryReader::new(objects, source.store())
         .view(parent_view)
         .await
         .map_err(|error| bad(error.to_string()))?;
@@ -587,7 +590,7 @@ async fn commit_edits<O: ImmutableObjectStore>(
         git,
         commit,
         oid,
-        content,
+        source,
         Some(journal),
         settings,
         Some(&values),
@@ -740,7 +743,7 @@ async fn authenticate_content_map_once<O: ImmutableObjectStore>(
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn verify_durable_mapping<O: ImmutableObjectStore>(
+async fn verify_flushed_mapping<O: ImmutableObjectStore>(
     objects: &O,
     content: &ContentStore,
     oid: &[u8],
@@ -771,7 +774,7 @@ async fn verify_durable_mapping<O: ImmutableObjectStore>(
                 if tree == revision.resulting_tree && tree == view.tree
         )
     {
-        return Err(bad("durable revision/application/view relationship"));
+        return Err(bad("flushed revision/application/view relationship"));
     }
     Ok(())
 }
@@ -779,7 +782,7 @@ async fn verify_durable_mapping<O: ImmutableObjectStore>(
 #[tracing::instrument(level = "debug", skip_all)]
 async fn authenticate_completed_parents<O: ImmutableObjectStore>(
     objects: &O,
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     journal: &ImportJournal,
     empty: wheat_core::ViewId,
     oid: &[u8],
@@ -801,7 +804,7 @@ async fn authenticate_completed_parents<O: ImmutableObjectStore>(
             ));
         };
         verify_mapping(
-            objects, content, journal, empty, &parent, native, receipts, false, work,
+            objects, source, journal, empty, &parent, native, receipts, false, work,
         )
         .await?;
         verified.insert(parent);
@@ -989,7 +992,7 @@ struct ProofWork {
 
 async fn verify_mapping<O: ImmutableObjectStore>(
     objects: &O,
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     journal: &ImportJournal,
     empty: wheat_core::ViewId,
     oid: &[u8],
@@ -1017,7 +1020,7 @@ async fn verify_mapping<O: ImmutableObjectStore>(
     let expected_target = parent_native.map_or(empty, |p| p.view_id);
     verify_mapping_objects(
         objects,
-        content,
+        source,
         oid,
         n,
         &parents,
@@ -1039,7 +1042,7 @@ async fn verify_mapping<O: ImmutableObjectStore>(
 #[allow(clippy::too_many_arguments)]
 async fn verify_mapping_objects<O: ImmutableObjectStore>(
     objects: &O,
-    content: &ContentStore,
+    source: CommitContentSource<'_>,
     oid: &[u8],
     n: NativeResult,
     parents: &[Vec<u8>],
@@ -1052,7 +1055,7 @@ async fn verify_mapping_objects<O: ImmutableObjectStore>(
     if n.change_id != ChangeId::from_import_identity(NAMESPACE, oid) {
         return Err(bad("change identity"));
     }
-    let reader = RepositoryReader::new(objects, content);
+    let reader = RepositoryReader::new(objects, source.store());
     let revision = reader
         .revision(n.revision_id)
         .await
@@ -1172,7 +1175,7 @@ async fn verify_mapping_objects<O: ImmutableObjectStore>(
     let replay = apply_edits(
         &target,
         definitions.iter().cloned(),
-        wheat_core::FromContentIo(content),
+        source,
         import_application_limits(),
     )
     .map_err(|_| bad("edit replay"))?;

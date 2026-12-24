@@ -28,7 +28,7 @@ impl Fixture {
         let repositories = RepositoriesDirectory::new(root.path().join("repos"));
         fs::create_dir(repositories.root()).unwrap();
         Self {
-            content: repositories.open_content().unwrap(),
+            content: repositories.initialize_content().unwrap(),
             repositories,
             _root: root,
             base: Repository::new(Tree::new()).base_view().id,

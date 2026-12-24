@@ -22,8 +22,10 @@ use support::{
     request_publish, send_msg, upload_objects,
 };
 
-fn stores(root: &std::path::Path) -> (PackedObjectStore, ContentStore, LocalPublicationStore) {
-    let objects = PackedObjectStore::open(root.join("storage")).unwrap();
+fn create_stores(
+    root: &std::path::Path,
+) -> (PackedObjectStore, ContentStore, LocalPublicationStore) {
+    let objects = PackedObjectStore::create(root.join("storage")).unwrap();
     let content = objects.content_store();
     (
         objects,
@@ -49,7 +51,9 @@ async fn start_server_sharing(
     tokio::sync::oneshot::Sender<()>,
     (PackedObjectStore, ContentStore, LocalPublicationStore),
 ) {
-    let (objects, content, heads) = stores(data_dir);
+    let objects = PackedObjectStore::open(data_dir.join("storage")).unwrap();
+    let content = objects.content_store();
+    let heads = LocalPublicationStore::new(data_dir.join("repository.head"));
     let registry = Registry::single_with_stores(
         repo_name.to_string(),
         Box::new(objects.clone()),
@@ -74,8 +78,16 @@ async fn serve(registry: Registry) -> (SocketAddr, tokio::sync::oneshot::Sender<
     (bound, shutdown_tx)
 }
 
-async fn setup_repo(dir: &std::path::Path) -> Repository {
-    let (objects, content, heads) = stores(dir);
+async fn setup_repo(dir: &std::path::Path) {
+    let (objects, content, heads) = create_stores(dir);
+    initialize_repo(&objects, &content, &heads).await;
+}
+
+async fn initialize_repo(
+    objects: &PackedObjectStore,
+    content: &ContentStore,
+    heads: &LocalPublicationStore,
+) {
     content.put(b"hello wheat").unwrap();
 
     let mut repo = Repository::new(Tree::new());
@@ -86,14 +98,12 @@ async fn setup_repo(dir: &std::path::Path) -> Repository {
         basis,
         [],
         edit("greeting.txt", b"hello wheat"),
-        ApplicationContext::new(&content),
+        ApplicationContext::new(content),
     )
     .unwrap();
 
-    let publisher = RepositoryPublisher::new(&objects, &content, &heads);
+    let publisher = RepositoryPublisher::new(objects, content, heads);
     publisher.initialize(&repo).await.unwrap();
-
-    repo
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +114,7 @@ async fn setup_repo(dir: &std::path::Path) -> Repository {
 async fn clone_round_trip() {
     // Set up a server with a populated repository.
     let server_dir = tempfile::tempdir().unwrap();
-    let _repo = setup_repo(server_dir.path()).await;
+    setup_repo(server_dir.path()).await;
 
     let (addr, shutdown) = start_server(server_dir.path(), "test/repo").await;
 
@@ -113,7 +123,7 @@ async fn clone_round_trip() {
     let clone_path = clone_dir.path().join("clone");
     std::fs::create_dir(&clone_path).unwrap();
 
-    let (clone_objects, clone_content, clone_heads) = stores(&clone_path);
+    let (clone_objects, clone_content, clone_heads) = create_stores(&clone_path);
 
     let mut ws = connect_and_handshake(addr, "test/repo").await;
     let (generation, env_id) = open_repo(&mut ws).await;
@@ -181,17 +191,18 @@ async fn publish_to_content_phase(farewell: &[u8]) -> ContentPhase {
 async fn publish_files_to_content_phase(files: &[(&str, &[u8])], seeded: &[&[u8]]) -> ContentPhase {
     // Set up server with an initial repo.
     let server_dir = tempfile::tempdir().unwrap();
-    let _repo = setup_repo(server_dir.path()).await;
-
     let (server_store, trace) =
-        PackedObjectStore::open_traced(server_dir.path().join("storage")).unwrap();
+        PackedObjectStore::create_traced(server_dir.path().join("storage")).unwrap();
+    let heads = LocalPublicationStore::new(server_dir.path().join("repository.head"));
+    let content = server_store.content_store();
+    initialize_repo(&server_store, &content, &heads).await;
     for blob in seeded {
-        server_store.content_store().put(blob).unwrap();
+        content.put(blob).unwrap();
     }
     let (addr, shutdown) = serve(Registry::single_with_stores(
         "test/repo".to_string(),
         Box::new(server_store),
-        LocalPublicationStore::new(server_dir.path().join("repository.head")),
+        heads,
     ))
     .await;
 
@@ -199,7 +210,7 @@ async fn publish_files_to_content_phase(files: &[(&str, &[u8])], seeded: &[&[u8]
     let clone_dir = tempfile::tempdir().unwrap();
     let clone_path = clone_dir.path().join("clone");
     std::fs::create_dir(&clone_path).unwrap();
-    let (clone_objects, clone_content, clone_heads) = stores(&clone_path);
+    let (clone_objects, clone_content, clone_heads) = create_stores(&clone_path);
 
     let mut ws = connect_and_handshake(addr, "test/repo").await;
     let (generation, env_id) = open_repo(&mut ws).await;
@@ -272,11 +283,11 @@ async fn publish_files_to_content_phase(files: &[(&str, &[u8])], seeded: &[&[u8]
         .unwrap();
     let _resulting_view = prepared.resulting_view();
     let publication =
-        prepare_mutation_publication(&objects_batch, &clone_content, &clone_heads, head, prepared)
+        prepare_mutation_publication(&objects_batch, &clone_content, &clone_heads, prepared)
             .await
             .unwrap();
     objects_batch.flush().await.unwrap();
-    finalize_mutation_publication(&clone_heads, publication).unwrap();
+    finalize_mutation_publication(publication).await.unwrap();
 
     let new_head = clone_heads.read().unwrap();
 
@@ -486,7 +497,7 @@ async fn publish_reassembles_chunked_content() {
 
     // A fresh clone gets the reassembled bytes back.
     let clone_dir = tempfile::tempdir().unwrap();
-    let (clone_objects, clone_content, _) = stores(clone_dir.path());
+    let (clone_objects, clone_content, _) = create_stores(clone_dir.path());
     let mut ws = connect_and_handshake(phase.addr, "test/repo").await;
     let (_, env_id) = open_repo(&mut ws).await;
     fetch_objects(&mut ws, 1, &clone_objects, env_id, None).await;
@@ -794,7 +805,7 @@ async fn publish_refuses_a_long_blob_sent_as_bytes() {
 async fn fetch_after_server_advance() {
     // Set up server.
     let server_dir = tempfile::tempdir().unwrap();
-    let _repo = setup_repo(server_dir.path()).await;
+    setup_repo(server_dir.path()).await;
 
     let (addr, shutdown, server_stores) =
         start_server_sharing(server_dir.path(), "test/repo").await;
@@ -803,7 +814,7 @@ async fn fetch_after_server_advance() {
     let clone_dir = tempfile::tempdir().unwrap();
     let clone_path = clone_dir.path().join("clone");
     std::fs::create_dir(&clone_path).unwrap();
-    let (clone_objects, clone_content, clone_heads) = stores(&clone_path);
+    let (clone_objects, clone_content, clone_heads) = create_stores(&clone_path);
 
     let mut ws = connect_and_handshake(addr, "test/repo").await;
     let (gen1, env1_id) = open_repo(&mut ws).await;
@@ -872,11 +883,11 @@ async fn fetch_after_server_advance() {
             .await
             .unwrap();
         let publication =
-            prepare_mutation_publication(&srv_batch, &srv_content, &srv_heads, srv_head, prepared)
+            prepare_mutation_publication(&srv_batch, &srv_content, &srv_heads, prepared)
                 .await
                 .unwrap();
         srv_batch.flush().await.unwrap();
-        finalize_mutation_publication(&srv_heads, publication).unwrap();
+        finalize_mutation_publication(publication).await.unwrap();
     }
 
     // Now fetch the update.
@@ -901,7 +912,7 @@ async fn fetch_after_server_advance() {
 
     // A full fetch of the same envelope sends more.
     let fresh_dir = tempfile::tempdir().unwrap();
-    let (fresh_objects, _, _) = stores(fresh_dir.path());
+    let (fresh_objects, _, _) = create_stores(fresh_dir.path());
     let full = fetch_objects(&mut ws, 5, &fresh_objects, env2_id, None).await;
     assert!(
         fetched.pushed < full.pushed,

@@ -88,12 +88,13 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         .build()?;
     let scratch = tempfile::tempdir_in(&context.scratch)?;
 
-    let (store, trace) = PackedObjectStore::open_traced(scratch.path().join("single"))?;
+    let (store, trace) = PackedObjectStore::create_traced(scratch.path().join("single"))?;
     let single = runtime.block_on(measure_writes(&store, &batches, &[&trace]))?;
     store.close()?;
 
-    let (pool, pool_trace) = PackedObjectStore::open_traced(scratch.path().join("pool"))?;
-    let (content, content_trace) = PackedObjectStore::open_traced(scratch.path().join("content"))?;
+    let (pool, pool_trace) = PackedObjectStore::create_traced(scratch.path().join("pool"))?;
+    let (content, content_trace) =
+        PackedObjectStore::create_traced(scratch.path().join("content"))?;
     let network = NetworkStore::new(pool, content);
     let split = runtime.block_on(measure_writes(
         &network,

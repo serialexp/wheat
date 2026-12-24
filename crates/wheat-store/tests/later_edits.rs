@@ -35,6 +35,10 @@ impl CountingStore {
 
 #[async_trait]
 impl ImmutableObjectStore for CountingStore {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.inner.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.inner.put_if_absent(id, bytes).await
     }

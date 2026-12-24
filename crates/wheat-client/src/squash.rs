@@ -174,7 +174,7 @@ pub fn execute(
         RemoteConfig::read(&context.store_root)? == remote,
         CliFailure::stale("remote observation changed while squash was planned")
     );
-    let after = finalize_repository_rewrite(&local.heads, prepared)?;
+    let after = runtime()?.block_on(finalize_repository_rewrite(prepared))?;
     operation.recover_staged(&context.store_root, &local)?;
     report(
         scope,

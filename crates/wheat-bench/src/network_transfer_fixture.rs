@@ -25,7 +25,7 @@ pub(crate) async fn build_network(root: &Path, changes: usize) -> Result<Built> 
     let mut head = placed.head;
     let mut effective = base;
 
-    let objects = PackedObjectStore::open_deferred(network.storage())?;
+    let objects = PackedObjectStore::open(network.storage())?;
     let scratch = Scratch {
         content: objects.content_store(),
         objects,

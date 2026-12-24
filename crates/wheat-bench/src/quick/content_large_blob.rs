@@ -31,7 +31,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
 
     let root = tempfile::tempdir_in(&context.scratch)?;
     let storage = root.path().join("storage");
-    let objects = PackedObjectStore::open(&storage)?;
+    let objects = PackedObjectStore::create(&storage)?;
     let content = objects.content_store();
 
     let started = Instant::now();
@@ -72,6 +72,32 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         "the blob read back differs"
     );
     recorder.value("read.held_bytes", read_held as f64, "bytes");
+
+    // A durable standalone store also has to settle every reused dependency.
+    // Measure that replay independently of packed generation behavior.
+    let standalone_root = root.path().join("standalone");
+    let standalone = ContentStore::new(&standalone_root);
+    write(&standalone, length, None)?;
+    let before_retry = directory_bytes(&standalone_root)?;
+    let started = Instant::now();
+    let (replayed, retry_held) = write(&standalone, length, None)?;
+    recorder.wall("standalone_retry", started.elapsed().as_secs_f64());
+    ensure!(
+        replayed == first,
+        "standalone retry changed content identity"
+    );
+    recorder.value("standalone_retry.held_bytes", retry_held as f64, "bytes");
+    recorder.value(
+        "standalone_retry.bytes_written",
+        (directory_bytes(&standalone_root)? - before_retry) as f64,
+        "bytes",
+    );
+    recorder.at_most(
+        "standalone_retry.held_bytes",
+        CHUNKED_CONTENT_THRESHOLD as f64,
+        "bytes",
+    );
+    recorder.at_most("standalone_retry.bytes_written", 0., "bytes");
 
     let threshold = CHUNKED_CONTENT_THRESHOLD as f64;
     let chunk = f64::from(MAX_CONTENT_CHUNK_BYTES);

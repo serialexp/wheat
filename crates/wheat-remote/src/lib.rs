@@ -887,10 +887,11 @@ pub async fn fetch_content<S: RepositoryStore>(
             all
         }
     };
+    let proven = content.prove_present_many(&candidates)?;
     let missing = candidates
         .iter()
         .copied()
-        .filter(|id| !content.contains(*id))
+        .filter(|id| proven.proof(*id).is_none())
         .collect::<Vec<_>>();
     let checked = candidates.len();
 
@@ -1292,7 +1293,7 @@ async fn push_blob(
     }
     // The stored length is read from metadata, so a large blob is never read here.
     let limit = MAX_PUSHED_BLOB_SIZE.min(left);
-    if content.logical_length(id)? > limit as u64 {
+    if content.observe().logical_length(id)? > limit as u64 {
         return Ok(true);
     }
     let data = content.get_bounded(id, limit)?;

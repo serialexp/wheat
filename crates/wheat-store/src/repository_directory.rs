@@ -20,11 +20,16 @@ use uuid::Uuid;
 use wheat_core::{CanonicalObjectError, Repository, Tree, ViewLabelManifestRecord};
 
 use crate::directory_fs::Directory;
-use crate::packed::files::StoreFile;
+use crate::packed::{files::StoreFile, settlement::ProvisionalStage};
+use crate::repositories_directory::HEAD_FILE;
 use crate::{
     LocalPublicationStore, ObjectStoreError, PackedObjectStore, RepositoryHead,
     RepositoryPublicationError, RepositoryPublisher,
 };
+
+mod owned_copy;
+
+pub(crate) use owned_copy::{CopiedStorageHandles, OwnedCopyStorage};
 
 pub(crate) const MARKER_NAME: &str = "stage.marker";
 const MARKER: &[u8] = b"wheat-repository-stage-v1\n";
@@ -83,7 +88,7 @@ impl RepositoryDirectory {
     /// The publication head's file.
     #[must_use]
     pub fn head(&self) -> PathBuf {
-        self.root.join("repository.head")
+        self.root.join(HEAD_FILE)
     }
 
     /// The publication head.
@@ -99,8 +104,8 @@ impl RepositoryDirectory {
     }
 
     /// The files that make up the repository, for copying it: its head and its
-    /// store's state, without locks, temporary files, or the store's locator index
-    /// (rebuilt when a copy is opened). The list and the files agree only while
+    /// store's payload, without locks, temporary files, or the local locator.
+    /// The copy creates its own locator. The list and the files agree only while
     /// nothing writes to the repository; a server holds it quiesced meanwhile
     /// (`wheat_server::registry::Registry::quiesce`). Reading may go on. A store
     /// open with deferred durability (`PackedObjectStore::open_deferred`, never a
@@ -237,14 +242,12 @@ pub(crate) async fn initialize_empty(
     let repository = Repository::new(Tree::new());
     let labels = ViewLabelManifestRecord::new([(label, repository.base_view().id)])
         .map_err(RepositoryDirectoryError::Label)?;
-    let objects = PackedObjectStore::open(storage)?;
+    let objects = PackedObjectStore::create(storage)?;
     let content = objects.content_store();
     let publisher = RepositoryPublisher::new(&objects, &content, publications);
     let closure = publisher.prepare(&repository).await?;
-    let envelope = publisher
-        .prepare_envelope(closure.state.id, &labels)
-        .await?;
-    let head = publisher.initialize_prepared_envelope(envelope).await?;
+    let envelope = publisher.stage_envelope(closure.state.id, &labels).await?;
+    let head = publisher.initialize_envelope(envelope).await?;
     drop(content);
     objects.close()?;
     Ok(head)
@@ -257,32 +260,39 @@ pub(crate) fn copy_files(
     files: &[RepositoryFile],
     destination: &RepositoryDirectory,
 ) -> Result<(), RepositoryDirectoryError> {
+    use crate::network_bundle::{COPY_BUFFER_BYTES, PayloadParents, copy_opened_hashed};
     let mut pending = destination.begin_create()?;
-    let stage = pending.verified_directory()?.root();
-    for file in files {
-        let target = stage.join(&file.path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+    {
+        let stage = OwnedCopyStorage::create(&pending)?;
+        let source_held = Directory::open(source)?;
+        let mut targets = PayloadParents::new(stage.root(), 0).with_storage(stage.storage());
+        let mut sources = PayloadParents::new(&source_held, 0).with_prefix_limit(4);
+        let mut buffer = vec![0; COPY_BUFFER_BYTES];
+        let mut inventory = Vec::new();
+        for file in files {
+            let (parent, leaf) = targets.enter(&file.path, true)?;
+            let (source_parent, source_leaf) = sources.enter(&file.path, false)?;
+            let input = source_parent.read_file(source_leaf)?;
+            let digest = copy_opened_hashed(input, &file.path, file.len, parent, leaf, &mut buffer)
+                .map_err(io::Error::other)?;
+            if let Ok(relative) = file.path.strip_prefix("storage") {
+                inventory.push((relative, file.len, digest));
+            }
         }
-        let mut reader = File::open(source.join(&file.path))?.take(file.len);
-        let copied = io::copy(&mut reader, &mut File::create_new(&target)?)?;
-        if copied != file.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("{} shrank while it was copied", file.path.display()),
-            )
-            .into());
-        }
+        drop((targets, sources));
+        drop(source_held);
+        PackedObjectStore::reconstruct_staged_locator(&stage, inventory)?;
+        stage.verify()?;
+        pending.sync_stage()?;
+        stage.verify()?;
     }
-    pending.sync_stage()?;
     pending.install()?;
     pending.sync_parent()?;
     Ok(())
 }
 
 /// Takes the lock the packed store in `storage` holds while open, refusing with
-/// [`RepositoryDirectoryError::InUse`] (naming `owner`) while it is. A copy has no
-/// lock file until its store is first opened.
+/// [`RepositoryDirectoryError::InUse`] (naming `owner`) while it is.
 pub(crate) fn lock_closed_store(
     storage: &Directory,
     owner: &Path,
@@ -430,9 +440,25 @@ impl PendingRepository {
         &self.stage_handle
     }
 
-    /// Makes the contents durable through the held stage handle. Call after closing writers.
+    /// Write a first head only inside this private directory. This records a
+    /// candidate for the eventual directory install; it is not a durable
+    /// publication. Close the payload writers and sync the stage before install.
+    pub fn initialize_private_head(
+        &self,
+        head: RepositoryHead,
+    ) -> Result<(), RepositoryDirectoryError> {
+        crate::publication::initialize_private(&self.stage_handle, OsStr::new(HEAD_FILE), head)
+            .map_err(RepositoryPublicationError::from)?;
+        Ok(())
+    }
+
+    /// Makes the contents durable through the held stage handle, after which a packed
+    /// store a deferred writer left there is no longer provisional. Call after closing
+    /// writers: it fails while that store is open.
     pub fn sync_stage(&self) -> io::Result<()> {
-        crate::durability::sync_staged_handle(&self.stage_handle)
+        let provisional = ProvisionalStage::hold(&self.stage_handle)?;
+        crate::durability::sync_staged_handle(&self.stage_handle)?;
+        provisional.map_or(Ok(()), ProvisionalStage::settled)
     }
 
     /// Renames the stage into place, never over an existing directory. The caller
@@ -604,6 +630,8 @@ fn has_exact_marker(marker: &mut File) -> bool {
 /// The lock one create or delete of a name holds, and its pinned directory.
 #[derive(Debug)]
 pub(crate) struct NameLock {
+    /// Held open for as long as the lock is; only [`Self::identity`] reads it.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "held for its lock"))]
     file: File,
     parent: Directory,
     path: PathBuf,

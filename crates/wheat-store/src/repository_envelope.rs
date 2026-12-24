@@ -2,12 +2,40 @@
 use crate::{
     ImmutableObjectStore, IncrementBudget, PublicationError, PublicationStore, RepositoryHead,
     RepositoryPublicationError, RepositoryPublisher, RepositoryReader, RetainedSetStore,
+    repository_verify::CompleteValidation, structural_admission::AdmittedObjects,
 };
 use wheat_core::{
     RepositoryEnvelopeId, RepositoryEnvelopeRecord, RepositoryStateId, ViewLabelManifestRecord,
 };
 type Result<T> = std::result::Result<T, RepositoryPublicationError>;
-impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
+/// A first head verified against the physical destination, not an overlay's
+/// provisional bytes. Publish while holding the store's normal write/GC guard.
+#[must_use]
+pub struct PreparedInitialHead<'a, P> {
+    head: RepositoryHead,
+    publications: &'a P,
+    _objects: AdmittedObjects<'a>,
+    _content: &'a crate::ContentStore,
+}
+
+impl<P: PublicationStore> PreparedInitialHead<'_, P> {
+    /// Initialize only the publication store selected by the publisher at preparation.
+    ///
+    /// ```compile_fail,E0061
+    /// use wheat_store::{LocalPublicationStore, PreparedInitialHead};
+    ///
+    /// fn redirect(prepared: PreparedInitialHead<'_, LocalPublicationStore>,
+    ///             other: &LocalPublicationStore) {
+    ///     prepared.initialize(other).unwrap();
+    /// }
+    /// ```
+    pub fn initialize(self) -> Result<RepositoryHead> {
+        self.publications.initialize(self.head)?;
+        Ok(self.head)
+    }
+}
+
+impl<'a, O: ImmutableObjectStore> RepositoryReader<'a, O> {
     pub async fn validate_envelope(
         &self,
         id: RepositoryEnvelopeId,
@@ -23,9 +51,74 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
     where
         F: FnMut(crate::RepositoryValidationPhase),
     {
-        let envelope = self.envelope(id).await?;
-        self.validate_complete_with_observer(envelope.state, observer)
+        self.validate_envelope_mode(id, CompleteValidation::ReadOnly, observer)
+            .await
+    }
+
+    /// Full verification for a proposed head, including checked publication
+    /// evidence for every content member. Any verified staging overlay used
+    /// here must be sealed before the caller publishes the head.
+    pub async fn validate_envelope_for_publication<F>(
+        &self,
+        id: RepositoryEnvelopeId,
+        observer: F,
+    ) -> Result<RepositoryEnvelopeRecord>
+    where
+        F: FnMut(crate::RepositoryValidationPhase),
+    {
+        self.validate_envelope_mode(id, CompleteValidation::Staged, observer)
+            .await
+    }
+
+    /// Verify the complete envelope from durable backing without authorizing a head write.
+    pub async fn validate_durable_envelope<F>(
+        &self,
+        id: RepositoryEnvelopeId,
+        observer: F,
+    ) -> Result<()>
+    where
+        F: FnMut(crate::RepositoryValidationPhase),
+    {
+        self.admit_durable_envelope(id, observer).await?;
+        Ok(())
+    }
+
+    async fn admit_durable_envelope<F>(
+        &self,
+        id: RepositoryEnvelopeId,
+        observer: F,
+    ) -> Result<AdmittedObjects<'a>>
+    where
+        F: FnMut(crate::RepositoryValidationPhase),
+    {
+        let objects = AdmittedObjects::new(self.objects)?;
+        RepositoryReader::new(&objects, self.content)
+            .validate_envelope_mode(id, CompleteValidation::Durable, observer)
             .await?;
+        objects.finish()?;
+        Ok(objects)
+    }
+
+    pub(crate) async fn validate_envelope_mode<F>(
+        &self,
+        id: RepositoryEnvelopeId,
+        mode: CompleteValidation,
+        observer: F,
+    ) -> Result<RepositoryEnvelopeRecord>
+    where
+        F: FnMut(crate::RepositoryValidationPhase),
+    {
+        let envelope = self.envelope(id).await?;
+        self.validate_complete_mode(envelope.state, mode, observer)
+            .await?;
+        self.validate_envelope_labels(&envelope).await?;
+        Ok(envelope)
+    }
+
+    pub(crate) async fn validate_envelope_labels(
+        &self,
+        envelope: &RepositoryEnvelopeRecord,
+    ) -> Result<()> {
         let state = self.state(envelope.state).await?;
         let labels = self.view_label_manifest(envelope.labels).await?;
         let retained = RetainedSetStore::new(self.objects);
@@ -40,10 +133,10 @@ impl<O: ImmutableObjectStore> RepositoryReader<'_, O> {
             }
             self.view(label.view).await?;
         }
-        Ok(envelope)
+        Ok(())
     }
 }
-impl<O: ImmutableObjectStore, P: PublicationStore> RepositoryPublisher<'_, O, P> {
+impl<'a, O: ImmutableObjectStore, P: PublicationStore> RepositoryPublisher<'a, O, P> {
     pub async fn prepare_envelope(
         &self,
         state: RepositoryStateId,
@@ -67,7 +160,7 @@ impl<O: ImmutableObjectStore, P: PublicationStore> RepositoryPublisher<'_, O, P>
             .await?;
         let id = self.prepare_envelope_unchecked(state, labels.id()).await?;
         RepositoryReader::new(self.objects, self.content)
-            .validate_envelope_with_observer(id, observer)
+            .validate_durable_envelope(id, observer)
             .await?;
         Ok(id)
     }
@@ -96,25 +189,33 @@ impl<O: ImmutableObjectStore, P: PublicationStore> RepositoryPublisher<'_, O, P>
             .await?;
         Ok(envelope.id())
     }
-    /// Initialize a head for an envelope previously returned by `prepare_envelope`.
-    ///
-    /// The caller must not mutate the immutable stores between preparation and
-    /// this call. The publication store only receives the already authenticated ID.
-    pub async fn initialize_prepared_envelope(
+    /// Authenticate the first head's complete backing before initializing this
+    /// publisher's head store. Preserves the incoming generation.
+    pub async fn prepare_initial_head<F>(
         &self,
-        root: RepositoryEnvelopeId,
-    ) -> Result<RepositoryHead> {
-        let head = RepositoryHead::initial(root);
-        self.publications.initialize(head)?;
-        Ok(head)
+        head: RepositoryHead,
+        observer: F,
+    ) -> Result<PreparedInitialHead<'a, P>>
+    where
+        F: FnMut(crate::RepositoryValidationPhase),
+    {
+        let objects = RepositoryReader::new(self.objects, self.content)
+            .admit_durable_envelope(head.envelope, observer)
+            .await?;
+        Ok(PreparedInitialHead {
+            head,
+            publications: self.publications,
+            _objects: objects,
+            _content: self.content,
+        })
     }
 
     pub async fn initialize_envelope(&self, root: RepositoryEnvelopeId) -> Result<RepositoryHead> {
-        RepositoryReader::new(self.objects, self.content)
-            .validate_envelope(root)
-            .await?;
-        self.initialize_prepared_envelope(root).await
+        self.prepare_initial_head(RepositoryHead::initial(root), |_| {})
+            .await?
+            .initialize()
     }
+
     /// Explicit view-label publication. Ordinary model publication preserves
     /// the authenticated old manifest through `publish_root` instead.
     ///
@@ -129,9 +230,11 @@ impl<O: ImmutableObjectStore, P: PublicationStore> RepositoryPublisher<'_, O, P>
         if actual != expected {
             return Err(PublicationError::Stale { expected, actual }.into());
         }
-        RepositoryReader::new(self.objects, self.content)
-            .validate_increment(expected.envelope, root, IncrementBudget::STANDARD)
+        let objects = AdmittedObjects::new(self.objects)?;
+        RepositoryReader::new(&objects, self.content)
+            .validate_increment_mode(expected.envelope, root, IncrementBudget::STANDARD, false)
             .await?;
+        objects.finish()?;
         let proposed = expected.next(root)?;
         self.publications.compare_and_advance(expected, proposed)?;
         Ok(proposed)

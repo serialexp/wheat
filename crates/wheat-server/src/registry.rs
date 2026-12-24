@@ -309,7 +309,9 @@ impl Registry {
     /// A registry serving the repositories in `repos_dir` (a
     /// [`RepositoriesDirectory`]), each opened when first asked for (see
     /// [`DirectoryOpener`]). Fails when the directory's content store cannot be
-    /// opened, as when another process serves it.
+    /// opened, as when another process serves it. On macOS the content store
+    /// must already exist; initialize a new directory with
+    /// [`RepositoriesDirectory::initialize_content`] before serving it.
     pub fn from_repos_dir(
         repos_dir: &Path,
         limits: RegistryLimits,
@@ -564,8 +566,8 @@ pub struct DirectoryOpener {
 }
 
 impl DirectoryOpener {
-    /// Opens the content store of the repositories directory `root`, creating it if
-    /// there is none.
+    /// Opens the content store of the repositories directory `root`, holding it
+    /// for as long as the opener lives. On macOS this never creates the store.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, ObjectStoreError> {
         let repositories = RepositoriesDirectory::new(root);
         Ok(Self {

@@ -162,6 +162,10 @@ impl<O: ImmutableObjectStore> BatchObjectStore<O> {
 
 #[async_trait]
 impl<O: ImmutableObjectStore> ImmutableObjectStore for BatchObjectStore<O> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.backend.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,

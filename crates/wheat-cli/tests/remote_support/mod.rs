@@ -16,6 +16,7 @@ use serde_json::Value;
 use wheat_server::quiesce::Quiesced;
 use wheat_server::registry::Registry;
 use wheat_server::server::{ServerConfig, run_until};
+use wheat_store::RepositoriesDirectory;
 
 pub mod sides;
 
@@ -172,7 +173,15 @@ pub fn serve_store_configured(store: &Path, server: ServerConfig) -> Server {
     serve_registry(registry, store, server)
 }
 
-/// Serves every repository in the repositories directory `repos`; [`Server::url`]
+/// Creates a fresh repositories directory with its shared content initialized.
+pub fn create_repos_dir(repos: &Path) -> anyhow::Result<RepositoriesDirectory> {
+    fs::create_dir(repos)?;
+    let directory = RepositoriesDirectory::new(repos);
+    directory.initialize_content()?.close()?;
+    Ok(directory)
+}
+
+/// Serves every repository in an initialized repositories directory; [`Server::url`]
 /// names `team/repo`, which need not exist.
 pub fn serve_repos_dir(repos: &Path) -> Server {
     serve_repos_dir_configured(repos, ServerConfig::new())

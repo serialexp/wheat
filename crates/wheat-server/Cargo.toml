@@ -6,6 +6,8 @@ autotests = false
 
 [features]
 default = ["standalone"]
+# The integration harness can inject store publication failures in a child process.
+publication-test-faults = ["wheat-store/publication-test-faults"]
 # `heads::conformance`, a check an embedder runs against its own head store.
 conformance = []
 # TLS on the connections `server::run` accepts (`tls`, `ServerConfig::tls`). An
@@ -58,6 +60,7 @@ wheat-trace = { path = "../wheat-trace", optional = true }
 
 [dev-dependencies]
 futures = "0.3"
+object_store = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

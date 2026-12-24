@@ -81,7 +81,7 @@ async fn server(naming: Option<Arc<Recording>>) -> Server {
 /// given.
 async fn server_in(naming: Option<Arc<Recording>>, limit: Option<usize>) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(dir.path().join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.path().join("storage")).unwrap();
     let content = objects.content_store();
     let heads = LocalPublicationStore::new(dir.path().join("repository.head"));
     content.put(b"one").unwrap();

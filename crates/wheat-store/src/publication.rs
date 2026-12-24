@@ -79,6 +79,8 @@ pub enum PublicationError {
     Io(#[from] io::Error),
 }
 
+/// Low-level atomic head storage. Callers publishing a real head must first
+/// validate and durably store everything it names.
 pub trait PublicationStore {
     fn read(&self) -> Result<RepositoryHead, PublicationError>;
 
@@ -353,6 +355,19 @@ impl LocalPublicationStore {
         }
         Ok(())
     }
+}
+
+/// Records the first head inside an isolated stage using its held directory.
+/// A later terminal directory checkpoint must settle it before installation.
+pub(crate) fn initialize_private(
+    directory: &Directory,
+    name: &std::ffi::OsStr,
+    initial: RepositoryHead,
+) -> Result<(), PublicationError> {
+    let bytes =
+        encode_repository_head(&initial.record(Vec::new())).map_err(PublicationError::Encode)?;
+    directory.create_file(name)?.write_all(&bytes)?;
+    Ok(())
 }
 
 /// Initializes an unpublished, exclusively created repository head directory.

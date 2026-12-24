@@ -17,7 +17,7 @@ use crate::{
     BatchObjectStore, CollectableStructure, ContentStore, ContentStoreError, ImmutableObjectStore,
     ObjectStoreError, StoredInventory, StoredObject,
     batch::stored_object,
-    content_store::{ContentBackend, ContentItem, StoredContent},
+    content_store::{ContentItem, ContentReadBackend, StoredContent},
 };
 
 #[derive(Debug, Error)]
@@ -99,9 +99,9 @@ const WRITE_CONCURRENCY: usize = 8;
 /// [`RepositoryStore::put_publication`] as two writes, content then objects, for
 /// stores that keep them apart.
 ///
-/// Neither store says what it added, so each item is looked up first: one
-/// [`ContentStore::contains`] per content, which also skips writing what is there,
-/// and one [`ImmutableObjectStore::exists_many`] for the objects.
+/// Neither store says what it added. Skip content only with a checked closure
+/// from its write destination, and use [`ImmutableObjectStore::exists_many`]
+/// for structure accounting.
 pub async fn put_separately<O: ImmutableObjectStore + ?Sized>(
     objects_store: &O,
     content_store: &ContentStore,
@@ -110,10 +110,12 @@ pub async fn put_separately<O: ImmutableObjectStore + ?Sized>(
 ) -> Result<StoredWrite, RepositoryStoreError> {
     let mut write = StoredWrite::default();
     if !content.is_empty() {
+        let ids = content.iter().map(ContentItem::id).collect::<Vec<_>>();
+        let proven = content_store.prove_present_many(&ids)?;
         let mut seen = HashSet::with_capacity(content.len());
         let missing = content
             .iter()
-            .filter(|item| seen.insert(item.id()) && !content_store.contains(item.id()))
+            .filter(|item| seen.insert(item.id()) && proven.proof(item.id()).is_none())
             .copied()
             .collect::<Vec<_>>();
         content_store.put_many_with_bases(&missing, WRITE_CONCURRENCY)?;
@@ -159,6 +161,10 @@ impl<O> SeparateRepositoryStore<O> {
 
 #[async_trait]
 impl<O: ImmutableObjectStore> ImmutableObjectStore for SeparateRepositoryStore<O> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.objects.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -229,6 +235,10 @@ impl<P, C> NetworkStore<P, C> {
 
 #[async_trait]
 impl<P: RepositoryStore, C: RepositoryStore> ImmutableObjectStore for NetworkStore<P, C> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.pool.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -333,6 +343,10 @@ impl<T: RepositoryStore + ?Sized> RepositoryStore for Arc<T> {
 
 #[async_trait]
 impl ImmutableObjectStore for Box<dyn RepositoryStore> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        (**self).structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -517,15 +531,20 @@ impl<S: RepositoryStore> RepositoryStage<S> {
         id: ContentId,
         manifest: &ContentChunkManifestRecord,
     ) -> Result<(), RepositoryStoreError> {
-        if self.content.contains(id) {
+        if !self.staged.stored.must_replay_loose_dependencies()
+            && let Some(_proof) = self.staged.stored.prove_present(id)?
+        {
             return Ok(());
         }
+        // Check provisional bytes before persisting a stage. After its flush,
+        // only the backing store can authorize publishing the manifest.
         self.content.check_manifest(id, manifest)?;
         self.flush().await?;
+        self.staged.stored.check_manifest_for_write(id, manifest)?;
         let envelope = crate::codec::encode_chunked_envelope(manifest)
             .map_err(|error| crate::content_store::codec_error(id, usize::MAX, error))?;
         let bytes = envelope.len() as u64;
-        self.staged.stored.put_raw_envelope(id, envelope)?;
+        self.staged.stored.put_chunk_manifest(id, envelope)?;
         self.lock_stored()?.content.push((id, bytes));
         Ok(())
     }
@@ -698,6 +717,10 @@ impl<S> PendingView<'_, S> {
 
 #[async_trait]
 impl<S: RepositoryStore> ImmutableObjectStore for PendingView<'_, S> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.stage.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -744,6 +767,10 @@ impl<S: RepositoryStore> ImmutableObjectStore for PendingView<'_, S> {
 
 #[async_trait]
 impl<S: RepositoryStore> ImmutableObjectStore for RepositoryStage<S> {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        self.objects.structural_publication_store()
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -854,9 +881,10 @@ impl StagedContent {
     }
 }
 
-impl ContentBackend for StagedContent {
-    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
-        self.stored.put_many(contents, WRITE_CONCURRENCY)
+impl ContentReadBackend for StagedContent {
+    fn has_verified_input(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        let staged = self.lock()?.blobs.contains_key(&id);
+        Ok(staged || self.stored.has_verified_input(id)?)
     }
 
     fn get_stored(&self, id: ContentId) -> Result<StoredContent, ContentStoreError> {
@@ -869,30 +897,24 @@ impl ContentBackend for StagedContent {
     fn logical_length(&self, id: ContentId) -> Result<u64, ContentStoreError> {
         match self.staged(id)? {
             Some(blob) => Ok(blob.len() as u64),
-            None => self.stored.logical_length(id),
+            None => self.stored.observe().logical_length(id),
         }
-    }
-
-    fn put_raw_envelopes(
-        &self,
-        envelopes: &[(ContentId, Vec<u8>)],
-    ) -> Result<(), ContentStoreError> {
-        self.stored.put_raw_envelopes(envelopes, WRITE_CONCURRENCY)
-    }
-
-    fn supports_raw_envelopes(&self) -> bool {
-        self.stored.supports_raw_envelopes()
     }
 
     fn existing_ids(
         &self,
         candidates: &[ContentId],
     ) -> Option<Result<HashSet<ContentId>, ContentStoreError>> {
-        Some(self.stored.existing_ids(candidates).and_then(|mut found| {
-            let staged = self.lock()?;
-            found.extend(candidates.iter().filter(|id| staged.blobs.contains_key(id)));
-            Ok(found)
-        }))
+        Some(
+            self.stored
+                .observe()
+                .existing_ids(candidates)
+                .and_then(|mut found| {
+                    let staged = self.lock()?;
+                    found.extend(candidates.iter().filter(|id| staged.blobs.contains_key(id)));
+                    Ok(found)
+                }),
+        )
     }
 }
 
@@ -913,9 +935,9 @@ impl PendingContent {
     }
 }
 
-impl ContentBackend for PendingContent {
-    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
-        self.below.put_many(contents, WRITE_CONCURRENCY)
+impl ContentReadBackend for PendingContent {
+    fn has_verified_input(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        Ok(self.pending(id).is_some() || self.below.has_verified_input(id)?)
     }
 
     fn get_stored(&self, id: ContentId) -> Result<StoredContent, ContentStoreError> {
@@ -928,32 +950,26 @@ impl ContentBackend for PendingContent {
     fn logical_length(&self, id: ContentId) -> Result<u64, ContentStoreError> {
         match self.pending(id) {
             Some(blob) => Ok(blob.len() as u64),
-            None => self.below.logical_length(id),
+            None => self.below.observe().logical_length(id),
         }
-    }
-
-    fn put_raw_envelopes(
-        &self,
-        envelopes: &[(ContentId, Vec<u8>)],
-    ) -> Result<(), ContentStoreError> {
-        self.below.put_raw_envelopes(envelopes, WRITE_CONCURRENCY)
-    }
-
-    fn supports_raw_envelopes(&self) -> bool {
-        self.below.supports_raw_envelopes()
     }
 
     fn existing_ids(
         &self,
         candidates: &[ContentId],
     ) -> Option<Result<HashSet<ContentId>, ContentStoreError>> {
-        Some(self.below.existing_ids(candidates).map(|mut found| {
-            found.extend(candidates.iter().filter(|id| {
-                self.publications
-                    .iter()
-                    .any(|publication| publication.content.contains_key(id))
-            }));
-            found
-        }))
+        Some(
+            self.below
+                .observe()
+                .existing_ids(candidates)
+                .map(|mut found| {
+                    found.extend(candidates.iter().filter(|id| {
+                        self.publications
+                            .iter()
+                            .any(|publication| publication.content.contains_key(id))
+                    }));
+                    found
+                }),
+        )
     }
 }

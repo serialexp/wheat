@@ -127,11 +127,32 @@ impl RepositoriesDirectory {
         self.root.join(CONTENT)
     }
 
-    /// Opens the content store, creating it if there is none. Only its content is
-    /// used. It stays locked against other opens until closed or dropped, so one
-    /// process serves the directory.
+    /// Opens shared content (existing-only on macOS); on Linux the stock
+    /// open still creates it if absent. The store holds its lock until closed.
     pub fn open_content(&self) -> Result<PackedObjectStore, ObjectStoreError> {
         PackedObjectStore::open(self.content())
+    }
+
+    /// Creates shared content only for a new repositories directory. Never
+    /// substitutes empty storage for a removed store with dependent repositories.
+    pub fn initialize_content(&self) -> Result<PackedObjectStore, ObjectStoreError> {
+        let root = self.store_directory(false)?;
+        for name in [NAMES, NETWORKS, crate::network_import::IMPORTS] {
+            if root.contains(OsStr::new(name))? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "repositories directory already has repository state",
+                )
+                .into());
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return PackedObjectStore::create_in(
+            &crate::PrivateDirectory::from_held(root),
+            &self.content(),
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
 
     /// Where the repository `name` (`owner/repo`) is, or `None` when there is none.

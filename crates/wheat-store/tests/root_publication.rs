@@ -45,6 +45,10 @@ fn predecessor_edits(repo: &Repository, revision: RevisionId) -> Vec<EditId> {
 struct ClaimsPresent(LooseObjectStore);
 #[async_trait]
 impl ImmutableObjectStore for ClaimsPresent {
+    fn structural_publication_store(&self) -> Option<&dyn wheat_store::StructuralPublicationStore> {
+        self.0.structural_publication_store()
+    }
+
     async fn put_if_absent(&self, id: ObjectId, bytes: &[u8]) -> Result<(), ObjectStoreError> {
         self.0.put_if_absent(id, bytes).await
     }
@@ -97,6 +101,88 @@ async fn root_publication_rejects_missing_descendant_even_when_head_requests_cla
         .await
         .unwrap();
     assert!(publisher.initialize_root(closure.state.id).await.is_ok());
+}
+
+#[tokio::test]
+async fn prepared_initial_head_initializes_only_its_bound_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = LooseObjectStore::new(dir.path().join("objects"));
+    let content = ContentStore::new(dir.path().join("content"));
+    let heads = LocalPublicationStore::new(dir.path().join("head"));
+    let publisher = RepositoryPublisher::new(&objects, &content, &heads);
+    let closure = publisher
+        .prepare(&Repository::new(Tree::new()))
+        .await
+        .unwrap();
+    let labels = ViewLabelManifestRecord {
+        labels: Default::default(),
+    };
+    let envelope = publisher
+        .stage_envelope(closure.state.id, &labels)
+        .await
+        .unwrap();
+    let proposed = RepositoryHead::initial(envelope);
+
+    let other = tempfile::tempdir().unwrap();
+    let other_objects = LooseObjectStore::new(other.path().join("objects"));
+    let other_heads = LocalPublicationStore::new(other.path().join("head"));
+    assert!(matches!(heads.read(), Err(PublicationError::Missing)));
+    assert!(matches!(other_heads.read(), Err(PublicationError::Missing)));
+    assert!(matches!(
+        other_objects.get(envelope.into()).await,
+        Err(ObjectStoreError::Missing(id)) if id == envelope.into()
+    ));
+
+    let prepared = publisher
+        .prepare_initial_head(proposed, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(prepared.initialize().unwrap(), proposed);
+    assert_eq!(heads.read().unwrap(), proposed);
+    assert!(matches!(other_heads.read(), Err(PublicationError::Missing)));
+}
+
+/// Preparing a first head reserves nothing: whichever is installed first stays.
+#[tokio::test]
+async fn a_prepared_initial_head_cannot_replace_one_installed_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = LooseObjectStore::new(dir.path().join("objects"));
+    let content = ContentStore::new(dir.path().join("content"));
+    let heads = LocalPublicationStore::new(dir.path().join("head"));
+    let publisher = RepositoryPublisher::new(&objects, &content, &heads);
+    let repository = Repository::new(Tree::new());
+    let closure = publisher.prepare(&repository).await.unwrap();
+    let unlabelled = ViewLabelManifestRecord {
+        labels: Default::default(),
+    };
+    let labelled = ViewLabelManifestRecord::new([("main", repository.base_view().id)]).unwrap();
+    let late = publisher
+        .stage_envelope(closure.state.id, &unlabelled)
+        .await
+        .unwrap();
+    let winner = publisher
+        .stage_envelope(closure.state.id, &labelled)
+        .await
+        .unwrap();
+
+    let prepared = publisher
+        .prepare_initial_head(RepositoryHead::initial(late), |_| {})
+        .await
+        .unwrap();
+    let installed = publisher.initialize_envelope(winner).await.unwrap();
+
+    let refused = prepared.initialize();
+    assert!(
+        matches!(
+            refused,
+            Err(RepositoryPublicationError::Head(PublicationError::Stale {
+                expected,
+                actual,
+            })) if expected == RepositoryHead::initial(late) && actual == installed
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(heads.read().unwrap(), installed);
 }
 
 #[tokio::test]

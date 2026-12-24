@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     ffi::OsStr,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -27,6 +27,10 @@ use wheat_core::{
     encode_segment_index_page, validate_canonical_object,
 };
 
+use super::content_read::{
+    BlockCache, BlockSource, ContentRange, SelectedBlockRecord, SelectedLink,
+    SelectedSegmentRecord, SelectedWhole,
+};
 use crate::codec::{self, Codec, PhysicalPayload};
 use crate::{Durability, delta, directory_fs::PrivateDirectory};
 use crate::{ObjectKind, ObjectStoreError};
@@ -726,7 +730,9 @@ pub(crate) fn emit_cumulative_tail(
 }
 
 pub(crate) struct SegmentReader {
-    file: File,
+    /// Shared with every selection taken from this reader. Reads after `open`
+    /// are positioned, so they never contend on the handle's cursor.
+    file: Arc<File>,
     id: SegmentId,
     metadata: SegmentMetadata,
     entries_by_key: Vec<SegmentIndexEntry>,
@@ -739,14 +745,16 @@ pub(crate) struct SegmentReader {
     block_logical_lengths: Vec<usize>,
     /// Decompressed blocks keyed by physical offset, with FIFO insertion order
     /// so eviction never scans the map on the lookup path.
-    block_cache: HashMap<u64, Vec<u8>>,
-    block_cache_order: VecDeque<u64>,
-    block_cache_bytes: usize,
+    block_cache: Arc<BlockCache>,
 }
 
 impl SegmentReader {
     /// Opens and fully authenticates the body once. Payloads are not retained.
     pub(crate) fn open(mut file: File) -> Result<Self, SegmentError> {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        super::trace::test_content_reads::observe(
+            super::trace::test_content_reads::ReadWork::SealedAuthentication,
+        );
         let actual_len = file.metadata()?.len();
         // Bound all subsequent allocations, including a forged directory length.
         const MAX_PHYSICAL_BYTES: u64 =
@@ -879,20 +887,20 @@ impl SegmentReader {
             compute_block_logical_offsets(&all_entries)?;
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
             id: footer.segment_id(),
             metadata: metadata(&footer),
             entries_by_key: all_entries,
             block_logical_offsets,
             block_logical_lengths,
-            block_cache: HashMap::new(),
-            block_cache_order: VecDeque::new(),
-            block_cache_bytes: 0,
+            block_cache: Arc::new(BlockCache::new(BLOCK_CACHE_BUDGET_BYTES)),
         })
     }
 
-    pub(super) fn into_file(self) -> File {
-        self.file
+    /// The authenticated file alone. A selection still in flight keeps the
+    /// shared handle, so this then takes a second descriptor for the same file.
+    pub(super) fn into_file(self) -> io::Result<File> {
+        Arc::try_unwrap(self.file).or_else(|shared| shared.try_clone())
     }
 
     pub(crate) fn id(&self) -> SegmentId {
@@ -912,23 +920,6 @@ impl SegmentReader {
     /// than retaining the reader's normal bounded working set.
     pub(crate) fn clear_block_cache(&mut self) {
         self.block_cache.clear();
-        self.block_cache_order.clear();
-        self.block_cache_bytes = 0;
-    }
-
-    fn cache_block(&mut self, block_offset: u64, block: Vec<u8>) {
-        let block_bytes = block.len();
-        while self.block_cache_bytes.saturating_add(block_bytes) > BLOCK_CACHE_BUDGET_BYTES {
-            let Some(evicted_offset) = self.block_cache_order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.block_cache.remove(&evicted_offset) {
-                self.block_cache_bytes -= evicted.len();
-            }
-        }
-        self.block_cache_bytes += block_bytes;
-        self.block_cache_order.push_back(block_offset);
-        self.block_cache.insert(block_offset, block);
     }
 
     /// Returns the authenticated index entry for a key without reading its payload.
@@ -937,6 +928,115 @@ impl SegmentReader {
             .binary_search_by_key(&(namespace, digest), key)
             .ok()
             .map(|index| &self.entries_by_key[index])
+    }
+
+    pub(super) fn select_content(
+        &mut self,
+        digest: [u8; 32],
+    ) -> Result<
+        Option<(
+            SegmentIndexEntry,
+            super::content_read::SelectedSegmentContent,
+        )>,
+        SegmentError,
+    > {
+        let Some(index) = self
+            .entries_by_key
+            .binary_search_by_key(&(CONTENT_NAMESPACE, digest), key)
+            .ok()
+        else {
+            return Ok(None);
+        };
+        let entry = &self.entries_by_key[index];
+        let selected = super::content_read::SelectedSegmentContent::shared(entry, &self.file)?;
+        Ok(Some((entry.clone(), selected)))
+    }
+
+    /// Binds a record to the bounded physical sources that rebuild it, without
+    /// reading any of them: at most `SEGMENT_MAX_DELTA_DEPTH + 1` index
+    /// searches, and one cache probe for a block-compressed whole record.
+    pub(super) fn select_record(
+        &self,
+        namespace: u8,
+        digest: [u8; 32],
+    ) -> Result<Option<(&SegmentIndexEntry, SelectedSegmentRecord)>, SegmentError> {
+        let Ok(index) = self
+            .entries_by_key
+            .binary_search_by_key(&(namespace, digest), key)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            &self.entries_by_key[index],
+            self.select_index(index)?,
+        )))
+    }
+
+    /// `open` proved every link's base is in this segment with a depth exactly
+    /// one lower, so the walk ends within [`SEGMENT_MAX_DELTA_DEPTH`] links.
+    fn select_index(&self, index: usize) -> Result<SelectedSegmentRecord, SegmentError> {
+        let mut links = Vec::new();
+        let mut cursor = index;
+        while let Some(base) = self.entries_by_key[cursor].delta_base {
+            if links.len() == SEGMENT_MAX_DELTA_DEPTH as usize {
+                return Err(SegmentError::Format("delta chain exceeds depth limit"));
+            }
+            let entry = &self.entries_by_key[cursor];
+            links.push(SelectedLink {
+                codec: entry.codec,
+                logical_length: entry.logical_length,
+                range: ContentRange::shared(&self.file, entry.offset, entry.stored_length)?,
+            });
+            cursor = self
+                .entries_by_key
+                .binary_search_by_key(&(METADATA_NAMESPACE, base), key)
+                .map_err(|_| SegmentError::Format("delta base is not in the segment"))?;
+        }
+        // Patches apply from the whole record upward.
+        links.reverse();
+        Ok(SelectedSegmentRecord::new(
+            self.entries_by_key[index].clone(),
+            self.select_whole(cursor)?,
+            links,
+        ))
+    }
+
+    fn select_whole(&self, index: usize) -> Result<SelectedWhole, SegmentError> {
+        let entry = &self.entries_by_key[index];
+        let codec = Codec::from_byte(entry.codec)?;
+        if codec.is_delta() {
+            return Err(SegmentError::Format("delta entry read as a whole record"));
+        }
+        if codec != Codec::ZstdBlock {
+            return Ok(SelectedWhole::Record {
+                codec: entry.codec,
+                logical_length: entry.logical_length,
+                range: ContentRange::shared(&self.file, entry.offset, entry.stored_length)?,
+            });
+        }
+        let read_limit = |_| SegmentError::ReadLimit {
+            minimum: usize::MAX,
+        };
+        // The block's exact aggregate logical size and this record's place in
+        // it both come from the authenticated index. A warm block is shared; a
+        // cold one is decompressed, and cached, by whoever reads the selection.
+        let source = match self.block_cache.get(entry.offset) {
+            Some(block) => BlockSource::Warm(block),
+            None => BlockSource::Cold(ContentRange::shared(
+                &self.file,
+                entry.offset,
+                entry.stored_length,
+            )?),
+        };
+        Ok(SelectedWhole::Block(SelectedBlockRecord {
+            cache: Arc::clone(&self.block_cache),
+            block_offset: entry.offset,
+            block_logical_length: self.block_logical_lengths[index],
+            within_block_offset: usize::try_from(self.block_logical_offsets[index])
+                .map_err(read_limit)?,
+            logical_length: usize::try_from(entry.logical_length).map_err(read_limit)?,
+            source,
+        }))
     }
 
     /// Returns the authenticated index entry and its logically verified payload.
@@ -963,99 +1063,8 @@ impl SegmentReader {
                 minimum: logical_length,
             });
         }
-        let bytes = if self.entries_by_key[index].delta_base.is_some() {
-            self.resolve_delta(index)?
-        } else {
-            self.read_whole(index)?
-        };
-        let payload = verify_logical(&self.entries_by_key[index], bytes)?;
+        let payload = self.select_index(index)?.read()?;
         Ok(Some((&self.entries_by_key[index], payload)))
-    }
-
-    /// Logical bytes of a whole (non-delta) entry, unverified.
-    fn read_whole(&mut self, index: usize) -> Result<Vec<u8>, SegmentError> {
-        // Copy the authenticated entry so block-cache mutation does not retain
-        // an immutable borrow of the reader across eviction/insertion.
-        let entry = self.entries_by_key[index].clone();
-        let logical_length =
-            usize::try_from(entry.logical_length).map_err(|_| SegmentError::ReadLimit {
-                minimum: usize::MAX,
-            })?;
-        let codec = Codec::from_byte(entry.codec)?;
-        if codec.is_delta() {
-            return Err(SegmentError::Format("delta entry read as a whole record"));
-        }
-        if codec != Codec::ZstdBlock {
-            let stored = read_range(&mut self.file, entry.offset, entry.stored_length)?;
-            return Ok(codec::decode(
-                codec,
-                stored,
-                entry.logical_length,
-                logical_length,
-            )?);
-        }
-        let block_offset = entry.offset;
-        let within_block_offset =
-            usize::try_from(self.block_logical_offsets[index]).map_err(|_| {
-                SegmentError::ReadLimit {
-                    minimum: usize::MAX,
-                }
-            })?;
-        // Decompress and cache the block using its exact authenticated
-        // aggregate logical size. Cache hits are O(1); FIFO eviction is
-        // proportional only to the number of blocks actually evicted.
-        if !self.block_cache.contains_key(&block_offset) {
-            let compressed = read_range(&mut self.file, block_offset, entry.stored_length)?;
-            let decompressed = codec::decode_block(&compressed, self.block_logical_lengths[index])?;
-            self.cache_block(block_offset, decompressed);
-        }
-        let block = &self.block_cache[&block_offset];
-        let end = within_block_offset
-            .checked_add(logical_length)
-            .ok_or(SegmentError::Format("block record overflows"))?;
-        if end > block.len() {
-            return Err(SegmentError::Format(
-                "block record exceeds decompressed block",
-            ));
-        }
-        Ok(block[within_block_offset..end].to_vec())
-    }
-
-    /// Rebuilds a delta entry from the whole record at the bottom of its chain.
-    /// `open` proved every link's base is in this segment with a depth exactly
-    /// one lower, so the walk ends within [`SEGMENT_MAX_DELTA_DEPTH`] links.
-    /// Each patch is bounded by, and must produce exactly, its link's
-    /// authenticated logical length; the caller verifies the final object ID.
-    fn resolve_delta(&mut self, index: usize) -> Result<Vec<u8>, SegmentError> {
-        let mut chain = [0_usize; SEGMENT_MAX_DELTA_DEPTH as usize];
-        let mut links = 0;
-        let mut cursor = index;
-        while let Some(base) = self.entries_by_key[cursor].delta_base {
-            if links == chain.len() {
-                return Err(SegmentError::Format("delta chain exceeds depth limit"));
-            }
-            chain[links] = cursor;
-            links += 1;
-            cursor = self
-                .entries_by_key
-                .binary_search_by_key(&(METADATA_NAMESPACE, base), key)
-                .map_err(|_| SegmentError::Format("delta base is not in the segment"))?;
-        }
-        let mut bytes = self.read_whole(cursor)?;
-        for &link in chain[..links].iter().rev() {
-            let entry = &self.entries_by_key[link];
-            let (offset, stored_length, logical_length) =
-                (entry.offset, entry.stored_length, entry.logical_length);
-            let codec = Codec::from_byte(entry.codec)?;
-            let target_length =
-                usize::try_from(logical_length).map_err(|_| SegmentError::ReadLimit {
-                    minimum: usize::MAX,
-                })?;
-            let stored = read_range(&mut self.file, offset, stored_length)?;
-            let patch = codec::decode_segment_delta_patch(codec, stored, logical_length)?;
-            bytes = delta::apply_delta(&bytes, &patch, target_length, target_length)?;
-        }
-        Ok(bytes)
     }
 
     #[cfg(test)]
@@ -1234,6 +1243,10 @@ pub(super) fn verify_payload(
             .map(VerifiedPayload::Content)
             .map_err(|_| SegmentError::ObjectDigest),
         METADATA_NAMESPACE => {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            super::trace::test_content_reads::observe(
+                super::trace::test_content_reads::ReadWork::PackedMetadataVerify(bytes.len()),
+            );
             if ObjectId::of_canonical_bytes(&bytes).as_bytes() != &digest {
                 return Err(SegmentError::ObjectDigest);
             }
@@ -1294,6 +1307,10 @@ fn read_range(file: &mut File, offset: u64, length: u64) -> Result<Vec<u8>, Segm
     let mut bytes = vec![0; size];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut bytes)?;
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    super::trace::test_content_reads::observe(
+        super::trace::test_content_reads::ReadWork::SegmentRangeRead,
+    );
     Ok(bytes)
 }
 
@@ -1660,19 +1677,21 @@ mod tests {
 
     #[test]
     fn block_cache_stays_within_its_byte_budget_without_map_scans() {
-        let segment = build(&[b"payload"]);
-        let mut reader = SegmentReader::open(segment.file.reopen().unwrap()).unwrap();
+        let cache = BlockCache::new(BLOCK_CACHE_BUDGET_BYTES);
         let block_size = codec::MAX_BLOCK_LOGICAL_BYTES / 4;
         for offset in 0..32_u64 {
-            reader.cache_block(offset, vec![0; block_size]);
-            assert!(reader.block_cache_bytes <= BLOCK_CACHE_BUDGET_BYTES);
-            assert_eq!(
-                reader.block_cache_bytes,
-                reader.block_cache.values().map(Vec::len).sum::<usize>()
-            );
+            cache.insert(offset, vec![0; block_size]);
+            let (_, _, accounted, resident) = cache.test_usage();
+            assert!(accounted <= BLOCK_CACHE_BUDGET_BYTES);
+            assert_eq!(accounted, resident);
         }
-        assert!(reader.block_cache.len() < 32);
-        assert_eq!(reader.block_cache.len(), reader.block_cache_order.len());
+        let (blocks, queued, _, _) = cache.test_usage();
+        assert!(blocks < 32);
+        assert_eq!(blocks, queued);
+        // A block cached twice stays one entry, so eviction accounting holds.
+        let first = cache.insert(31, vec![1; block_size]);
+        assert_eq!(first[0], 0);
+        assert_eq!(cache.test_usage().0, blocks);
     }
 
     #[test]

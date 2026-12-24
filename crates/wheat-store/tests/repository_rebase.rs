@@ -2,9 +2,13 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
+use object_store::memory::InMemory;
 use wheat_core::*;
 use wheat_store::*;
 
@@ -35,7 +39,7 @@ fn exact(path: &str, expected: Option<&[u8]>, replacement: &[u8]) -> RevisionEdi
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    objects: LooseObjectStore,
+    objects: ObjectStoreAdapter,
     content: ContentStore,
     heads: LocalPublicationStore,
     base: ViewId,
@@ -47,8 +51,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let objects =
-            LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred);
+        // In memory: a loose store would sync each record of the history on its own.
+        let objects = ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects");
         let content = ContentStore::new(dir.path().join("content"));
         let heads = LocalPublicationStore::new(dir.path().join("head"));
         let repository = Repository::new(Tree::new());
@@ -72,11 +76,11 @@ impl Fixture {
         ChangeId::from_bytes((count << 80).to_be_bytes())
     }
 
-    fn mutator(&self) -> PersistedRepositoryMutator<'_, LooseObjectStore, LocalPublicationStore> {
+    fn mutator(&self) -> PersistedRepositoryMutator<'_, ObjectStoreAdapter, LocalPublicationStore> {
         PersistedRepositoryMutator::new(&self.objects, &self.content, &self.heads)
     }
 
-    fn reader(&self) -> RepositoryReader<'_, LooseObjectStore> {
+    fn reader(&self) -> RepositoryReader<'_, ObjectStoreAdapter> {
         RepositoryReader::new(&self.objects, &self.content)
     }
 

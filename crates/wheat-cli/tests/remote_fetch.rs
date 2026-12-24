@@ -6,7 +6,7 @@
 use crate::remote_support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use remote_support::{fails, git, ok, ok_json, serve, serve_store, workspace_store, write_config};
 
@@ -14,7 +14,7 @@ const COMMITS: usize = 80;
 
 /// Commits `COMMITS` changes to a Git repository under `root`, one file each, and
 /// returns it.
-fn git_history(root: &Path) -> std::path::PathBuf {
+fn git_history(root: &Path) -> PathBuf {
     let git_work = root.join("git-work");
     fs::create_dir_all(&git_work).unwrap();
     git(&git_work, &["init", "-q", "-b", "main"]);
@@ -305,9 +305,182 @@ fn a_fetch_that_keeps_local_work_stores_it_in_one_append() {
     ok(&reader, &reader_stores, &config, &["validate"]);
 }
 
-/// `--force` drops the local work and takes the remote as it is.
+/// A server holding a published file too large to be packed, and a reader cloned before
+/// it was published.
+struct LargeFilePublished {
+    server: remote_support::Server,
+    config: PathBuf,
+    reader: PathBuf,
+    reader_stores: PathBuf,
+    directory: tempfile::TempDir,
+}
+
+impl LargeFilePublished {
+    /// The writer publishes with the arguments `publish`.
+    fn new(publish: &[&str]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let config = root.join("config");
+        write_config(&config);
+        let server = serve(root, &config);
+        let clone = |name: &str| {
+            let workspace = root.join(name);
+            let stores = root.join(format!("{name}-stores"));
+            let clone = ["clone", &server.url, workspace.to_str().unwrap()];
+            ok(root, &stores, &config, &clone);
+            (workspace, stores)
+        };
+        let (writer, writer_stores) = clone("writer");
+        let (reader, reader_stores) = clone("reader");
+
+        // Incompressible.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let large: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        fs::write(writer.join("large.bin"), &large).unwrap();
+        for args in [
+            &["change", "new", "-m", "large"][..],
+            &["add", "large.bin"],
+            publish,
+        ] {
+            ok(&writer, &writer_stores, &config, args);
+        }
+        Self {
+            server,
+            config,
+            reader,
+            reader_stores,
+            directory,
+        }
+    }
+
+    /// Runs `wheat` with the flush of its large files failing, and requires that to be
+    /// what stops it.
+    fn fails_to_flush(&self, cwd: &Path, stores: &Path, args: &[&str]) {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wheat"))
+            .current_dir(cwd)
+            .args(args)
+            .env("WHEAT_STORE_HOME", stores)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env(
+                "WHEAT_PUBLICATION_TEST_FAIL_BARRIER",
+                "store.packed-loose-content.batch",
+            )
+            .env("WHEAT_PUBLICATION_TEST_FAIL_ERRNO", libc::EIO.to_string())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {printed}");
+        let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+        assert!(printed.contains(&error), "{args:?}: {printed}");
+    }
+
+    fn head(&self) -> Vec<u8> {
+        fs::read(workspace_store(&self.reader).join("repository.head")).unwrap()
+    }
+
+    fn reader_frontiers(&self) -> Vec<String> {
+        frontiers(&self.reader, &self.reader_stores, &self.config)
+    }
+
+    /// Runs the fetch `args` in the reader, first with a failing flush, which must leave
+    /// its head and frontiers alone, then again without. Returns what the second printed.
+    fn fetch_after_a_failed_flush(&self, args: &[&str]) -> serde_json::Value {
+        let (reader, stores) = (&self.reader, &self.reader_stores);
+        let before = self.head();
+        let frontiers = self.reader_frontiers();
+        self.fails_to_flush(reader, stores, args);
+        assert_eq!(self.head(), before, "{args:?} moved the head");
+        assert_eq!(self.reader_frontiers(), frontiers);
+
+        let fetched = ok_json(reader, stores, &self.config, args);
+        assert_eq!(fetched["up_to_date"], false, "{fetched}");
+        assert_ne!(self.head(), before);
+        ok(reader, stores, &self.config, &["validate"]);
+        fetched
+    }
+}
+
+/// The transfer arrives whole, but the flush that would make its large file durable
+/// fails. A fetch then leaves the head it had, and a clone leaves no store; both
+/// succeed when run again.
 #[test]
-fn a_forced_fetch_drops_local_work() {
+fn a_clone_or_fetch_that_cannot_flush_its_content_moves_no_head() {
+    let published = LargeFilePublished::new(&["publish"]);
+    published.fetch_after_a_failed_flush(&["fetch"]);
+
+    let root = published.directory.path();
+    let (late, late_stores) = (root.join("late"), root.join("late-stores"));
+    let clone = ["clone", &published.server.url, late.to_str().unwrap()];
+    published.fails_to_flush(root, &late_stores, &clone);
+    let left: Vec<_> = walk_files(&late_stores);
+    assert!(
+        !left.iter().any(|path| path.ends_with("repository.head")),
+        "{left:?}"
+    );
+    ok(root, &late_stores, &published.config, &clone);
+    ok(&late, &late_stores, &published.config, &["validate"]);
+}
+
+/// A forced fetch drops local work only once what replaces it is durable.
+#[test]
+fn a_forced_fetch_that_cannot_flush_its_content_keeps_the_head_and_local_work() {
+    let published = LargeFilePublished::new(&["publish", "--keep-label"]);
+    let (reader, stores) = (&published.reader, &published.reader_stores);
+    add_change(reader, stores, &published.config, "local");
+    let local = published.reader_frontiers();
+    assert_eq!(local.len(), 1, "{local:?}");
+
+    published.fetch_after_a_failed_flush(&["fetch", "--force"]);
+    let forced = published.reader_frontiers();
+    assert_eq!(forced.len(), 1, "{forced:?}");
+    assert_ne!(forced, local);
+}
+
+/// A fetch that joins local work with the remote's moves the head to the join only once
+/// both the transfer and the join are durable.
+#[test]
+fn a_fetch_joining_local_work_that_cannot_flush_its_content_moves_no_head() {
+    let published = LargeFilePublished::new(&["publish", "--keep-label"]);
+    let (reader, stores) = (&published.reader, &published.reader_stores);
+    add_change(reader, stores, &published.config, "local");
+    let local = published.reader_frontiers();
+    assert_eq!(local.len(), 1, "{local:?}");
+
+    let fetched = published.fetch_after_a_failed_flush(&["fetch"]);
+    assert_eq!(fetched["kept_local"], true, "{fetched}");
+    let joined = published.reader_frontiers();
+    assert_eq!(joined.len(), 2, "{joined:?}");
+    assert!(joined.contains(&local[0]), "{joined:?}");
+}
+
+/// Every file under `directory`, which need not exist.
+fn walk_files(directory: &Path) -> Vec<PathBuf> {
+    let mut pending = vec![directory.to_owned()];
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// `--force` validates the remote head before replacing local work, even when the
+/// remote has not moved since the clone.
+#[test]
+fn a_forced_fetch_validates_the_unchanged_remote_before_dropping_local_work() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let config = root.join("config");
@@ -325,8 +498,9 @@ fn a_forced_fetch_drops_local_work() {
 
     add_change(&workspace, &stores, &config, "dropped");
     assert_ne!(frontiers(&workspace, &stores, &config), published);
-    let forced = ok_json(&workspace, &stores, &config, &["fetch", "--force"]);
-    assert_eq!(forced["kept_local"], false, "{forced}");
+    let forced = span_names(&workspace, &stores, &config, &["fetch", "--force"]);
+    // The full verifier records this span once; incremental validation does not.
+    assert_eq!(count(&forced, "verify_lineage_semantics"), 1, "{forced:?}");
     assert_eq!(frontiers(&workspace, &stores, &config), published);
 }
 

@@ -844,10 +844,28 @@ async fn commit_batch(entry: &RepositoryEntry, batch: &Batch) -> Result<Durable,
                 .await?;
             checked = Some((head.envelope, target));
         }
-        let new_head = RepositoryHead {
-            generation: head.generation + 1,
-            envelope: target,
-        };
+        // A validated pending view is not publication authority. After the
+        // grouped store/seal (and any rejoin), check just the new structural
+        // graph against the destination before allowing a head or receipt.
+        let network = entry.network.clone();
+        crate::blocking::drive(move || async move {
+            RepositoryReader::new(&network, &network.content)
+                .require_admitted_structure(head.envelope, target)
+                .await
+        })
+        .await
+        .map_err(|error| CommitFailure::Internal(error.to_string()))?
+        .map_err(|error| CommitFailure::Failed {
+            head,
+            message: format!(
+                "admitting the sealed structural objects failed: {}",
+                chain(&error)
+            ),
+        })?;
+        let new_head = head.next(target).map_err(|error| CommitFailure::Failed {
+            head,
+            message: format!("numbering the new head failed: {error}"),
+        })?;
         let now = unix_seconds();
         let receipts: Vec<_> = batch
             .keys

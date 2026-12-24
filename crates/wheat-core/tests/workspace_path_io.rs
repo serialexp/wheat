@@ -46,9 +46,49 @@ const TEST_MODULES: &[(&str, &str, &str)] = &[
         "tests",
     ),
     (
+        "wheat-store/src/content_store/loose_dependency_tests.rs",
+        "wheat-store/src/content_store.rs",
+        "loose_dependency_tests",
+    ),
+    (
+        "wheat-store/src/content_store/loose_raw_retry_tests.rs",
+        "wheat-store/src/content_store.rs",
+        "loose_raw_retry_tests",
+    ),
+    (
+        "wheat-store/src/network_import/tests.rs",
+        "wheat-store/src/network_import.rs",
+        "tests",
+    ),
+    (
         "wheat-store/src/packed/catalog_tests.rs",
         "wheat-store/src/packed/mod.rs",
         "catalog_tests",
+    ),
+    (
+        "wheat-store/src/packed/catalog_publication_tests.rs",
+        "wheat-store/src/packed/catalog_tests.rs",
+        "publication_tests",
+    ),
+    (
+        "wheat-store/src/packed/catalog_strict_matrix_tests.rs",
+        "wheat-store/src/packed/catalog.rs",
+        "catalog_strict_matrix_tests",
+    ),
+    (
+        "wheat-store/src/packed/catalog_strict_tests.rs",
+        "wheat-store/src/packed/catalog.rs",
+        "strict_tests",
+    ),
+    (
+        "wheat-store/src/packed/catalog_open_recovery_tests.rs",
+        "wheat-store/src/packed/catalog.rs",
+        "open_recovery_tests",
+    ),
+    (
+        "wheat-store/src/packed/staged_locator_tests.rs",
+        "wheat-store/src/packed/staged_locator.rs",
+        "tests",
     ),
     (
         "wheat-store/src/loose_publication_tests.rs",
@@ -59,6 +99,16 @@ const TEST_MODULES: &[(&str, &str, &str)] = &[
         "wheat-store/src/packed/store_publication_tests.rs",
         "wheat-store/src/packed/store.rs",
         "publication_tests",
+    ),
+    (
+        "wheat-store/src/packed/publication_route_tests.rs",
+        "wheat-store/src/packed/store.rs",
+        "publication_route_tests",
+    ),
+    (
+        "wheat-store/src/packed/store_bootstrap_entry_tests.rs",
+        "wheat-store/src/packed/store.rs",
+        "store_bootstrap_entry_tests",
     ),
     (
         "wheat-trace/src/tests.rs",
@@ -127,9 +177,9 @@ fn load_inventory(inventory: &str) -> (Inventory<'_>, String) {
         }
         *allowed
             .entry(file)
-            .or_insert_with(BTreeMap::new)
+            .or_default()
             .entry(scope)
-            .or_insert_with(BTreeMap::new)
+            .or_default()
             .entry(call)
             .or_insert(0_usize) += 1;
     }
@@ -138,13 +188,7 @@ fn load_inventory(inventory: &str) -> (Inventory<'_>, String) {
 
 fn backend(file: &str) -> bool {
     // Client syscall boundary (including the OS-specific descriptor-to-path shim).
-    // Store backend walks from an OS root/CWD with nofollow, then takes leaf names
-    // relative to held handles. durability.rs is deliberately *not* exempt: it
-    // also takes ordinary paths for trusted store/private-stage operations.
-    matches!(
-        file,
-        "wheat-client/src/sys.rs" | "wheat-store/src/directory_fs.rs"
-    ) || file.starts_with("wheat-client/src/sys/")
+    file == "wheat-client/src/sys.rs" || file.starts_with("wheat-client/src/sys/")
 }
 
 #[test]
@@ -488,20 +532,44 @@ fn method_operation(name: &str, argc: usize) -> bool {
     (argc == 0 && path_method(name))
         || (argc == 1 && matches!(name, "open" | "create"))
         || matches!(name, "backup" | "restore")
+        || temporary_builder_operation(name)
         || ambient_opener(name)
 }
 
+// These select an explicit parent by pathname. Constructors using only the OS
+// temp directory are not a handoff of a caller-supplied parent to tempfile.
+fn temporary_builder_operation(name: &str) -> bool {
+    matches!(name, "tempfile_in" | "tempdir_in" | "make_in")
+}
+
+fn temporary_type(name: &str) -> bool {
+    matches!(name, "NamedTempFile" | "TempDir" | "SpooledTempFile")
+}
+
+fn sensitive_type(parts: &[&str]) -> bool {
+    let Some(&name) = parts.last() else {
+        return false;
+    };
+    temporary_type(name)
+        // Builder is generic: don't treat qualified builders from other crates
+        // as tempfile types. A bare Builder may be a transparent import.
+        || (name == "Builder" && matches!(parts, ["Builder"] | [.., "tempfile", "Builder"]))
+        || matches!(name, "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection")
+}
+
 fn sensitive_import(parts: &[&str], store: bool) -> bool {
-    (store
-        && matches!(
-            parts,
-            ["nix" | "rustix"]
-                | ["nix" | "rustix", "*"]
-                | ["nix", "unistd" | "fcntl" | "dir" | "sys"]
-                | ["nix", "unistd" | "fcntl" | "dir" | "sys", "*"]
-                | ["nix", "sys", "stat"]
-                | ["nix", "sys", "stat", "*"]
-        ))
+    sensitive_type(parts)
+        || matches!(parts, ["tempfile"] | ["tempfile", "*"])
+        || (store
+            && matches!(
+                parts,
+                ["nix" | "rustix"]
+                    | ["nix" | "rustix", "*"]
+                    | ["nix", "unistd" | "fcntl" | "dir" | "sys"]
+                    | ["nix", "unistd" | "fcntl" | "dir" | "sys", "*"]
+                    | ["nix", "sys", "stat"]
+                    | ["nix", "sys", "stat", "*"]
+            ))
         || matches!(
             parts,
             [
@@ -527,10 +595,6 @@ fn sensitive_import(parts: &[&str], store: bool) -> bool {
                     ..,
                     "os" | "unix" | "windows" | "fs" | "fs_utf8" | "path" | "ffi",
                     "*"
-                ]
-                | [
-                    ..,
-                    "File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"
                 ]
         )
 }
@@ -627,6 +691,13 @@ fn path_operation(parts: &[&str], store: bool) -> Option<&'static str> {
         return Some("libc path-opening API");
     }
     let [.., owner, _] = parts else { return None };
+    if (*owner == "tempfile"
+        && matches!(last, "tempfile_in" | "tempdir_in" | "spooled_tempfile_in"))
+        || (*owner == "Builder" && temporary_builder_operation(last))
+        || (temporary_type(owner) && matches!(last, "new_in" | "with_prefix_in" | "with_suffix_in"))
+    {
+        return Some("temporary creation by pathname");
+    }
     if (owner == &"File" && (last.starts_with("open") || last.starts_with("create")))
         || (owner == &"OpenOptions" && last == "open")
         || (owner == &"DirBuilder" && last == "create")
@@ -780,11 +851,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 .map(|part| ident(&part.ident))
                 .collect::<Vec<_>>();
             let parts = names.iter().map(String::as_str).collect::<Vec<_>>();
-            if matches!(
-                parts.last(),
-                Some(&("File" | "OpenOptions" | "DirBuilder" | "Path" | "PathBuf" | "Connection"))
-            ) && sensitive_import(&parts, self.store)
-            {
+            if sensitive_type(&parts) {
                 self.record(item.span(), TYPE_ALIAS);
             }
         }
@@ -954,6 +1021,60 @@ fn recognizes_qualified_free_functions_builders_and_path_methods() {
 }
 
 #[test]
+fn detects_temporary_creations_in_a_supplied_directory() {
+    for case in [
+        "tempfile::Builder::new().prefix(prefix).tempfile_in(root)?",
+        "builder.tempfile_in(root)?",
+        "Builder::tempfile_in(&builder, root)?",
+        "<tempfile::Builder>::tempfile_in(&builder, root)?",
+        "tempfile::tempfile_in(root)?",
+        "tempfile::tempdir_in(root)?",
+        "tempfile::Builder::tempdir_in(&builder, root)?",
+        "tempfile::Builder::new().tempdir_in(root)?",
+        "tempfile::Builder::new().make_in(root, create)?",
+        "NamedTempFile::new_in(root)?",
+        "tempfile::NamedTempFile::with_prefix_in(prefix, root)?",
+        "tempfile::TempDir::new_in(root)?",
+        "TempDir::with_suffix_in(suffix, root)?",
+        "tempfile::spooled_tempfile_in(limit, root)",
+        "tempfile::SpooledTempFile::new_in(limit, root)",
+        "assert!(builder.tempfile_in(root).is_ok())",
+        "macro_rules! create { ($root:expr) => { builder.tempfile_in($root) }; }",
+    ] {
+        let hits = scan("fixture.rs", &format!("fn example() {{ {case}; }}"));
+        assert_eq!(hits.len(), 1, "{case}: {hits:?}");
+    }
+}
+
+#[test]
+fn detects_temporary_creation_aliases_before_calls() {
+    for (case, kind) in [
+        ("use tempfile as scratch;", RAW_IMPORT),
+        ("extern crate tempfile as tf;", CRATE_ALIAS),
+        ("use tempfile::Builder as Build;", RAW_IMPORT),
+        ("use Builder as Build;", RAW_IMPORT),
+        ("type Build = tempfile::Builder;", TYPE_ALIAS),
+        ("type Build = Builder;", TYPE_ALIAS),
+        ("use tempfile::NamedTempFile as Scratch;", RAW_IMPORT),
+        ("use tempfile::TempDir as Scratch;", RAW_IMPORT),
+        ("type Scratch = tempfile::SpooledTempFile;", TYPE_ALIAS),
+        ("use tempfile::tempfile_in as create;", RAW_IMPORT),
+        ("use tempfile::tempdir_in;", RAW_IMPORT),
+        ("use tempfile::*;", RAW_IMPORT),
+        ("pub(crate) use tempfile::Builder;", RAW_REEXPORT),
+    ] {
+        let hits = scan("fixture.rs", case);
+        assert_eq!(hits.len(), 1, "{case}: {hits:?}");
+        assert_eq!(hits[0].kind, kind, "{case}: {hits:?}");
+    }
+}
+
+#[test]
+fn directory_backend_has_no_whole_file_exemption() {
+    assert!(!backend("wheat-store/src/directory_fs.rs"));
+}
+
+#[test]
 fn rejects_aliases_at_their_declaration_even_before_calls() {
     for (case, hit) in [
         (
@@ -1010,6 +1131,7 @@ fn keeps_platform_production_and_ignores_test_code_and_safe_calls() {
     let source = r#"
         use std::{fs::{self, File, OpenOptions}, os::unix::fs::MetadataExt as _};
         use rusqlite::Connection;
+        use tempfile::{Builder, NamedTempFile, TempDir};
         #[cfg(all(test, unix))] mod helper { fn temp() { std::fs::create_dir(path); } }
         #[cfg(test)] use std::fs::read;
         #[cfg(not(test))] fn production() { fs::read(path)?; }
@@ -1028,6 +1150,11 @@ fn keeps_platform_production_and_ignores_test_code_and_safe_calls() {
             let _ = std::io::Read::read(&mut fd, &mut bytes);
             let _ = cap_std::fs::Dir::from_std_file(fd);
             let _ = libc::fchdir(directory_fd);
+            let _ = tempfile::tempfile();
+            let _ = Builder::new().tempdir();
+            let _ = NamedTempFile::new();
+            let _ = TempDir::with_prefix("scratch");
+            let _ = Vec::new_in(allocator);
         }
     "#;
     let hits = scan("fixture.rs", source);

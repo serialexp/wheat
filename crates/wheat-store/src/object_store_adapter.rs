@@ -123,6 +123,10 @@ impl ObjectStoreAdapter {
 
 #[async_trait]
 impl ImmutableObjectStore for ObjectStoreAdapter {
+    fn structural_publication_store(&self) -> Option<&dyn crate::StructuralPublicationStore> {
+        Some(self)
+    }
+
     async fn put_if_absent(
         &self,
         id: ObjectId,
@@ -187,5 +191,11 @@ fn map_backend_error(error: object_store::Error, id: ObjectId) -> ObjectStoreErr
     match error {
         object_store::Error::NotFound { .. } => ObjectStoreError::Missing(id),
         error => ObjectStoreError::Backend(error.to_string()),
+    }
+}
+#[async_trait]
+impl crate::StructuralPublicationStore for ObjectStoreAdapter {
+    async fn get_admitted(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        self.read_and_verify(id).await
     }
 }

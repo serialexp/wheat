@@ -20,6 +20,12 @@ struct Meter {
 }
 #[async_trait]
 impl ImmutableObjectStore for Meter {
+    fn structural_publication_store(&self) -> Option<&dyn StructuralPublicationStore> {
+        self.inner
+            .structural_publication_store()
+            .map(|_| self as &dyn StructuralPublicationStore)
+    }
+
     async fn get(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let object = self.inner.get(id).await?;
@@ -83,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         output.display()
     );
     let objects = Meter {
-        inner: PackedObjectStore::open(output.join("storage"))?,
+        inner: PackedObjectStore::create(output.join("storage"))?,
         reads: AtomicU64::new(0),
         writes: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -163,4 +169,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("generation={} envelope={}", head.generation, head.envelope);
     Ok(())
+}
+#[async_trait]
+impl StructuralPublicationStore for Meter {
+    async fn get_admitted(&self, id: ObjectId) -> Result<StoredObject, ObjectStoreError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let object = self.inner.get_admitted(id).await?;
+        self.reads_by_kind[object.kind as usize - 1].fetch_add(1, Ordering::Relaxed);
+        Ok(object)
+    }
 }

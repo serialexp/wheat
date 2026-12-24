@@ -168,7 +168,7 @@ struct Import<'a> {
 
 impl<'a> Import<'a> {
     fn new(source: &'a Path, directory: &'a Path) -> Self {
-        let objects = PackedObjectStore::open(directory.join("storage")).unwrap();
+        let objects = PackedObjectStore::create(directory.join("storage")).unwrap();
         let content = objects.content_store();
         Self {
             source,

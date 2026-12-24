@@ -98,6 +98,9 @@ async fn assert_closure_reads_back(objects: &PackedObjectStore, closure: &Reposi
     for object in &closure.objects {
         let stored = objects.get(object.id).await.unwrap();
         assert_eq!(stored.canonical_bytes.as_ref(), object.bytes.as_slice());
+        // Admission rebuilds the same delta chains, from a selection made once.
+        let admitted = objects.get_admitted(object.id).await.unwrap();
+        assert_eq!(admitted, stored);
     }
     let content = objects.content_store();
     RepositoryReader::new(objects, &content)
@@ -132,7 +135,7 @@ async fn history_repack_writes_bounded_delta_chains_that_survive_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
-    let objects = PackedObjectStore::open(&storage).unwrap();
+    let objects = PackedObjectStore::create(&storage).unwrap();
     // More sequential views than one chain may hold, so chains restart whole.
     let closure = publish_history(&objects, &heads, 40).await;
 
@@ -168,7 +171,7 @@ async fn repack_absorbs_loose_metadata_and_retires_its_files() {
     let storage = directory.path().join("storage");
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
     // Everything over 256 bytes (every wide directory) is written loose.
-    let objects = PackedObjectStore::open_with_loose_threshold(&storage, 256).unwrap();
+    let objects = PackedObjectStore::create_with_loose_threshold(&storage, 256).unwrap();
     let closure = publish_history(&objects, &heads, 8).await;
     let loose_before = loose_metadata_files(&storage);
     assert!(loose_before >= 8, "{loose_before}");

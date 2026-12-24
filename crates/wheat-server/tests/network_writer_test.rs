@@ -36,6 +36,7 @@ fn repository(networks: &OpenNetworks<u32>, directory: &Path) -> Arc<RepositoryE
 #[tokio::test]
 async fn a_network_writer_holds_off_a_quiesce_until_it_is_dropped() {
     let directory = tempfile::tempdir().unwrap();
+    drop(PackedObjectStore::create(directory.path().join("storage")).unwrap());
     let networks = OpenNetworks::default();
     let writer = networks
         .acquire_network_writer(&1, opener(directory.path()))
@@ -82,6 +83,7 @@ async fn a_network_writer_holds_off_a_quiesce_until_it_is_dropped() {
 #[tokio::test]
 async fn a_network_writer_writes_to_the_network_and_keeps_it_open() {
     let directory = tempfile::tempdir().unwrap();
+    drop(PackedObjectStore::create(directory.path().join("storage")).unwrap());
     let networks = OpenNetworks::default();
     let writer = networks
         .acquire_network_writer(&1, opener(directory.path()))

@@ -140,11 +140,10 @@ pub fn pull(
         &objects,
         &repository.content,
         &repository.heads,
-        expected,
         mutation,
     ))?;
     runtime.block_on(objects.flush())?;
-    let head = finalize_mutation_publication(&repository.heads, publication)?;
+    let head = runtime.block_on(finalize_mutation_publication(publication))?;
     // The projection is only read from here on.
     drop(prepared);
 

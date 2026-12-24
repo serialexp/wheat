@@ -556,7 +556,7 @@ fn chunked_envelope(
     source: &ContentStore,
     id: ContentId,
 ) -> Result<Option<(Vec<u8>, u64)>, ContentRepackError> {
-    if source.logical_length(id)? <= CHUNKED_CONTENT_THRESHOLD {
+    if source.observe().logical_length(id)? <= CHUNKED_CONTENT_THRESHOLD {
         return Ok(None);
     }
     match source.stored(id)? {

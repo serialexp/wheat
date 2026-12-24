@@ -11,12 +11,7 @@
 //! head as a publish from the stage's base is, and makes the write's label changes
 //! there.
 
-use std::{
-    collections::BTreeSet,
-    future::Future,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use tokio::time::Instant;
 use tracing::{Instrument as _, debug_span, warn};
@@ -27,8 +22,8 @@ use wheat_core::{
 };
 use wheat_store::{
     ImmutableObjectStore as _, ObjectStoreError, PUBLISH_RECEIPT_RETENTION_SECONDS,
-    PersistedRepositoryMutator, PublicationError, PublicationStore, RepositoryHead,
-    RepositoryPublicationError, RepositoryReader, RepositoryStage, RepositoryUnionError,
+    PersistedRepositoryMutator, PublicationStore, RepositoryHead, RepositoryPublicationError,
+    RepositoryReader, RepositoryStage, RepositoryUnionError,
 };
 
 use crate::{
@@ -181,49 +176,7 @@ struct BuiltState {
 struct StageInner {
     stage: Arc<RepositoryStage<Network>>,
     base: RepositoryHead,
-    tip: StageHead,
-}
-
-/// A stage's tip, the head its builds read and publish to. Publishing to it moves it
-/// in memory; nothing about it is durable.
-#[derive(Debug)]
-pub struct StageHead(Mutex<RepositoryHead>);
-
-impl StageHead {
-    fn get(&self) -> RepositoryHead {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl PublicationStore for StageHead {
-    fn read(&self) -> Result<RepositoryHead, PublicationError> {
-        Ok(self.get())
-    }
-
-    fn initialize(&self, _: RepositoryHead) -> Result<(), PublicationError> {
-        Err(PublicationError::Io(std::io::Error::other(
-            "a stage starts on the head it was opened on",
-        )))
-    }
-
-    fn compare_and_advance(
-        &self,
-        expected: RepositoryHead,
-        proposed: RepositoryHead,
-    ) -> Result<(), PublicationError> {
-        let mut tip = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *tip != expected {
-            return Err(PublicationError::Stale {
-                expected,
-                actual: *tip,
-            });
-        }
-        if proposed.generation != expected.generation + 1 {
-            return Err(PublicationError::InvalidGeneration);
-        }
-        *tip = proposed;
-        Ok(())
-    }
+    tip: wheat_store::PrivateStageHead,
 }
 
 /// What a build is given: the stage, to read and to mutate.
@@ -232,7 +185,8 @@ pub struct StageBuilder {
 }
 
 /// The mutator a build is given, over the stage and its tip.
-pub type StageMutator<'a> = PersistedRepositoryMutator<'a, RepositoryStage<Network>, StageHead>;
+pub type StageMutator<'a> =
+    PersistedRepositoryMutator<'a, RepositoryStage<Network>, wheat_store::PrivateStageHead>;
 
 impl StageBuilder {
     /// The stage's tip: what a mutation is `expected` to build on.
@@ -244,11 +198,7 @@ impl StageBuilder {
     /// The store's mutator over the stage; its `publish` moves the tip.
     #[must_use]
     pub fn mutator(&self) -> StageMutator<'_> {
-        PersistedRepositoryMutator::new(
-            self.inner.stage.as_ref(),
-            self.inner.stage.content(),
-            &self.inner.tip,
-        )
+        PersistedRepositoryMutator::new_private_stage(self.inner.stage.as_ref(), &self.inner.tip)
     }
 
     /// The stage read: the durable store with what was built into it.
@@ -367,7 +317,7 @@ pub async fn open_stage(entry: &Arc<RepositoryEntry>) -> Result<ServerStage, Wri
                 STAGE_BYTES,
             )),
             base,
-            tip: StageHead(Mutex::new(base)),
+            tip: wheat_store::PrivateStageHead::new(base),
         }),
         opened,
         submitted: tokio::sync::Mutex::new(None),

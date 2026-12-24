@@ -6,13 +6,13 @@ use std::{
 
 use thiserror::Error;
 use wheat_store::{
-    Durability, LocalPublicationStore, ObjectStoreError, PackedObjectStore,
-    PackedStoreTraceSnapshot, RepositoryDirectory, RepositoryDirectoryError, RepositoryHead,
+    ObjectStoreError, PackedObjectStore, PackedStoreTraceSnapshot, RepositoryDirectory,
+    RepositoryDirectoryError, RepositoryHead,
 };
 
 use super::{
     FinalizeImportError, FinalizePhase, StagedImportError,
-    finalize::finalize_import_deferred_with_observer, stage_import_deferred,
+    finalize::finalize_private_import_with_observer, stage_import_deferred,
 };
 
 /// Stable coarse boundaries and bounded progress emitted by a traced atomic import.
@@ -181,11 +181,8 @@ where
             phase: AtomicImportPhase::OpenStore,
             elapsed: phase_started.elapsed(),
         });
-        let content = objects.content_store();
+        let target = pending.verified_commit_content(&objects)?;
         let journal = stage.root().join("import.sqlite");
-        let publications =
-            LocalPublicationStore::with_durability(stage.head(), Durability::Deferred);
-
         observer(AtomicImportEvent::PhaseStarted {
             phase: AtomicImportPhase::Stage,
         });
@@ -197,8 +194,7 @@ where
             let progress = stage_import_deferred(
                 git_path,
                 &journal,
-                &objects,
-                &content,
+                &target,
                 None,
                 &super::StageImportOptions::default(),
             )
@@ -234,12 +230,10 @@ where
             std::cell::Cell::new(None::<(wheat_store::RepositoryValidationPhase, Instant)>);
         let head = {
             let shared_observer = std::cell::RefCell::new(&mut observer);
-            let head = finalize_import_deferred_with_observer(
+            let head = finalize_private_import_with_observer(
                 git_path,
                 &journal,
-                &objects,
-                &content,
-                &publications,
+                &target,
                 working_branch,
                 |phase| {
                     if let (Some((previous, started)), Some(trace)) =
@@ -297,8 +291,7 @@ where
         // Finalization has just validated this exact envelope against the isolated
         // backing store. Close every content/SQLite/pack handle before the terminal
         // barrier so buffered writes and close errors cannot cross the atomic rename.
-        drop(content);
-        drop(publications);
+        drop(target);
         observer(AtomicImportEvent::PhaseStarted {
             phase: AtomicImportPhase::CloseStore,
         });

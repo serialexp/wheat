@@ -33,7 +33,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const REPO: &str = "team/repo";
 
 async fn setup_repo(dir: &std::path::Path) {
-    let objects = PackedObjectStore::open(dir.join("storage")).unwrap();
+    let objects = PackedObjectStore::create(dir.join("storage")).unwrap();
     let content = objects.content_store();
     let heads = wheat_store::LocalPublicationStore::new(dir.join("repository.head"));
     content.put(b"hello wheat").unwrap();

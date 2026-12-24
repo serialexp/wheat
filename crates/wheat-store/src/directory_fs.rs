@@ -106,6 +106,21 @@ mod platform {
             }
         }
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        pub(crate) fn read_private_file(&self) -> io::Result<File> {
+            let Self::File { parent, name } = self else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let file = open_file(*parent, name, OFlags::RDONLY)?;
+            if file.metadata()?.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    PrivateFileMultipleLinks,
+                ));
+            }
+            Ok(file)
+        }
+
         pub(crate) fn file_len(&self) -> io::Result<Option<u64>> {
             let Self::File { parent, name } = self else {
                 return Ok(None);
@@ -257,9 +272,14 @@ mod platform {
         }
 
         pub(super) fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
+            self.private_file_len(name).map(|len| len.is_some())
+        }
+
+        /// Check type, link count and size on the same leaf without opening it.
+        pub(crate) fn private_file_len(&self, name: &OsStr) -> io::Result<Option<u64>> {
             let stat = match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => stat,
-                Err(rustix::io::Errno::NOENT) => return Ok(false),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -274,7 +294,9 @@ mod platform {
                     PrivateFileMultipleLinks,
                 ));
             }
-            Ok(true)
+            u64::try_from(stat.st_size)
+                .map(Some)
+                .map_err(|_| io::ErrorKind::InvalidData.into())
         }
 
         pub(super) fn verify_path(&self, path: &Path) -> io::Result<()> {
@@ -310,6 +332,11 @@ mod platform {
                 Err(rustix::io::Errno::NOENT) => Ok(None),
                 Err(error) => Err(error.into()),
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn device(&self) -> io::Result<u64> {
+            Ok(device_number(fs::fstat(&self.0)?.st_dev))
         }
 
         pub(crate) fn contains(&self, name: &OsStr) -> io::Result<bool> {
@@ -824,6 +851,12 @@ pub struct PrivateDirectory {
 }
 
 impl PrivateDirectory {
+    /// Adopt an already held directory without reopening its pathname.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_held(directory: Directory) -> Self {
+        Self { directory }
+    }
+
     pub fn open(path: &Path, create: bool) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -884,6 +917,29 @@ impl PrivateDirectory {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn has_private_file(&self, name: &OsStr) -> io::Result<bool> {
         self.directory.has_private_file(name)
+    }
+
+    /// Compare the live SQLite leaf with its retained descriptor without
+    /// opening/closing an extra fd, which can release SQLite's locks.
+    pub(crate) fn verify_private_file(&self, name: &OsStr, witness: &File) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{self, AtFlags, FileType};
+            let entered = fs::statat(self.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let opened = fs::fstat(witness)?;
+            if FileType::from_raw_mode(entered.st_mode) != FileType::RegularFile
+                || entered.st_nlink != 1
+                || (entered.st_dev, entered.st_ino) != (opened.st_dev, opened.st_ino)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "private mark file changed",
+                ));
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (self, name, witness);
+        Ok(())
     }
 
     /// Use the same fixed macOS aliases as the descriptor walk. A library's
@@ -1034,6 +1090,15 @@ impl PrivateDirectory {
             }
             Ok(())
         }
+    }
+
+    /// Make every file and directory below here durable; see
+    /// [`crate::sync_staged_directory`]. Nothing may write there meanwhile.
+    pub(crate) fn sync_tree(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return crate::durability::sync_staged_handle(&self.directory);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        crate::sync_staged_directory(&self.path)
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
@@ -1229,12 +1294,12 @@ impl PrivateDirectory {
     pub(crate) fn unlink_open_file(&self, name: &OsStr, expected: &File) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            use rustix::fs::{AtFlags, fstat, statat};
+            use rustix::fs::{AtFlags, fstat};
             if Path::new(name).file_name() != Some(name) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let opened = fstat(expected)?;
-            let live = statat(&self.directory.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let live = rustix::fs::statat(&self.directory.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if (opened.st_dev, opened.st_ino) != (live.st_dev, live.st_ino) {
                 return Err(io::ErrorKind::InvalidData.into());
             }

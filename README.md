@@ -49,6 +49,23 @@ does the same for a tag pushed there: it runs the GitHub workflow through
 `gothab/github-dispatch` (push main to GitHub first) and publishes the gothab release.
 `ci.yml` (in both directories) lints, tests and type-checks for Windows on every push.
 
+## Serve a repositories directory
+
+On macOS, initialize shared content before creating repositories or starting
+`wheat-server --repos-dir`. Use an existing, new repositories directory:
+
+```sh
+mkdir ./repos
+wheat-server init-content --repos-dir ./repos
+wheat-server --repos-dir ./repos
+```
+
+`init-content` is available on macOS and Linux. It creates only the shared
+`content/` store and exits. It refuses to replace an existing store or initialize
+a directory with existing repository state; it is not a repair command. On Linux,
+ordinary `--repos-dir` startup still creates the content store automatically when
+missing.
+
 ## Build and test
 
 ```sh
@@ -93,7 +110,15 @@ Use it with one `--case`, since every case writes the same `WHEAT_TRACE` file.
 Each run writes `profile.json` (a Gothab profile report) and saves
 `bench/results/<profile>/<stamp>-<rev>.tsv`. Commit that file. To see what changed,
 run `just bench-compare OLD.tsv NEW.tsv`. Only compare runs from the same machine;
-the command warns when the CPU or case sizes differ.
+the command warns when the CPU, the case sizes or the scratch filesystem differ.
+
+Cases write under `WHEAT_BENCH_SCRATCH_ROOT`, or the system temporary directory, and
+each report records that filesystem as `scratch_fs`. The cases that build a history
+one publication at a time (such as `path_history`, `blame` and `checkpoint_stack`)
+sync at every one, which a disk makes slow: run those with the variable naming a
+directory on `tmpfs`, such as `/dev/shm`. Run the cases that copy, publish or import
+on a real disk. Never compare a time measured on `tmpfs` with one from a disk, or
+with a budget set on one.
 
 On Gothab, `gt profile wheat-quick` (or `wheat-gothab-workflow`) runs the profile on
 a pinned runner and uploads it. Results show under the repository's performance page.

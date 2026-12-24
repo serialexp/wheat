@@ -60,13 +60,17 @@ fn file_bytes(path: &Path) -> u64 {
         .sum()
 }
 
-/// What the store's files take, measured by listing them.
+/// What the store's files take, measured by listing them. The record of the last
+/// content check is not the store's state, and a repack writes one only when it took
+/// long enough for its files' times to be settled.
 fn listed(storage: &Path) -> StoredBytes {
     let packed = storage.join("packed");
+    let generations = storage.join("content-generations");
+    let checked = fs::metadata(generations.join("checked")).map_or(0, |file| file.len());
     StoredBytes {
         segments: file_bytes(&packed.join("segments")),
         active_segment: fs::metadata(packed.join("active.segment")).map_or(0, |file| file.len()),
-        content_generation: file_bytes(&storage.join("content-generations")),
+        content_generation: file_bytes(&generations) - checked,
         loose_objects: file_bytes(&storage.join("loose-objects")),
         loose_content: file_bytes(&storage.join("loose-content")),
     }
@@ -85,7 +89,8 @@ async fn stored_bytes_follow_writes_reopen_and_repack() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
-    let objects = PackedObjectStore::open_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
     assert_eq!(objects.stored_bytes().unwrap(), listed(&storage));
 
     publish(&objects, &heads).await;
@@ -118,17 +123,19 @@ async fn stored_bytes_follow_writes_reopen_and_repack() {
     assert_eq!(reopened.stored_bytes().unwrap(), repacked);
 }
 
-/// The catalog's index is derived: without it, open lists the loose directories
-/// once, and removes what crashed writes left there.
+/// A stock index is rebuilt. A strict locator may hold the only record of a
+/// pending loose mutation, so its loss cannot authorize relisting or cleanup.
 #[tokio::test]
-async fn a_lost_index_relists_the_loose_files() {
+async fn a_lost_locator_obeys_the_platform_recovery_policy() {
     let directory = tempfile::tempdir().unwrap();
     let storage = directory.path().join("storage");
     let heads = LocalPublicationStore::new(directory.path().join("repository.head"));
-    let objects = PackedObjectStore::open_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
+    let objects =
+        PackedObjectStore::create_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
     publish(&objects, &heads).await;
+    #[cfg(not(target_os = "macos"))]
     let written = objects.stored_bytes().unwrap();
-    drop(objects);
+    objects.close().unwrap();
 
     for name in [
         "catalog-locator.sqlite3",
@@ -156,8 +163,22 @@ async fn a_lost_index_relists_the_loose_files() {
     let unknown = shard.join(format!(".{prefix}{}.4242.0.tmp", "ab".repeat(31)));
     fs::write(&unknown, b"not a content temporary").unwrap();
 
-    let reopened = PackedObjectStore::open_with_loose_threshold(&storage, LOOSE_THRESHOLD).unwrap();
-    assert!(!leftover.exists());
+    let reopened = PackedObjectStore::open_with_loose_threshold(&storage, LOOSE_THRESHOLD);
+    #[cfg(target_os = "macos")]
+    {
+        assert!(matches!(
+            reopened,
+            Err(wheat_store::ObjectStoreError::Integrity(ref detail))
+                if detail.contains("established locator database missing")
+        ));
+        assert!(!storage.join("packed/catalog-locator.sqlite3").exists());
+        assert_eq!(fs::read(&leftover).unwrap(), b"a crashed content write");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let reopened = reopened.unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(reopened.stored_bytes().unwrap(), written);
+    }
     assert_eq!(fs::read(&unknown).unwrap(), b"not a content temporary");
-    assert_eq!(reopened.stored_bytes().unwrap(), written);
 }

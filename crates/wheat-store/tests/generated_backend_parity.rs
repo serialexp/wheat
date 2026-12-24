@@ -77,7 +77,7 @@ async fn loose_and_packed_case(entries: Vec<(String, [u8; 32])>) {
     let loose_dir = tempfile::tempdir().unwrap();
     let packed_dir = tempfile::tempdir().unwrap();
     let loose = LooseObjectStore::new(loose_dir.path());
-    let packed = PackedObjectStore::open(packed_dir.path()).unwrap();
+    let packed = PackedObjectStore::create(packed_dir.path().join("storage")).unwrap();
     let node = DirectoryNode::new(entries.into_iter().map(|(name, digest)| {
         (
             name,

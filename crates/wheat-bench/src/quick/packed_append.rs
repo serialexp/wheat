@@ -33,7 +33,8 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     for &count in counts {
         let fixtures = &fixtures[..count];
         let root = tempfile::tempdir_in(&context.scratch)?;
-        let store = PackedObjectStore::open(root.path())?;
+        let storage = root.path().join("storage");
+        let store = PackedObjectStore::create(&storage)?;
         let started = Instant::now();
         runtime.block_on(async {
             for fixture in fixtures {
@@ -46,7 +47,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
         let wall = started.elapsed().as_secs_f64();
         // Each append leaves the active segment complete and durable, so its size now
         // is the final active-segment size.
-        let segment = std::fs::metadata(root.path().join("packed/active.segment"))?.len();
+        let segment = std::fs::metadata(storage.join("packed/active.segment"))?.len();
         store.close()?;
 
         let step = format!("n{count}");

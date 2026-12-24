@@ -243,6 +243,8 @@ pub(crate) fn decode(
             "ZstdBlock codec requires block-level decoding, not per-record decode",
         ));
     }
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    crate::packed::observe_whole_payload_decode(logical_length);
     match decode_payload(codec, stored, logical_length, max)? {
         DecodedPayload::Content(bytes) => Ok(bytes),
         DecodedPayload::Delta { .. } => Err(CodecError::Format(
@@ -279,6 +281,8 @@ pub(crate) fn decode_block(
             "zstd block frame logical length differs",
         ));
     }
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    crate::packed::observe_metadata_block_decode(expected_logical_length);
     let output =
         zstd::bulk::decompress(compressed, expected_logical_length).map_err(CodecError::Zstd)?;
     if output.len() != expected_logical_length {

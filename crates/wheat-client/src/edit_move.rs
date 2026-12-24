@@ -95,7 +95,7 @@ pub fn place_path(
 ) -> Result<PathPlacement> {
     let length = |value: Option<FileValue>| -> Result<Option<u64>> {
         value
-            .map(|value| store.logical_length(value.content))
+            .map(|value| store.observe().logical_length(value.content))
             .transpose()
             .map_err(Into::into)
     };
@@ -231,7 +231,7 @@ pub fn place_path(
 /// `value` as a version to author: its bytes when it fits `max_input_bytes`, else the value.
 fn captured(store: &ContentStore, value: FileValue, max_input_bytes: usize) -> Result<Captured> {
     Ok(
-        if store.logical_length(value.content)? > max_input_bytes as u64 {
+        if store.observe().logical_length(value.content)? > max_input_bytes as u64 {
             Captured::Stored(value)
         } else {
             Captured::Bytes(FileBytes {
@@ -388,7 +388,7 @@ impl ContentSource for Replaying<'_> {
     fn logical_length(&mut self, id: ContentId) -> Result<Option<u64>, Self::Error> {
         match self.file {
             Some(content) if id == content.id() => Ok(Some(content.bytes().len() as u64)),
-            _ => self.store.logical_length(id).map(Some),
+            _ => self.store.observe().logical_length(id).map(Some),
         }
     }
 }

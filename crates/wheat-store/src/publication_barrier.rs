@@ -2,10 +2,9 @@
 
 use std::{fs::File, io};
 
-use crate::{
-    directory_fs::{Directory, PrivateDirectory},
-    durability::sync_directory_handle,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::directory_fs::Directory;
+use crate::{directory_fs::PrivateDirectory, durability::sync_directory_handle};
 
 /// Orders directory syncs before a terminal, same-volume regular-file barrier.
 ///
@@ -16,16 +15,40 @@ use crate::{
 /// both parents. A directory flush alone is insufficient on Darwin.
 #[must_use = "finish every successful publication before acknowledging it"]
 pub struct PublicationBarrier<'a> {
-    witness: &'a File,
+    witness: Witness<'a>,
     site: &'static str,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     device: u64,
     trace: crate::publication_record::BarrierTrace,
 }
 
+enum Witness<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl Witness<'_> {
+    fn file(&self) -> &File {
+        match self {
+            Self::Borrowed(file) => file,
+            Self::Owned(file) => file,
+        }
+    }
+}
+
+impl PublicationBarrier<'static> {
+    pub(crate) fn with_owned_witness(site: &'static str, file: File) -> io::Result<Self> {
+        Self::from_witness(site, Witness::Owned(file))
+    }
+}
+
 impl<'a> PublicationBarrier<'a> {
     pub fn new(site: &'static str, witness: &'a File) -> io::Result<Self> {
-        let metadata = witness.metadata()?;
+        Self::from_witness(site, Witness::Borrowed(witness))
+    }
+
+    fn from_witness(site: &'static str, witness: Witness<'a>) -> io::Result<Self> {
+        let metadata = witness.file().metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -82,6 +105,37 @@ impl<'a> PublicationBarrier<'a> {
         self.trace.record("file-mutation", None);
     }
 
+    /// Submit a held regular file's data without draining the device cache.
+    /// Finish the volume barrier separately, once all batch data and names
+    /// have been submitted. Do not call on a symlink or a different volume.
+    pub fn sync_regular_file(&self, file: &File) -> io::Result<()> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "publication input is not a regular file",
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.device != metadata.dev() {
+                return Err(io::Error::new(io::ErrorKind::CrossesDevices, self.site));
+            }
+        }
+        crate::publication_fault::before("durability.file-sync")?;
+        #[cfg(target_os = "macos")]
+        crate::durability::fsync(file)?;
+        #[cfg(not(target_os = "macos"))]
+        file.sync_all()?;
+        self.trace.record("file-synced", Some(&metadata));
+        Ok(())
+    }
+
+    pub(crate) fn sync_witness_file(&self) -> io::Result<()> {
+        self.sync_regular_file(self.witness.file())
+    }
+
     pub fn sync_directory(&self, directory: &File) -> io::Result<()> {
         let metadata = self.inspect_directory(directory)?;
         sync_directory_handle(directory)?;
@@ -109,6 +163,10 @@ impl<'a> PublicationBarrier<'a> {
     /// Sync a held directory and its reachable ancestors on this volume.
     /// Used at first publication, when an existing enclosing link may be the
     /// visible result of a failed setup operation rather than durable state.
+    ///
+    /// Not durable on Windows: there this and [`Self::sync_private_ancestors`] skip
+    /// the ancestors. That Wheat compiles for Windows says nothing about it; see
+    /// "Windows stores are not durable" in `TODO.md`.
     pub fn sync_held_ancestors(&self, directory: &File) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return self.sync_store_ancestors(&Directory(directory.try_clone()?));
@@ -123,34 +181,44 @@ impl<'a> PublicationBarrier<'a> {
         directory.sync()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn sync_store_ancestors(&self, directory: &Directory) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return directory.visit_ancestors(true, |directory| self.sync_directory(directory));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        directory.sync()
+        directory.visit_ancestors(true, |directory| self.sync_directory(directory))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn check_store_directory(&self, directory: &Directory) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return self.check_directory(directory.file());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = directory;
-            Ok(())
-        }
+        self.check_directory(directory.file())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn sync_store_directory(&self, directory: &Directory) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return self.sync_directory(directory.file());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        directory.sync()
+        self.sync_directory(directory.file())
     }
 
     /// Completes this durable boundary. On Linux, the preceding file and
     /// directory syncs already cover it, so this adds no kernel call.
     pub fn finish(self) -> io::Result<DurablePublication> {
+        self.complete(false)
+    }
+
+    /// Finish a boundary whose witness also contains new progress bytes.
+    /// On Darwin the full sync submits that inode's data and drains the
+    /// device queue. On Linux explicitly sync its data; directory fsyncs
+    /// alone cannot persist appended bytes.
+    pub fn finish_progress(self) -> io::Result<DurablePublication> {
+        self.complete(true)
+    }
+
+    fn complete(self, sync_progress: bool) -> io::Result<DurablePublication> {
         self.trace.record("device-barrier-start", None);
+        crate::publication_fault::before_named_barrier(self.site)?;
+        #[cfg(not(target_os = "macos"))]
+        if sync_progress {
+            self.witness.file().sync_data()?;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = sync_progress;
         self.flush()?;
         self.trace.finished();
         Ok(DurablePublication { trace: self.trace })
@@ -159,7 +227,7 @@ impl<'a> PublicationBarrier<'a> {
     fn flush(&self) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
-            crate::durability::full_sync(self.witness)?;
+            crate::durability::full_sync(self.witness.file())?;
             self.trace.record("F_FULLFSYNC", None);
             Ok(())
         }
@@ -222,6 +290,35 @@ mod tests {
         assert!(first.is_err() && retry.is_err());
         assert_eq!(seen, [DIR_SYNC, DIR_SYNC, DIR_SYNC, DIR_SYNC, FULL_SYNC]);
         operation().unwrap();
+    }
+
+    #[test]
+    fn publication_barrier_submits_regular_leaf_without_an_extra_device_flush() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let parent = File::open(root.path()).unwrap();
+        let witness = tempfile::tempfile_in(root.path()).unwrap();
+        let mut leaf = tempfile::tempfile_in(root.path()).unwrap();
+        leaf.write_all(b"one newly dirty staged leaf").unwrap();
+        let barrier = PublicationBarrier::new("test.staged-leaf", &witness).unwrap();
+        assert_eq!(
+            barrier.sync_regular_file(&parent).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let (result, sites) = capture(None, || {
+            barrier.sync_regular_file(&leaf)?;
+            barrier.sync_directory(&parent)?;
+            barrier.finish_progress()?.acknowledge();
+            Ok::<_, io::Error>(())
+        });
+        result.unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            sites,
+            ["durability.file-sync", DIR_SYNC, DIR_SYNC, FULL_SYNC]
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(sites, ["durability.file-sync", DIR_SYNC, FULL_SYNC]);
     }
 
     #[test]

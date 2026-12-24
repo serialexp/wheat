@@ -1,5 +1,6 @@
 //! Content retention facade and loose reference backend.
 use std::{
+    cell::Cell,
     collections::HashSet,
     ffi::OsStr,
     fs,
@@ -10,9 +11,15 @@ use std::{
 };
 
 use thiserror::Error;
-use wheat_core::{ContentChunkManifestRecord, ContentId, ContentMismatch, VerifiedContent};
+use wheat_core::{
+    ContentChunkManifestRecord, ContentId, ContentMismatch, PhysicalContentGeneration,
+    VerifiedContent,
+};
 
-use crate::{Durability, PublicationBarrier, codec, directory_fs::PrivateDirectory};
+use crate::{
+    ContentObservation, ContentPresenceBatch, ContentPresenceProof, Durability, PublicationBarrier,
+    codec, content_presence::PRESENCE_BATCH_KEYS, directory_fs::PrivateDirectory,
+};
 
 /// Content to store, with the content it is likely a small change of.
 #[derive(Clone, Copy, Debug)]
@@ -202,9 +209,108 @@ impl From<(codec::EnvelopeHeader, Vec<u8>)> for StoredContent {
     }
 }
 
-pub(crate) trait ContentBackend: std::fmt::Debug + Send + Sync {
-    /// Stores `contents`, which arrive verified and are not hashed again.
+/// One checked walk's packed authority. Unset until its first packed catalog
+/// admission; backends without a physical content generation leave it unset.
+///
+/// Every window that reads a dependency of one record (its manifest, parts, chunks
+/// and delta bases) binds the same epoch, and a window that finds another generation
+/// refuses with `WouldBlock`. The generation is enough, because nothing else removes
+/// content from a packed store:
+///
+/// - Only a repack drops a content record from a segment or retires loose content, and
+///   only what its new generation holds. It installs that generation in the same head.
+/// - A pool sweep rewrites segments but copies every content record. It leaves loose
+///   content and the generation alone, so a dependency found before it is still there
+///   after it, at a place the next window looks up afresh.
+/// - Appends and seals only add.
+///
+/// A generation is named by its number, which only grows, and its manifest's digest, so
+/// an equal epoch is the same content. Metadata has no such property: a sweep drops it.
+/// Structural admission therefore binds the catalog's representation epoch instead.
+pub(crate) type CheckedContentEpoch = Cell<Option<PhysicalContentGeneration>>;
+
+pub(crate) trait ContentWriteBackend: ContentReadBackend {
     fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError>;
+
+    /// The durably settled view of this backend, or an error while what it holds may
+    /// not have reached media. Nothing else admits or qualifies its content.
+    fn settled(&self) -> Result<Box<dyn SettledContentBackend + '_>, ContentStoreError>;
+
+    fn can_reuse_unpublished(&self, _id: ContentId) -> Result<bool, ContentStoreError> {
+        Err(deferred_backend_authority_error())
+    }
+
+    /// A checked read for the writer that owns this backend. It vouches for the
+    /// record's bytes, not for their durability.
+    fn get_checked_stored_for_write(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError>;
+
+    fn put_raw_envelopes(
+        &self,
+        _envelopes: &[(ContentId, Vec<u8>)],
+    ) -> Result<(), ContentStoreError> {
+        Err(ContentStoreError::Io(io::Error::other(
+            "put_raw_envelopes not supported by this backend",
+        )))
+    }
+
+    fn supports_raw_envelopes(&self) -> bool {
+        false
+    }
+}
+
+/// Content whose files are all durable: what a published head may depend on. See
+/// [`ContentWriteBackend::settled`].
+pub(crate) trait SettledContentBackend {
+    fn get_checked_stored(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError>;
+
+    fn prove_present_block(
+        &self,
+        ids: &[ContentId],
+        proven: &mut HashSet<ContentId>,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<(), ContentStoreError>;
+
+    fn qualify_block(
+        &self,
+        ids: &[ContentId],
+        authenticate: bool,
+        proven: &mut HashSet<ContentId>,
+    ) -> Result<(), ContentStoreError> {
+        let epoch = CheckedContentEpoch::default();
+        if !authenticate {
+            return self.prove_present_block(ids, proven, &epoch);
+        }
+        for &id in ids {
+            if proven.contains(&id) {
+                continue;
+            }
+            let first = match self.get_checked_stored(id, &epoch) {
+                Ok(stored) => stored,
+                Err(ContentStoreError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            ContentStore::verify_checked_record(id, first, |id| {
+                self.get_checked_stored(id, &epoch)
+            })?;
+            proven.insert(id);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) trait ContentReadBackend: std::fmt::Debug + Send + Sync {
+    /// Whether the stage owns verified input to write on flush; not a presence proof.
+    fn has_verified_input(&self, _id: ContentId) -> Result<bool, ContentStoreError> {
+        Ok(false)
+    }
 
     /// The content's record as stored: bytes the backend verified as it read them, or
     /// an envelope for `resolve_delta_chain` to resolve.
@@ -217,30 +323,8 @@ pub(crate) trait ContentBackend: std::fmt::Debug + Send + Sync {
         self.get_stored(id).map(|stored| stored.logical_length())
     }
 
-    /// Write pre-encoded envelope bytes directly to storage.
-    ///
-    /// Used for storing delta-encoded content where the envelope has already
-    /// been constructed by the caller. Each pair is `(ContentId, envelope_bytes)`.
-    fn put_raw_envelopes(
-        &self,
-        _envelopes: &[(ContentId, Vec<u8>)],
-    ) -> Result<(), ContentStoreError> {
-        Err(ContentStoreError::Io(io::Error::other(
-            "put_raw_envelopes not supported by this backend",
-        )))
-    }
-
-    /// Whether this backend supports `put_raw_envelopes`.
-    ///
-    /// Backends that store content in their own packed format (e.g. segment
-    /// packs) cannot accept pre-encoded envelopes. Callers use this to skip
-    /// delta computation when it would be wasted work.
-    fn supports_raw_envelopes(&self) -> bool {
-        false
-    }
-
     /// Which of `candidates` are stored, when the backend answers that better than
-    /// one [`ContentStore::contains`] after another; `None` when it does not.
+    /// one [`ContentStore::observed_contains`] after another; `None` when it does not.
     fn existing_ids(
         &self,
         candidates: &[ContentId],
@@ -278,7 +362,7 @@ pub(crate) fn resolve_delta_chain(
     max: usize,
     fetch: impl Fn(ContentId) -> Result<StoredContent, ContentStoreError>,
 ) -> Result<VerifiedContent, ContentStoreError> {
-    resolve(id, max, &fetch)
+    resolve(id, max, MAX_DELTA_CHAIN_DEPTH, &fetch)
 }
 
 /// [`resolve_delta_chain`] with `fetch` behind a reference, so assembling a chunked
@@ -286,6 +370,7 @@ pub(crate) fn resolve_delta_chain(
 fn resolve(
     id: ContentId,
     max: usize,
+    max_depth: usize,
     fetch: &dyn Fn(ContentId) -> Result<StoredContent, ContentStoreError>,
 ) -> Result<VerifiedContent, ContentStoreError> {
     use crate::delta;
@@ -297,7 +382,7 @@ fn resolve(
     let mut chain: Vec<(ContentId, usize, Vec<u8>)> = Vec::new();
     let mut current_id = id;
 
-    for depth in 0..=MAX_DELTA_CHAIN_DEPTH {
+    for depth in 0..=max_depth {
         let stored = fetch(current_id)?;
         let decode_max = if depth == 0 {
             max.min(codec::HARD_LOGICAL_RECORD_BYTES)
@@ -335,7 +420,7 @@ fn resolve(
                         VerifiedContent::check(current_id, bytes)?
                     }
                     codec::DecodedPayload::Delta { base_id, patch, .. } => {
-                        if depth == MAX_DELTA_CHAIN_DEPTH {
+                        if depth == max_depth {
                             return Err(ContentStoreError::DeltaChainTooDeep { id });
                         }
                         chain.push((current_id, logical_length, patch));
@@ -390,8 +475,15 @@ fn assemble_chunks(
         })?;
     let mut bytes = Vec::with_capacity(length);
     let mut chunks = crate::content_manifest::ManifestChunks::new(id, manifest);
-    while let Some(chunk) = chunks.next(|part, max| Ok(resolve(part, max, fetch)?.into_inner()))? {
-        let content = resolve(chunk.id, chunk.length as usize, fetch)?;
+    while let Some(chunk) = chunks
+        .next(|part, max| Ok(resolve(part, max, MAX_DELTA_CHAIN_DEPTH, fetch)?.into_inner()))?
+    {
+        let content = resolve(
+            chunk.id,
+            chunk.length as usize,
+            MAX_DELTA_CHAIN_DEPTH,
+            fetch,
+        )?;
         if content.len() != chunk.length as usize {
             return Err(ContentStoreError::InvalidFormat {
                 id,
@@ -404,10 +496,19 @@ fn assemble_chunks(
 }
 
 #[derive(Clone, Debug)]
+enum WriteTarget {
+    Loose,
+    Backend(Arc<dyn ContentWriteBackend>),
+    ReadOnly,
+    Overlay(Arc<ContentStore>),
+}
+
+#[derive(Clone, Debug)]
 pub struct ContentStore {
     root: PathBuf,
     held_parent: Option<(Arc<PrivateDirectory>, &'static OsStr)>,
-    backend: Option<Arc<dyn ContentBackend>>,
+    backend: Option<Arc<dyn ContentReadBackend>>,
+    target: WriteTarget,
     durability: Durability,
     terminal_loose_flush: bool,
 }
@@ -424,6 +525,7 @@ impl ContentStore {
             root: root.into(),
             held_parent: None,
             backend: None,
+            target: WriteTarget::Loose,
             durability,
             terminal_loose_flush: true,
         }
@@ -439,6 +541,7 @@ impl ContentStore {
             root,
             held_parent: Some((parent, leaf)),
             backend: None,
+            target: WriteTarget::Loose,
             durability,
             terminal_loose_flush: true,
         }
@@ -451,24 +554,162 @@ impl ContentStore {
         self
     }
 
-    pub(crate) fn with_backend(
+    pub(crate) fn with_backend<B: ContentWriteBackend + 'static>(
         root: PathBuf,
-        backend: Arc<dyn ContentBackend>,
+        backend: Arc<B>,
+        durability: Durability,
+    ) -> Self {
+        Self {
+            root,
+            held_parent: None,
+            backend: Some(backend.clone()),
+            target: WriteTarget::Backend(backend),
+            durability,
+            terminal_loose_flush: true,
+        }
+    }
+
+    pub(crate) fn with_read_backend(
+        root: PathBuf,
+        backend: Arc<dyn ContentReadBackend>,
         durability: Durability,
     ) -> Self {
         Self {
             root,
             held_parent: None,
             backend: Some(backend),
+            target: WriteTarget::ReadOnly,
             durability,
             terminal_loose_flush: true,
         }
     }
 
-    /// This store's root and durability over `backend`, which sees this store
-    /// through its own handle.
-    pub(crate) fn overlaid(&self, backend: Arc<dyn ContentBackend>) -> Self {
-        Self::with_backend(self.root.clone(), backend, self.durability)
+    pub(crate) fn overlaid(&self, backend: Arc<dyn ContentReadBackend>) -> Self {
+        let mut view = Self::with_read_backend(self.root.clone(), backend, self.durability);
+        view.target = WriteTarget::Overlay(match &self.target {
+            WriteTarget::Overlay(destination) => destination.clone(),
+            _ => Arc::new(self.clone()),
+        });
+        view
+    }
+
+    fn overlay_destination(&self) -> Option<&Self> {
+        match &self.target {
+            WriteTarget::Overlay(destination) => Some(destination),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn write_backend(
+        &self,
+    ) -> Result<Option<&dyn ContentWriteBackend>, ContentStoreError> {
+        match &self.write_destination().target {
+            WriteTarget::Backend(backend) => Ok(Some(backend.as_ref())),
+            WriteTarget::Loose => Ok(None),
+            WriteTarget::ReadOnly => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "read-only content view").into())
+            }
+            WriteTarget::Overlay(_) => unreachable!("flattened at construction"),
+        }
+    }
+
+    pub(crate) fn has_verified_input(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        match &self.backend {
+            Some(backend) => backend.has_verified_input(id),
+            None => Ok(false),
+        }
+    }
+
+    /// Observes visible metadata without authorizing a write or dependency.
+    #[must_use]
+    pub fn observe(&self) -> ContentObservation<'_> {
+        ContentObservation(self)
+    }
+
+    /// Establishes that this store can acknowledge `id` without writing new bytes.
+    /// `None` is not evidence; a pending owner or operational error is returned.
+    pub fn prove_present(
+        &self,
+        id: ContentId,
+    ) -> Result<Option<ContentPresenceProof>, ContentStoreError> {
+        self.prove_present_many(&[id]).map(|batch| batch.proof(id))
+    }
+
+    /// Establishes write authority for each existing key using bounded blocks.
+    /// Returns no proofs on error, including an already visible pending key.
+    pub fn prove_present_many(
+        &self,
+        ids: &[ContentId],
+    ) -> Result<ContentPresenceBatch, ContentStoreError> {
+        self.write_destination().qualify_ids(ids, false)
+    }
+
+    /// Publication validation may conditionally rely on verified provisional
+    /// roots; callers must write and seal the stage before changing a real head.
+    pub(crate) fn require_publication_closure(
+        &self,
+        ids: &[ContentId],
+        authenticate: bool,
+        allow_provisional: bool,
+    ) -> Result<(), ContentStoreError> {
+        let witness = self.qualify_ids(ids, authenticate)?;
+        for &id in ids {
+            if witness.proof(id).is_none() && !(allow_provisional && self.has_verified_input(id)?) {
+                return Err(ContentStoreError::Missing(id));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn missing_arrival_pieces(
+        &self,
+        ids: &[ContentId],
+    ) -> Result<Vec<ContentId>, ContentStoreError> {
+        let mut candidates = Vec::new();
+        for &id in ids {
+            if !self.has_verified_input(id)? {
+                candidates.push(id);
+            }
+        }
+        let present = self.prove_present_many(&candidates)?;
+        candidates.retain(|&id| present.proof(id).is_none());
+        Ok(candidates)
+    }
+
+    fn qualify_ids(
+        &self,
+        ids: &[ContentId],
+        authenticate: bool,
+    ) -> Result<ContentPresenceBatch, ContentStoreError> {
+        let destination = self.write_destination();
+        let mut proven = HashSet::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(ContentPresenceBatch::checked(proven));
+        }
+        if let Some(backend) = destination.write_backend()? {
+            let backend = backend.settled()?;
+            for block in ids.chunks(PRESENCE_BATCH_KEYS) {
+                backend.qualify_block(block, authenticate, &mut proven)?;
+            }
+        } else if let Some(root) = destination.loose_dependency_root()? {
+            let mut evidence = crate::content_presence::LooseDependencyBatch::new(&root);
+            for block in ids.chunks(PRESENCE_BATCH_KEYS) {
+                for &id in block {
+                    if proven.contains(&id) {
+                        continue;
+                    }
+                    let stored = match evidence.read(id) {
+                        Ok(stored) => stored,
+                        Err(ContentStoreError::Missing(_)) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    Self::verify_with_loose_evidence(id, stored, &mut evidence)?;
+                    proven.insert(id);
+                }
+                evidence.finish_window()?;
+            }
+        }
+        Ok(ContentPresenceBatch::checked(proven))
     }
 
     /// The stored record of `id`: content its backend verified, or an envelope.
@@ -481,9 +722,8 @@ impl ContentStore {
 
     /// Whether [`Self::put_raw_envelope`] can store delta envelopes here.
     pub(crate) fn supports_raw_envelopes(&self) -> bool {
-        self.backend
-            .as_ref()
-            .is_none_or(|backend| backend.supports_raw_envelopes())
+        self.write_backend()
+            .is_ok_and(|backend| backend.is_none_or(|backend| backend.supports_raw_envelopes()))
     }
 
     #[tracing::instrument(name = "content_put", level = "debug", skip_all, fields(bytes = bytes.len()))]
@@ -500,6 +740,9 @@ impl ContentStore {
         contents: &[VerifiedContent<&[u8]>],
         concurrency: usize,
     ) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_many(contents, concurrency);
+        }
         let mut deduplicated = std::collections::BTreeMap::new();
         for content in contents {
             if is_chunked(content.len()) {
@@ -511,7 +754,7 @@ impl ContentStore {
         if deduplicated.is_empty() {
             return Ok(());
         }
-        if let Some(backend) = &self.backend {
+        if let Some(backend) = self.write_backend()? {
             return backend.put_many(&deduplicated.into_values().collect::<Vec<_>>());
         }
         let root = self.open_write_root()?;
@@ -530,9 +773,13 @@ impl ContentStore {
         content: VerifiedContent<&[u8]>,
         base_id: ContentId,
     ) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_with_base(content, base_id);
+        }
         let id = content.id();
-        // Skip delta if the content already exists.
-        if self.contains(id) {
+        // An existing local target may have a failed namespace barrier. Use
+        // the supplied verified bytes to authenticate and settle it.
+        if !self.must_replay_loose_dependencies() && self.can_reuse_for_write(id)? {
             return Ok(());
         }
         match self.delta_envelope(id, content.bytes(), base_id)? {
@@ -550,35 +797,32 @@ impl ContentStore {
         bytes: &[u8],
         base_id: ContentId,
     ) -> Result<Option<Vec<u8>>, ContentStoreError> {
-        // Backends that don't support raw envelope writes (e.g. packed stores)
-        // cannot store delta-encoded content — skip the delta attempt entirely.
-        if self
-            .backend
-            .as_ref()
-            .is_some_and(|b| !b.supports_raw_envelopes())
-        {
+        if !self.supports_raw_envelopes() {
             return Ok(None);
         }
-        // A chunked blob shares unchanged chunks instead, and is no delta's base.
-        if is_chunked(bytes.len()) || self.logical_length(base_id).is_ok_and(is_chunked_length) {
+        if is_chunked(bytes.len()) {
             return Ok(None);
         }
-        // Keep the stored chain within the same 16-link bound enforced by
-        // resolution. A chain with 16 deltas still needs one final full-base
-        // read, so the resolver deliberately permits that terminal fetch.
-        let base_depth = self
-            .delta_chain_depth(base_id)
-            .unwrap_or(MAX_DELTA_CHAIN_DEPTH);
-        if base_depth >= MAX_DELTA_CHAIN_DEPTH {
-            return Ok(None);
-        }
-        // Try to compute a delta against the base content.
-        let base_bytes = match self.get(base_id) {
+        let destination = self.write_destination();
+        // Authenticate bytes and enforce the remaining depth budget in the
+        // same walk. A new delta consumes one link; do not inspect an overlay
+        // or fetch an admitted base a second time just to count its links.
+        let epoch = CheckedContentEpoch::default();
+        let base_bytes = match resolve(
+            base_id,
+            wheat_core::CHUNKED_CONTENT_THRESHOLD as usize,
+            MAX_DELTA_CHAIN_DEPTH - 1,
+            &|id| destination.checked_stored_for_write(id, &epoch),
+        ) {
             Ok(base) => base,
-            Err(ContentStoreError::Missing(_)) => return Ok(None),
+            Err(
+                ContentStoreError::Missing(_)
+                | ContentStoreError::DeltaChainTooDeep { .. }
+                | ContentStoreError::TooLarge { .. },
+            ) => return Ok(None),
             Err(e) => return Err(e),
         };
-        crate::delta::compute_delta(&base_bytes, bytes)
+        crate::delta::compute_delta(base_bytes.bytes(), bytes)
             .map(|patch| {
                 codec::encode_delta_envelope(bytes.len(), base_id, &patch)
                     .map_err(|e| codec_error(id, usize::MAX, e))
@@ -596,6 +840,9 @@ impl ContentStore {
         contents: &[ContentItem<'_>],
         concurrency: usize,
     ) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_many_with_bases(contents, concurrency);
+        }
         let mut raw_items = Vec::new();
         let mut deltas = Vec::new();
         let mut seen = HashSet::new();
@@ -605,7 +852,10 @@ impl ContentStore {
                 raw_items.push(item.content);
                 continue;
             };
-            if !seen.insert(id) || self.contains(id) {
+            if !seen.insert(id) {
+                continue;
+            }
+            if !self.must_replay_loose_dependencies() && self.can_reuse_for_write(id)? {
                 continue;
             }
             match self.delta_envelope(id, item.bytes(), base) {
@@ -624,10 +874,13 @@ impl ContentStore {
         envelopes: &[(ContentId, Vec<u8>)],
         concurrency: usize,
     ) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_raw_envelopes(envelopes, concurrency);
+        }
         if envelopes.is_empty() {
             return Ok(());
         }
-        if let Some(backend) = &self.backend {
+        if let Some(backend) = self.write_backend()? {
             return backend.put_raw_envelopes(envelopes);
         }
         let root = self.open_write_root()?;
@@ -644,7 +897,10 @@ impl ContentStore {
         id: ContentId,
         envelope: Vec<u8>,
     ) -> Result<(), ContentStoreError> {
-        if let Some(backend) = &self.backend {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_raw_envelope(id, envelope);
+        }
+        if let Some(backend) = self.write_backend()? {
             return backend.put_raw_envelopes(&[(id, envelope)]);
         }
         self.write_local_envelope(id, &envelope)
@@ -687,6 +943,32 @@ impl ContentStore {
         expected: Option<&[u8]>,
         encode: impl FnOnce() -> Result<std::borrow::Cow<'a, [u8]>, ContentStoreError>,
     ) -> Result<(), ContentStoreError> {
+        self.write_loose_checked(
+            root,
+            id,
+            |file| {
+                if self.terminal_loose_flush {
+                    self.verify_loose_incumbent(root, id, expected, file)
+                } else if let Some(expected) = expected {
+                    self.verify_existing(id, expected, file)
+                } else {
+                    // The packed backend owns this intent. Its published
+                    // representations and dependency policy are not available
+                    // through this internal loose-only writer.
+                    Ok(())
+                }
+            },
+            encode,
+        )
+    }
+
+    fn write_loose_checked<'a>(
+        &self,
+        root: &PrivateDirectory,
+        id: ContentId,
+        check: impl FnOnce(&fs::File) -> Result<(), ContentStoreError>,
+        encode: impl FnOnce() -> Result<std::borrow::Cow<'a, [u8]>, ContentStoreError>,
+    ) -> Result<(), ContentStoreError> {
         let mut hex = [0; 64];
         hex::encode_to_slice(id.as_bytes(), &mut hex).expect("digest has fixed size");
         let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
@@ -696,9 +978,7 @@ impl ContentStore {
         // the shard but failed its directory barrier before acknowledging it.
         let shard = root.provision_child(OsStr::new(&hex[..2]), durable)?;
         let verify = |file: fs::File| {
-            if let Some(expected) = expected {
-                self.verify_existing(id, expected, &file)?;
-            }
+            check(&file)?;
             if durable {
                 self.finish_loose_namespace(
                     "store.loose-content.observed",
@@ -751,6 +1031,11 @@ impl ContentStore {
         if let Some((parent, _)) = &self.held_parent {
             barrier.check_private_directory(parent)?;
         }
+        if !mutated {
+            // A visible incumbent may have been installed by a deferred
+            // writer. Sync the inode we authenticated, not a temporary loser.
+            barrier.sync_witness_file()?;
+        }
         if !self.terminal_loose_flush {
             barrier.check_private_directory(shard)?;
             return shard.sync();
@@ -759,6 +1044,9 @@ impl ContentStore {
             barrier.mutated();
         }
         barrier.sync_private_directory(shard)?;
+        if !mutated {
+            barrier.sync_private_ancestors(root)?;
+        }
         barrier.finish()?.acknowledge();
         Ok(())
     }
@@ -766,6 +1054,9 @@ impl ContentStore {
     /// Stores content verified where it came in, without hashing it again. Content
     /// over the chunking threshold is stored as chunks.
     pub fn put_verified(&self, content: VerifiedContent<&[u8]>) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_verified(content);
+        }
         if is_chunked(content.len()) {
             return self.put_chunked(content);
         }
@@ -776,17 +1067,230 @@ impl ContentStore {
     /// ID is known, so only the chunks are hashed.
     fn put_chunked(&self, content: VerifiedContent<&[u8]>) -> Result<(), ContentStoreError> {
         let id = content.id();
-        if self.contains(id) {
+        if !self.must_replay_loose_dependencies() && self.can_reuse_for_write(id)? {
             return Ok(());
         }
-        let store = |piece: VerifiedContent<&[u8]>| {
-            if self.contains(piece.id()) {
-                return Ok(());
+        let root = self
+            .must_replay_loose_dependencies()
+            .then(|| self.open_write_root())
+            .transpose()?;
+        let store = |piece: VerifiedContent<&[u8]>| match &root {
+            Some(root) => self.put_whole_in(root, piece),
+            None => {
+                if !self.can_reuse_for_write(piece.id())? {
+                    self.put_whole(piece)?;
+                }
+                Ok(())
             }
-            self.put_whole(piece)
         };
-        let envelope = crate::content_stream::chunked_envelope(content, store, store)?;
-        self.put_raw_envelope(id, envelope)
+        // Repeated chunks can share one durability proof within this call.
+        // The set is bounded by the existing manifest's input cardinality.
+        let seen = std::cell::RefCell::new(HashSet::new());
+        let unique = |piece: VerifiedContent<&[u8]>| {
+            if seen.borrow_mut().insert(piece.id()) {
+                store(piece)?;
+            }
+            Ok(())
+        };
+        let envelope = crate::content_stream::chunked_envelope(content, unique, unique)?;
+        self.put_chunk_manifest(id, envelope)
+    }
+
+    pub(crate) fn put_chunk_manifest(
+        &self,
+        id: ContentId,
+        envelope: Vec<u8>,
+    ) -> Result<(), ContentStoreError> {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_chunk_manifest(id, envelope);
+        }
+        if !self.must_replay_loose_dependencies() {
+            return self.put_raw_envelope(id, envelope);
+        }
+        let root = self.open_write_root()?;
+        self.write_loose_checked(
+            &root,
+            id,
+            |file| {
+                let (actual_header, actual_payload) = read_envelope(file, id)?;
+                // A freshly encoded canonical manifest commits to chunk order,
+                // IDs, and every declared length. Compare the payload exactly.
+                if actual_header.codec != codec::Codec::Chunked
+                    || actual_payload != envelope[codec::ENVELOPE_HEADER_LEN..]
+                {
+                    return Err(ContentStoreError::DeltaResolution {
+                        id,
+                        reason: "visible chunk manifest differs from the verified input".into(),
+                    });
+                }
+                Ok(())
+            },
+            || Ok(std::borrow::Cow::Borrowed(&envelope)),
+        )
+    }
+
+    pub(crate) fn loose_dependency_root(
+        &self,
+    ) -> Result<Option<PrivateDirectory>, ContentStoreError> {
+        let destination = self.write_destination();
+        if !matches!(destination.target, WriteTarget::Loose) {
+            return Ok(None);
+        }
+        match destination.open_read_root() {
+            Ok(root) => Ok(Some(root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn write_durability(&self) -> Durability {
+        self.write_destination().durability
+    }
+
+    pub(crate) fn write_destination(&self) -> &Self {
+        self.overlay_destination().unwrap_or(self)
+    }
+
+    pub(crate) fn checked_stored(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        let destination = self.write_destination();
+        if let Some(backend) = destination.write_backend()? {
+            return backend.settled()?.get_checked_stored(id, epoch);
+        }
+        let root = destination
+            .open_read_root()
+            .map_err(|error| missing_io(id, error))?;
+        destination.checked_local_stored(&root, id)
+    }
+
+    fn checked_local_stored(
+        &self,
+        root: &PrivateDirectory,
+        id: ContentId,
+    ) -> Result<StoredContent, ContentStoreError> {
+        let mut evidence = crate::content_presence::LooseDependencyBatch::new(root);
+        let stored = evidence.read(id)?;
+        evidence.flush()?;
+        Ok(stored)
+    }
+
+    pub(crate) fn checked_stored_for_write(
+        &self,
+        id: ContentId,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        let destination = self.write_destination();
+        if let Some(backend) = destination.write_backend()? {
+            return backend.get_checked_stored_for_write(id, epoch);
+        }
+        let root = destination
+            .open_read_root()
+            .map_err(|error| missing_io(id, error))?;
+        destination.checked_local_stored_for_write(&root, id)
+    }
+
+    fn checked_local_stored_for_write(
+        &self,
+        root: &PrivateDirectory,
+        id: ContentId,
+    ) -> Result<StoredContent, ContentStoreError> {
+        let mut evidence =
+            crate::content_presence::LooseDependencyBatch::for_write(root, self.write_durability());
+        let stored = evidence.read(id)?;
+        evidence.flush()?;
+        Ok(stored)
+    }
+
+    /// Internal reuse in the same write transaction is distinct from an
+    /// affirmative publication proof. A deferred packed backend checks for
+    /// an owned reusable locator without certifying its physical durability.
+    pub(crate) fn can_reuse_for_write(&self, id: ContentId) -> Result<bool, ContentStoreError> {
+        let destination = self.write_destination();
+        if destination.write_durability() == Durability::Durable {
+            return destination.prove_present(id).map(|proof| proof.is_some());
+        }
+        if let Some(backend) = destination.write_backend()? {
+            return backend.can_reuse_unpublished(id);
+        }
+        let Some(root) = destination.loose_dependency_root()? else {
+            return Ok(false);
+        };
+        let mut checked =
+            crate::content_presence::LooseDependencyBatch::for_write(&root, Durability::Deferred);
+        let stored = match checked.read(id) {
+            Ok(stored) => stored,
+            Err(ContentStoreError::Missing(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Self::verify_with_loose_evidence(id, stored, &mut checked)?;
+        Ok(true)
+    }
+
+    pub(crate) fn get_bounded_for_publication(
+        &self,
+        id: ContentId,
+        max: usize,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<Vec<u8>, ContentStoreError> {
+        resolve_delta_chain(id, max, |id| self.checked_stored(id, epoch))
+            .map(VerifiedContent::into_inner)
+    }
+
+    pub(crate) fn get_bounded_for_write(
+        &self,
+        id: ContentId,
+        max: usize,
+        epoch: &CheckedContentEpoch,
+    ) -> Result<Vec<u8>, ContentStoreError> {
+        resolve_delta_chain(id, max, |id| self.checked_stored_for_write(id, epoch))
+            .map(VerifiedContent::into_inner)
+    }
+
+    /// Every one of `ids` is present where this store writes, without reading any of
+    /// them. A packed store answers from what it has settled. A standalone loose store
+    /// has no record of that, so there a name is all this checks: it admits nothing, and
+    /// [`Self::require_publication_closure`] reads and settles them before a head may
+    /// name them.
+    pub(crate) fn require_checked_presence(
+        &self,
+        ids: &[ContentId],
+        epoch: &CheckedContentEpoch,
+    ) -> Result<(), ContentStoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Some(backend) = self.write_backend()? else {
+            return self.write_destination().require_observed(ids);
+        };
+        let backend = backend.settled()?;
+        let mut proven = HashSet::with_capacity(ids.len());
+        for block in ids.chunks(PRESENCE_BATCH_KEYS) {
+            backend.prove_present_block(block, &mut proven, epoch)?;
+        }
+        match ids.iter().find(|id| !proven.contains(id)) {
+            Some(&missing) => Err(ContentStoreError::Missing(missing)),
+            None => Ok(()),
+        }
+    }
+
+    /// Every one of `ids` is visible through this view. An observation, never evidence
+    /// for a publication.
+    pub(crate) fn require_observed(&self, ids: &[ContentId]) -> Result<(), ContentStoreError> {
+        let present = self.observe().existing_ids(ids)?;
+        match ids.iter().find(|id| !present.contains(id)) {
+            Some(&missing) => Err(ContentStoreError::Missing(missing)),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn must_replay_loose_dependencies(&self) -> bool {
+        let destination = self.write_destination();
+        matches!(destination.target, WriteTarget::Loose)
+            && destination.terminal_loose_flush
+            && destination.durability == Durability::Durable
     }
 
     /// Stores `content` as one envelope, whatever its length.
@@ -794,7 +1298,10 @@ impl ContentStore {
         &self,
         content: VerifiedContent<&[u8]>,
     ) -> Result<(), ContentStoreError> {
-        if let Some(backend) = &self.backend {
+        if let Some(destination) = self.overlay_destination() {
+            return destination.put_whole(content);
+        }
+        if let Some(backend) = self.write_backend()? {
             return backend.put_many(&[content]);
         }
         let root = self.open_write_root()?;
@@ -845,7 +1352,7 @@ impl ContentStore {
         read_envelope(&self.open_local_envelope(id)?, id)
     }
 
-    fn open_local_envelope(&self, id: ContentId) -> Result<fs::File, ContentStoreError> {
+    pub(crate) fn open_local_envelope(&self, id: ContentId) -> Result<fs::File, ContentStoreError> {
         let mut hex = [0; 64];
         let (prefix, leaf) = loose_name(id, &mut hex);
         let read = || self.open_read_root()?.open_child(prefix)?.read_file(leaf);
@@ -873,16 +1380,13 @@ impl ContentStore {
         id: ContentId,
     ) -> Result<u64, ContentStoreError> {
         let mut file = self.open_local_envelope(id)?;
-        let physical_length = file.metadata()?.len();
-        codec::read_envelope_file_header(&mut file, physical_length)
-            .map(|header| header.logical_length)
-            .map_err(|error| envelope_file_error(id, error))
+        Ok(read_loose_header(id, &mut file)?.logical_length)
     }
 
     /// Whether `id` is stored, from stored metadata alone: like
     /// [`Self::logical_length`], it reads no payload and does not check the content.
     #[must_use]
-    pub fn contains(&self, id: ContentId) -> bool {
+    pub fn observed_contains(&self, id: ContentId) -> bool {
         if let Some(backend) = &self.backend {
             return backend.logical_length(id).is_ok();
         }
@@ -912,7 +1416,7 @@ impl ContentStore {
             return Ok(candidates
                 .iter()
                 .copied()
-                .filter(|id| self.contains(*id))
+                .filter(|id| self.observed_contains(*id))
                 .collect());
         }
         let Ok(root) = self.open_read_root() else {
@@ -956,26 +1460,38 @@ impl ContentStore {
         self.root.join(&encoded[..2]).join(&encoded[2..])
     }
 
-    /// Count the delta chain depth starting from `id`.
-    ///
-    /// Returns 0 if content is stored raw, 1 if it's a delta against raw
-    /// content, 2 if it's a delta against a delta against raw, etc.
-    /// Returns `None` if the content can't be inspected.
-    fn delta_chain_depth(&self, id: ContentId) -> Option<usize> {
-        let mut current = id;
-        for depth in 0..MAX_DELTA_CHAIN_DEPTH {
-            let StoredContent::Envelope(header, stored) = self.stored(current).ok()? else {
-                return Some(depth);
-            };
-            if !header.codec.is_delta() {
-                return Some(depth);
-            }
-            match codec::decode_payload(header.codec, stored, header.logical_length, usize::MAX) {
-                Ok(codec::DecodedPayload::Delta { base_id, .. }) => current = base_id,
-                _ => return Some(depth),
-            }
+    fn verify_loose_incumbent(
+        &self,
+        root: &PrivateDirectory,
+        id: ContentId,
+        expected: Option<&[u8]>,
+        file: &fs::File,
+    ) -> Result<(), ContentStoreError> {
+        let (header, payload) = read_envelope(file, id)?;
+        if header.codec == codec::Codec::Chunked {
+            let manifest = crate::content_stream::chunk_manifest(id, header, payload)?;
+            let mut evidence = crate::content_presence::LooseDependencyBatch::for_write(
+                root,
+                self.write_durability(),
+            );
+            return Self::check_loose_manifest(id, &manifest, &mut evidence);
         }
-        Some(MAX_DELTA_CHAIN_DEPTH)
+        let initial = std::cell::Cell::new(Some(StoredContent::Envelope(header, payload)));
+        let actual = resolve_delta_chain(id, usize::MAX, |current| {
+            if current == id
+                && let Some(record) = initial.take()
+            {
+                return Ok(record);
+            }
+            self.checked_local_stored_for_write(root, current)
+        })?;
+        if expected.is_some_and(|bytes| bytes != actual.bytes()) {
+            return Err(ContentStoreError::InvalidFormat {
+                id,
+                reason: "incumbent bytes differ from the verified write".into(),
+            });
+        }
+        Ok(())
     }
 
     fn verify_existing(
@@ -1005,13 +1521,22 @@ impl ContentStore {
     }
 }
 
-fn loose_name(id: ContentId, hex: &mut [u8; 64]) -> (&OsStr, &OsStr) {
+pub(crate) fn loose_name(id: ContentId, hex: &mut [u8; 64]) -> (&OsStr, &OsStr) {
     hex::encode_to_slice(id.as_bytes(), &mut hex[..]).expect("digest has fixed size");
     let hex = std::str::from_utf8(hex).expect("hex is ASCII");
     (OsStr::new(&hex[..2]), OsStr::new(&hex[2..]))
 }
 
-fn read_envelope(
+pub(crate) fn read_loose_header(
+    id: ContentId,
+    file: &mut fs::File,
+) -> Result<codec::EnvelopeHeader, ContentStoreError> {
+    let physical_length = file.metadata()?.len();
+    codec::read_envelope_file_header(file, physical_length)
+        .map_err(|error| envelope_file_error(id, error))
+}
+
+pub(crate) fn read_envelope(
     mut file: &fs::File,
     id: ContentId,
 ) -> Result<(codec::EnvelopeHeader, Vec<u8>), ContentStoreError> {
@@ -1058,6 +1583,22 @@ fn nonempty_parent(path: &Path) -> Option<&Path> {
     }
 }
 
+pub(crate) fn missing_io(id: ContentId, error: io::Error) -> ContentStoreError {
+    if error.kind() == io::ErrorKind::NotFound {
+        ContentStoreError::Missing(id)
+    } else {
+        error.into()
+    }
+}
+
+pub(crate) fn deferred_backend_authority_error() -> ContentStoreError {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "deferred content backend cannot authorize publication",
+    )
+    .into()
+}
+
 fn nonempty_path(path: &Path) -> &Path {
     if path.as_os_str().is_empty() {
         Path::new(".")
@@ -1066,11 +1607,53 @@ fn nonempty_path(path: &Path) -> &Path {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod loose_dependency_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod loose_raw_retry_tests;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn loose_manifest_retry_revalidates_and_settles_a_visible_dependency() {
+        use crate::publication_fault::capture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(dir.path().join("content"));
+        let bytes = vec![0x81; wheat_core::CHUNKED_CONTENT_THRESHOLD as usize + 1];
+        let content = VerifiedContent::new(bytes.as_slice());
+        store.put_verified(content).unwrap();
+        let (retry, sites) = capture(None, || store.put_verified(content));
+        retry.unwrap();
+        let terminal = sites
+            .iter()
+            .filter(|site| **site == "durability.device-flush")
+            .count();
+        assert!(
+            terminal >= 2,
+            "chunk and manifest need durable settlement: {sites:?}"
+        );
+        let (retry, sites) = capture(None, || {
+            let mut writer = store.writer();
+            writer.write_all(&bytes)?;
+            writer.finish(Some(content.id())).map_err(io::Error::other)
+        });
+        assert_eq!(retry.unwrap(), content.id());
+        assert!(
+            sites
+                .iter()
+                .filter(|site| **site == "durability.device-flush")
+                .count()
+                >= 2,
+            "{sites:?}"
+        );
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -1141,7 +1724,7 @@ mod tests {
         fs::rename(&path, &displaced).unwrap();
         let replacement = ContentStore::with_durability(content_root, Durability::Deferred);
         let id = replacement.put(b"replacement").unwrap();
-        assert!(!store.contains(id));
+        assert!(!store.observed_contains(id));
         assert!(matches!(store.get(id), Err(ContentStoreError::Missing(missing)) if missing == id));
         let original = store.put(b"original").unwrap();
         assert_eq!(store.get(original).unwrap(), b"original");
@@ -1150,13 +1733,54 @@ mod tests {
             store.existing_ids(&[id, original]).unwrap(),
             HashSet::from([original])
         );
-        assert!(!replacement.contains(original));
+        assert!(!replacement.observed_contains(original));
         assert_eq!(
             ContentStore::new(displaced.join("loose-content"))
                 .get(original)
                 .unwrap(),
             b"original"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn losing_exclusive_content_install_authenticates_and_rebarriers_winner() {
+        use crate::publication_fault::capture;
+        let run = |winner: &[u8], cut| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("content");
+            let store = ContentStore::new(&root);
+            let held = PrivateDirectory::open(&root, true).unwrap();
+            let expected = b"content winner";
+            let id = VerifiedContent::new(expected.as_slice()).id();
+            let installed = store.path(id);
+            let (result, sites) = capture(cut, || {
+                store.write_loose(&held, id, Some(expected), || {
+                    // The initial held read has already missed. Publish the
+                    // competing inode before the losing exclusive rename.
+                    fs::write(&installed, codec::encode_envelope(winner).unwrap())?;
+                    Ok(codec::encode_envelope(expected).unwrap().into())
+                })
+            });
+            assert_eq!(
+                fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+                1
+            );
+            assert_eq!(
+                fs::read(&installed).unwrap(),
+                codec::encode_envelope(winner).unwrap()
+            );
+            (result, sites)
+        };
+        let expected = b"content winner";
+        let (result, sites) = run(expected, None);
+        result.unwrap();
+        assert_eq!(sites.last(), Some(&"durability.device-flush"));
+        assert!(sites.contains(&"directory.leaf-unlink"));
+        assert!(run(expected, Some(sites.len() - 1)).0.is_err());
+        let (wrong, sites) = run(b"wrong inode contents", None);
+        assert!(wrong.is_err());
+        assert!(!sites.contains(&"durability.device-flush"));
     }
 
     fn raw_envelope(bytes: &[u8]) -> (codec::EnvelopeHeader, Vec<u8>) {

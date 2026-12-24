@@ -43,19 +43,18 @@ use crate::{
     bundle_content_directory, bundle_structure_directory,
     network_bundle::{
         CONTENT, CONTENT_LIST, COPY_BUFFER_BYTES, MANIFEST, Merged, PayloadParents, STORAGE,
-        STRUCTURE, copy_hashed, copy_opened_hashed, create_child, put_batch,
-        read_bundle_content_chunk_at, read_bundle_manifest_at, read_stage_head, remove_skipped,
-        verify_child,
+        STRUCTURE, copy_opened_hashed, put_batch, read_bundle_content_chunk_at,
+        read_bundle_manifest_at, read_stage_head, verify_child,
     },
-    packed::bundle_source::BundleSource,
+    packed::{bundle_source::BundleSource, files::is_reserved_copy_file},
     repositories_directory::{
         HEAD_FILE, HEADS, NAMES, NETWORKS, network_has_head, optional_child, read_location_at,
         write_location,
     },
-    repository_directory::{NameLock, sweep},
+    repository_directory::{NameLock, OwnedCopyStorage, sweep},
 };
 
-const IMPORTS: &str = ".wheat-imports";
+pub(crate) const IMPORTS: &str = ".wheat-imports";
 
 /// How an import batches the content it adds, which bounds its memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,7 +133,7 @@ struct IncomingFile {
     /// Its path under the network.
     to: PathBuf,
     length: u64,
-    /// What the copy must hash to, when something vouches for it.
+    /// Expected wire digest, or the digest of the completed held copy after copying.
     digest: Option<[u8; 32]>,
 }
 
@@ -314,7 +313,7 @@ impl RepositoriesDirectory {
         let directory = self.network(incoming.network);
         let resumed_dir = optional_child(&networks, stage_name)?;
         let resumed = resumed_dir.is_some();
-        let (mut staged, _resume_lock, networks) = if resumed {
+        let (staged, _resume_lock, networks) = if resumed {
             sweep(lock.parent(), stage_name)?;
             (None, Some(lock), Some(networks))
         } else {
@@ -325,17 +324,26 @@ impl RepositoriesDirectory {
                 Some(networks),
             )?;
             let stage = NetworkDirectory::new(staged.directory().root());
-            let stage_handle = staged.stage_handle();
-            let storage = create_child(stage_handle, STORAGE)?;
-            let structure = match &feed {
-                Feed::Bundle { directory, .. } => Some(directory.child(OsStr::new(STRUCTURE))?),
-                Feed::Directory(_) => None,
+            let copied = OwnedCopyStorage::create(&staged)?;
+            let stage_handle = copied.root();
+            let storage = copied.storage();
+            let (source, local_root) = match &feed {
+                Feed::Bundle { directory, .. } => (directory.child(OsStr::new(STRUCTURE))?, None),
+                Feed::Directory(directory) => {
+                    (Directory::open(directory.root())?, Some(directory.root()))
+                }
             };
             // A manifest is not required to list files in order. Group siblings
             // so both copy cursors open each directory only once per pass.
             incoming.files.sort_unstable_by(|a, b| a.to.cmp(&b.to));
-            copy_incoming(&incoming.files, stage_handle, &storage, structure.as_ref())?;
-            drop(structure);
+            copy_incoming(
+                &mut incoming.files,
+                stage_handle,
+                storage,
+                &source,
+                local_root,
+            )?;
+            drop(source);
             let heads = optional_child(stage_handle, OsStr::new(HEADS))?;
             let mut head_bytes = Vec::new();
             let mut envelopes = BTreeSet::new();
@@ -352,23 +360,39 @@ impl RepositoriesDirectory {
                 envelopes.insert(head.envelope);
             }
             add_content(content, &feed, limits).await?;
-            staged.verified_directory()?;
-            verify_child(stage_handle, STORAGE, &storage)?;
-            validate_stage(&stage.storage(), envelopes, content).await?;
-            remove_skipped(&storage, 1)?;
-            verify_child(stage_handle, STORAGE, &storage)?;
+            PackedObjectStore::reconstruct_staged_locator(
+                &copied,
+                incoming.files.iter().filter_map(|file| {
+                    file.to.strip_prefix(STORAGE).ok().map(|relative| {
+                        (
+                            relative,
+                            file.length,
+                            file.digest.expect("copy recorded its digest"),
+                        )
+                    })
+                }),
+            )?;
+            copied.verify()?;
+            validate_stage(copied.path(), envelopes, content).await?;
+            copied.verify()?;
             if let Some(heads) = &heads {
                 verify_child(stage_handle, HEADS, heads)?;
             }
             staged.sync_stage()?;
-            (Some(staged), None, None)
+            let copied = copied.unbind();
+            (Some((staged, copied, heads)), None, None)
         };
 
         // All ordinary mutations take a shared gate, so the exclusive guard
         // protects the complete set from check to publication with one handle.
         let _gate = self.name_mutation_gate(&root, true)?;
         self.check_targets(&root, &targets)?;
-        if let Some(staged) = &mut staged {
+        if let Some((mut staged, copied, heads)) = staged {
+            let copied = copied.bind(&staged)?;
+            if let Some(heads) = &heads {
+                verify_child(copied.root(), HEADS, heads)?;
+            }
+            drop(copied);
             staged.install()?;
             staged.sync_parent()?;
         } else {
@@ -508,6 +532,15 @@ impl RepositoriesDirectory {
         incoming: &Incoming,
         targets: &[Target<'_>],
     ) -> Result<(), ImportError> {
+        #[cfg(target_os = "macos")]
+        {
+            // Installation follows checked locator close. A visible network
+            // cannot get a new locator by resuming publication, and may already
+            // have a live writer, so inspect the held leaf without opening SQLite.
+            let storage = resumed.child(OsStr::new(STORAGE))?;
+            crate::packed::files::require_copied_locator(&storage)?;
+            verify_child(resumed, STORAGE, &storage)?;
+        }
         for repository in &incoming.repositories {
             if !network_has_head(resumed, *repository)? {
                 return Err(BundleError::Mismatch(directory.head(*repository)).into());
@@ -639,38 +672,52 @@ fn network_path(path: &str, heads: &BTreeMap<PathBuf, Uuid>) -> Option<PathBuf> 
     }
     let relative = PathBuf::from(path);
     let in_store = count > 1 && first == STORAGE;
-    (in_store || heads.contains_key(&relative)).then_some(relative)
+    if in_store {
+        let storage_relative = relative.strip_prefix(STORAGE).ok()?;
+        return (!is_reserved_copy_file(storage_relative)).then_some(relative);
+    }
+    heads.contains_key(&relative).then_some(relative)
 }
 
 fn copy_incoming(
-    files: &[IncomingFile],
+    files: &mut [IncomingFile],
     stage: &Directory,
     storage: &Directory,
-    structure: Option<&Directory>,
+    source: &Directory,
+    local_root: Option<&Path>,
 ) -> Result<(), ImportError> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
-    let mut targets = PayloadParents::new(stage, 0).with_storage(storage);
-    // Leave room for both files, the full destination ancestry, and the live
-    // source/target store roots. Keep the active source parent plus a shallow
-    // prefix: siblings reuse that parent regardless of its actual depth.
-    const SOURCE_PREFIX_LIMIT: usize = 4;
-    let mut sources =
-        structure.map(|root| PayloadParents::new(root, 1).with_prefix_limit(SOURCE_PREFIX_LIMIT));
+    // Both cursors keep their exact current parent for siblings. Do not let a
+    // max-depth payload pin both ancestry chains alongside live store handles
+    // and the two files being copied. The source only keeps a one-level prefix;
+    // keep a wider destination prefix to reuse directories we just created.
+    const SOURCE_PREFIX_LIMIT: usize = 1;
+    const TARGET_PREFIX_LIMIT: usize = 8;
+    let mut targets = PayloadParents::new(stage, 0)
+        .with_storage(storage)
+        .with_prefix_limit(TARGET_PREFIX_LIMIT);
+    let mut sources = PayloadParents::new(source, usize::from(local_root.is_none()))
+        .with_prefix_limit(SOURCE_PREFIX_LIMIT);
     for file in files {
         let (parent, leaf) = targets.enter(&file.to, true)?;
-        let digest = if let Some(sources) = &mut sources {
-            let (source, source_leaf) = sources.enter(&file.to, false)?;
-            let opened = source.read_file(source_leaf)?;
-            if opened.metadata()?.len() != file.length {
-                return Err(BundleError::Mismatch(file.from.clone()).into());
-            }
-            copy_opened_hashed(opened, &file.from, file.length, parent, leaf, &mut buffer)?
-        } else {
-            copy_hashed(&file.from, file.length, parent, leaf, &mut buffer)?
+        let from = match local_root {
+            None => &file.to,
+            Some(root) => file
+                .from
+                .strip_prefix(root)
+                .expect("standalone listing is relative to the repository"),
         };
+        let (source_parent, source_leaf) = sources.enter(from, false)?;
+        let opened = source_parent.read_file(source_leaf)?;
+        if local_root.is_none() && opened.metadata()?.len() != file.length {
+            return Err(BundleError::Mismatch(file.from.clone()).into());
+        }
+        let digest =
+            copy_opened_hashed(opened, &file.from, file.length, parent, leaf, &mut buffer)?;
         if file.digest.is_some_and(|expected| expected != digest) {
             return Err(BundleError::Mismatch(file.from.clone()).into());
         }
+        file.digest = Some(digest);
     }
     Ok(())
 }
@@ -793,11 +840,11 @@ impl<'a> Adder<'a> {
 
     fn flush(&mut self) -> Result<(), ImportError> {
         let ids = self.offered.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let present = self.target.existing_ids(&ids)?;
+        let present = self.target.prove_present_many(&ids)?;
         let mut batch: Vec<VerifiedContent> = Vec::new();
         let mut batch_bytes = 0;
         for (id, length) in self.offered.drain(..) {
-            if present.contains(&id) {
+            if let Some(_proof) = present.proof(id) {
                 continue;
             }
             let missing = |error| -> ImportError {
@@ -811,7 +858,7 @@ impl<'a> Adder<'a> {
             // A long blob is copied a chunk at a time rather than batched whole. The
             // stored length refuses a listing that disagrees before anything is copied;
             // the copy's own length is the one checked against the bytes.
-            let stored = self.source.logical_length(id).map_err(missing)?;
+            let stored = self.source.observe().logical_length(id).map_err(missing)?;
             if length.is_some_and(|length| length != stored) {
                 return Err(mismatch());
             }
@@ -847,14 +894,28 @@ async fn validate_stage(
     content: &ContentStore,
 ) -> Result<(), ImportError> {
     let pool = PackedObjectStore::open(storage)?;
-    let reader = RepositoryReader::new(&pool, content);
+    let objects = crate::structural_admission::AdmittedObjects::new(&pool)?;
+    let reader = RepositoryReader::new(&objects, content);
     let mut states = BTreeSet::<RepositoryStateId>::new();
     for envelope in envelopes {
-        states.insert(reader.envelope(envelope).await?.state);
+        let envelope = reader.envelope(envelope).await?;
+        reader.validate_envelope_labels(&envelope).await?;
+        states.insert(envelope.state);
     }
     for state in states {
-        reader.validate_complete(state).await?;
+        reader
+            .validate_complete_mode(
+                state,
+                crate::repository_verify::CompleteValidation::Durable,
+                |_| {},
+            )
+            .await?;
     }
+    objects.finish().map_err(RepositoryPublicationError::from)?;
+    drop(objects);
     pool.close()?;
     Ok(())
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

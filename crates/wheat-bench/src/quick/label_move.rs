@@ -44,7 +44,7 @@ const STEPS: [&str; 4] = ["publish", "pull", "label_move", "refresh"];
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
     let history = context.scale.pick(HISTORY.to_vec(), vec![3, 6]);
-    let revisions = context.scale.pick(REVISIONS.to_vec(), vec![2, 3]);
+    let revisions = context.scale.pick(REVISIONS.to_vec(), vec![2]);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("history", &history);
     recorder.parameter("revisions", &revisions);

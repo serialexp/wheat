@@ -17,6 +17,7 @@ use wheat_protocol::*;
 use wheat_server::registry::Registry;
 use wheat_server::server::{ServerConfig, run_until};
 use wheat_server::tls::load_pem;
+use wheat_store::PackedObjectStore;
 
 const REPO: &str = "team/repo";
 /// How long a test waits for the server to do something it should do well before.
@@ -65,6 +66,7 @@ async fn start(certificate: &Certificate, session_setup_timeout: Duration) -> Se
     config.tls = Some(load_pem(&certificate.cert(), &certificate.key()).unwrap());
     config.session_setup_timeout = session_setup_timeout;
     let dir = tempfile::tempdir().unwrap();
+    drop(PackedObjectStore::create(dir.path().join("storage")).unwrap());
     let registry = Registry::single_named(REPO.to_owned(), dir.path()).unwrap();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();

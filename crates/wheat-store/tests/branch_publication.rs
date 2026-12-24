@@ -24,13 +24,10 @@ async fn named_labels_survive_reopen_and_ordinary_mutations() {
     let publisher = RepositoryPublisher::new(&objects, &content, &heads);
     let closure = publisher.prepare(&repo).await.unwrap();
     let envelope = publisher
-        .prepare_envelope(closure.state.id, &labels)
+        .stage_envelope(closure.state.id, &labels)
         .await
         .unwrap();
-    let initial = publisher
-        .initialize_prepared_envelope(envelope)
-        .await
-        .unwrap();
+    let initial = publisher.initialize_envelope(envelope).await.unwrap();
     drop(repo);
     let reopened = LooseObjectStore::new(dir.path().join("objects"));
     let reader = RepositoryReader::new(&reopened, &content);

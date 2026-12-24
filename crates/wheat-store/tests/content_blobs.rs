@@ -141,14 +141,14 @@ async fn content_in_an_embedders_blob_store_reads_back() {
         content.logical_length(large_id).unwrap(),
         large.len() as u64
     );
-    assert!(content.contains(small_id));
+    assert!(content.observed_contains(small_id));
     assert!(matches!(
         content.get_bounded(large_id, large.len() - 1),
         Err(ContentStoreError::TooLarge { .. })
     ));
 
     let missing = ContentId::of(b"never stored");
-    assert!(!content.contains(missing));
+    assert!(!content.observed_contains(missing));
     assert!(matches!(
         content.get(missing),
         Err(ContentStoreError::Missing(id)) if id == missing
@@ -163,7 +163,7 @@ async fn a_length_reads_only_the_records_header() {
     let id = content.put(&bytes).unwrap();
 
     assert_eq!(content.logical_length(id).unwrap(), bytes.len() as u64);
-    assert!(content.contains(id));
+    assert!(content.observed_contains(id));
     assert_eq!(blobs.gets.load(Ordering::Relaxed), 0);
     assert_eq!(blobs.range_reads.load(Ordering::Relaxed), 2);
     assert!(blobs.range_bytes.load(Ordering::Relaxed) < 2 * 128);
@@ -282,7 +282,7 @@ async fn many_ids_come_from_a_listing_when_it_is_shorter() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repository_store_can_keep_its_content_in_blobs() {
     let root = tempfile::tempdir().unwrap();
-    let objects = PackedObjectStore::open(root.path()).unwrap();
+    let objects = PackedObjectStore::create(root.path().join("storage")).unwrap();
     let blobs = Arc::new(MemoryBlobs::default());
     let store = SeparateRepositoryStore::new(objects.clone(), over(&blobs));
     let bytes = b"published content".to_vec();
@@ -291,7 +291,7 @@ async fn a_repository_store_can_keep_its_content_in_blobs() {
     store.put_publication(&[], &[item]).await.unwrap();
 
     assert!(blobs.record(item.id()).is_some());
-    assert!(!objects.content_store().contains(item.id()));
+    assert!(!objects.content_store().observed_contains(item.id()));
     assert_eq!(store.content_store().get(item.id()).unwrap(), bytes);
 }
 

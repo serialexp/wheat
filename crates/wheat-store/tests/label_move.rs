@@ -326,7 +326,6 @@ async fn a_two_phase_publication_moves_a_label_with_the_mutation() {
         &fixture.objects,
         &fixture.content,
         &fixture.heads,
-        before,
         prepared,
         Some(&LabelMove {
             name: "v1".to_owned(),
@@ -337,7 +336,7 @@ async fn a_two_phase_publication_moves_a_label_with_the_mutation() {
     .await
     .unwrap();
     assert_eq!(label(&fixture, "v1").await, Some(annotated(c)));
-    finalize_mutation_publication(&fixture.heads, publication).unwrap();
+    finalize_mutation_publication(publication).await.unwrap();
 
     assert_eq!(label(&fixture, "v1").await, Some(annotated(joined)));
     fixture.validate().await;

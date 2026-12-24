@@ -2400,12 +2400,11 @@ fn integrate_workspace(
         &objects,
         &repository.content,
         &repository.heads,
-        expected,
         prepared,
         label_move.as_ref(),
     ))?;
     runtime.block_on(objects.flush())?;
-    let head = finalize_mutation_publication(&repository.heads, publication)?;
+    let head = runtime.block_on(finalize_mutation_publication(publication))?;
 
     let tree = runtime.block_on(reader.view(view))?.tree;
     let (basis, selected) = match label_move {
@@ -2593,10 +2592,9 @@ fn push(root: &std::path::Path, arguments: PushArgs) -> Result<Success> {
             &local.objects,
             &local.content,
             &local.heads,
-            expected,
             mutation,
         ))?;
-        finalize_mutation_publication(&local.heads, publication)?;
+        runtime.block_on(finalize_mutation_publication(publication))?;
     }
     let projected = prepared
         .export
@@ -2832,7 +2830,6 @@ fn resolve(
         &objects,
         &local.content,
         &local.heads,
-        expected,
         prepared,
     ))?;
     // The resolved paths the workspace holds as the resolution has them are settled into
@@ -2879,7 +2876,7 @@ fn resolve(
         .publish()
         .map_err(|error| anyhow::anyhow!(error))?;
     runtime.block_on(objects.flush())?;
-    finalize_mutation_publication(&local.heads, publication)?;
+    runtime.block_on(finalize_mutation_publication(publication))?;
     metadata.selected_frontier =
         (resulting_frontier != metadata.basis).then_some(resulting_frontier);
     metadata.pending_repository_operation = None;
@@ -3164,11 +3161,11 @@ fn native_clone(
     new_store.create()?;
     let store_root = new_store.verified_root()?.to_path_buf();
 
-    let objects = wheat_store::PackedObjectStore::open(store_root.join("storage"))?;
+    let objects = wheat_store::PackedObjectStore::create(store_root.join("storage"))?;
     let heads = wheat_store::LocalPublicationStore::new(store_root.join("repository.head"));
 
     let rt = runtime()?;
-    let (remote_state, fetched, content_count) = rt.block_on(async {
+    let (head, fetched, content_count) = rt.block_on(async {
         let (mut session, state) = remote::open(&parsed, &token).await?;
 
         // Fetch all structural objects.
@@ -3181,12 +3178,12 @@ fn native_clone(
             .fetched;
         // Nothing here is trusted yet, so the whole head is checked before the store
         // keeps it.
-        let reader = RepositoryReader::new(&staged, staged.content());
-        reader
-            .validate_arrival(state.envelope, Arrival::Bootstrap)
+        staged.flush().await?;
+        let content = objects.content_store();
+        RepositoryReader::new(&objects, &content)
+            .validate_admitted_arrival(state.envelope, Arrival::Bootstrap)
             .await
             .context("the remote's head failed validation")?;
-        staged.flush().await?;
 
         write_stderr(format_args!(
             "fetched {} objects ({} pulled), {content_count} content blobs\n",
@@ -3195,18 +3192,16 @@ fn native_clone(
         ));
 
         remote::close(&mut session).await?;
-        Ok::<_, anyhow::Error>((state, fetched, content_count))
+        let head = wheat_store::RepositoryHead {
+            generation: state.generation,
+            envelope: state.envelope,
+        };
+        new_store.verified_root()?;
+        heads.initialize(head)?;
+        Ok::<_, anyhow::Error>((head, fetched, content_count))
     })?;
     // Release the packed store's process lock; the workspace reopens the store below.
     drop(objects);
-
-    // Write the head.
-    let head = wheat_store::RepositoryHead {
-        generation: remote_state.generation,
-        envelope: remote_state.envelope,
-    };
-    new_store.verified_root()?;
-    heads.initialize(head)?;
 
     // Write store metadata.
     let store = new_store.create_metadata()?;
@@ -3331,7 +3326,25 @@ fn native_fetch(
     // remote lacks. It is kept: the new head joins it with the remote's history,
     // and labels merge against the last fetch. --force takes the remote as it is.
     let kept_local = !arguments.force && local_head.envelope != last_fetched.envelope;
-    if remote_moved {
+    let replacing_local = arguments.force && local_head.envelope != remote_state.envelope;
+
+    // Prepare the immutable union in the same stage as the transfer. It is not
+    // authoritative: even a union error waits until the remote itself has been
+    // validated, so a rewritten remote still gets the validation diagnostic.
+    let union = (remote_moved && !arguments.force).then(|| {
+        let reader = RepositoryReader::new(&staged, staged.content());
+        rt.block_on(reader.union_envelopes_under(
+            since,
+            local_head.envelope,
+            remote_state.envelope,
+            wheat_store::LabelPolicy::Fetch,
+        ))
+    });
+    // Seal the remaining fetched and authored records together before validating
+    // the arrival from destination backing or changing the head or remote config.
+    rt.block_on(staged.flush())?;
+    let reader = RepositoryReader::new(&local.objects, &local.content);
+    if remote_moved || replacing_local {
         // The last fetched envelope was validated when it arrived, so only what the
         // remote added since needs checking; without one here, all of it does. A
         // forced fetch may take a history that lost something, so it is checked whole.
@@ -3340,45 +3353,31 @@ fn native_fetch(
         } else {
             since.map_or(Arrival::Bootstrap, Arrival::Extends)
         };
-        rt.block_on(
-            RepositoryReader::new(&staged, staged.content())
-                .validate_arrival(remote_state.envelope, arrival),
-        )
-        .with_context(|| match arrival {
-            Arrival::Extends(_) => {
-                "the remote's head failed validation; if its history was rewritten by a \
-                 forced publish, `wheat fetch --force` takes it as it is"
-            }
-            Arrival::Bootstrap | Arrival::Forced => "the remote's head failed validation",
-        })?;
+        rt.block_on(reader.validate_admitted_arrival(remote_state.envelope, arrival))
+            .with_context(|| match arrival {
+                Arrival::Extends(_) => {
+                    "the remote's head failed validation; if its history was rewritten by a \
+                     forced publish, `wheat fetch --force` takes it as it is"
+                }
+                Arrival::Bootstrap | Arrival::Forced => "the remote's head failed validation",
+            })?;
     }
-    let envelope = if arguments.force {
-        remote_state.envelope
-    } else if !remote_moved {
-        local_head.envelope
-    } else {
-        let reader = RepositoryReader::new(&staged, staged.content());
-        let union = rt
-            .block_on(reader.union_envelopes_under(
-                since,
-                local_head.envelope,
-                remote_state.envelope,
-                wheat_store::LabelPolicy::Fetch,
-            ))
-            .map_err(union_failure)?;
+    let envelope = if let Some(union) = union {
+        let union = union.map_err(union_failure)?;
         refuse_hiding_frontiers(
             &context.store_root,
             &local,
-            &staged,
+            &local.objects,
             &reader,
             local_head,
             &union,
         )?;
         union.envelope
+    } else if arguments.force {
+        remote_state.envelope
+    } else {
+        local_head.envelope
     };
-    // The store must hold the fetched closure before the remote configuration
-    // records it, and the new head before the head names it.
-    rt.block_on(staged.flush())?;
 
     if !remote_moved && envelope == local_head.envelope {
         return Success::new(
@@ -3392,10 +3391,12 @@ fn native_fetch(
     let new_head = if envelope == local_head.envelope {
         local_head
     } else {
-        let new_head = wheat_store::RepositoryHead {
-            generation: local_head.generation + 1,
-            envelope,
-        };
+        if envelope != remote_state.envelope {
+            // A locally authored join needs structural admission too, not a
+            // replay of the remote's already verified semantics.
+            rt.block_on(reader.require_admitted_structure(local_head.envelope, envelope))?;
+        }
+        let new_head = local_head.next(envelope)?;
         local
             .heads
             .compare_and_advance(local_head, new_head)
@@ -3700,11 +3701,11 @@ fn native_publish(
                 remote::fetch_content(&mut session, 3, &staged, new_envelope, since).await?;
                 // The local head is this store's own, so only what the join added to
                 // it needs checking.
-                RepositoryReader::new(&staged, staged.content())
-                    .validate_arrival(new_envelope, Arrival::Extends(local_head.envelope))
+                staged.flush().await?;
+                RepositoryReader::new(&local.objects, &local.content)
+                    .validate_admitted_arrival(new_envelope, Arrival::Extends(local_head.envelope))
                     .await
                     .context("the joined head failed validation")?;
-                staged.flush().await?;
                 true
             }
             _ => false,

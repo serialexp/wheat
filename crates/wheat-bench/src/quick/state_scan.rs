@@ -29,7 +29,7 @@ const PAGE: usize = 1_000;
 const READS_PER_RECORD: f64 = 1.15;
 
 pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
-    let changes = context.scale.pick(LARGEST, 200);
+    let changes = context.scale.pick(LARGEST, 30);
     let mut recorder = Recorder::new(NAME);
     recorder.parameter("changes", changes);
     recorder.parameter("files", FILES);
@@ -56,7 +56,7 @@ pub(crate) fn run(context: &CaseContext) -> Result<CaseOutput> {
 
 async fn measure(root: &Path, changes: usize, recorder: &mut Recorder) -> Result<()> {
     fs::create_dir_all(root)?;
-    let scratch = Scratch::open(&root.join("history"))?;
+    let scratch = Scratch::create(&root.join("history"))?;
     let (base, mut head) = scratch.initialize().await?;
     let objects = Counting::new(scratch.objects);
     let mutator = PersistedRepositoryMutator::<_, LocalPublicationStore>::new(

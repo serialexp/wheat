@@ -62,18 +62,17 @@ fn repack(store: &mut PackedCatalog) -> Result<CatalogRepackReport, CatalogError
 
 #[test]
 fn repack_merges_segments_preserves_records_and_second_run_is_noop() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [
         record(b"one authenticated value"),
         record(b"another authenticated value"),
     ];
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     for value in values {
         store.put_records(&[value]).unwrap();
     }
-    assert_eq!(publication_names(root.path()).0.len(), 2);
+    assert_eq!(publication_names(&root).0.len(), 2);
     let options = CatalogRepackOptions {
         max_records: 100,
         target_segment_bytes: 1 << 20,
@@ -97,7 +96,7 @@ fn repack_merges_segments_preserves_records_and_second_run_is_noop() {
     for value in values {
         assert_value(&mut store, value);
     }
-    let publications = publication_names(root.path());
+    let publications = publication_names(&root);
     assert_eq!(publications.0.len(), 1);
     assert_eq!(publications.1.len(), 1);
 
@@ -115,7 +114,7 @@ fn repack_merges_segments_preserves_records_and_second_run_is_noop() {
     assert_eq!(second.generation_before, second.generation_after);
     drop(store);
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     for value in values {
         assert_value(&mut reopened, value);
     }
@@ -123,11 +122,10 @@ fn repack_merges_segments_preserves_records_and_second_run_is_noop() {
 
 #[test]
 fn repack_rejects_fabricated_content_generation_authority() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"content must not disappear for a fabricated token");
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     store.put_records(&[value]).unwrap();
     let generation = wheat_core::PhysicalContentGeneration {
         generation: 1,
@@ -148,11 +146,10 @@ fn repack_rejects_fabricated_content_generation_authority() {
 
 #[test]
 fn repack_rejects_validated_inventory_missing_segment_content() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"coverage proof must include every segment content ID");
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     store.put_records(&[value]).unwrap();
     let manifest = crate::ContentGenerationManifest {
         generation: 1,
@@ -181,18 +178,17 @@ fn repack_rejects_validated_inventory_missing_segment_content() {
 
 #[test]
 fn ordinary_publication_after_repack_preserves_both_generations() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let first = record(b"first generation");
     let second = record(b"later ordinary publication");
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     store.put_records(&[first]).unwrap();
     repack(&mut store).unwrap();
     store.put_records(&[second]).unwrap();
     drop(store);
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, first);
     assert_value(&mut reopened, second);
 }
@@ -200,29 +196,29 @@ fn ordinary_publication_after_repack_preserves_both_generations() {
 #[test]
 fn interrupted_repack_recovers_old_or_new_authority() {
     for failpoint in [RepackFailpoint::AfterIntent, RepackFailpoint::AfterHead] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let values = [record(b"recover one"), record(b"recover two")];
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&values).unwrap();
-        let head_before = fs::read(root.path().join("catalog.head")).unwrap();
+        let head_before = fs::read(root.join("catalog.head")).unwrap();
         store.test_set_repack_failpoint(failpoint);
         assert!(repack(&mut store).is_err());
         drop(store);
 
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         for value in values {
             assert_value(&mut reopened, value);
         }
-        assert!(!root.path().join("repack.intent").exists());
+        assert!(!root.join("repack.intent").exists());
         assert_eq!(
-            fs::read(root.path().join("catalog.head")).unwrap() == head_before,
+            fs::read(root.join("catalog.head")).unwrap() == head_before,
             failpoint == RepackFailpoint::AfterIntent
         );
     }
 }
 
+#[cfg(test)]
 #[path = "catalog_publication_tests.rs"]
 mod publication_tests;
 
@@ -231,51 +227,46 @@ fn repack_rollback_resumes_after_replacement_or_snapshot_was_removed() {
     // These are the durable namespace states left by prior rollback attempts;
     // some files can be absent even though the original intent remains.
     for missing_snapshot in [false, true] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let values = [
             record(b"resume first"),
             record(b"resume second"),
             record(b"resume third"),
         ];
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&values).unwrap();
-        let retained = publication_names(root.path());
-        let head_before = fs::read(root.path().join("catalog.head")).unwrap();
+        let retained = publication_names(&root);
+        let head_before = fs::read(root.join("catalog.head")).unwrap();
         store.test_set_repack_failpoint(RepackFailpoint::AfterIntent);
         assert!(repack(&mut store).is_err());
         drop(store);
 
-        let staged = publication_names(root.path());
+        let staged = publication_names(&root);
         let mut replacements = staged.0.iter().filter(|name| !retained.0.contains(name));
         let first = replacements.next().unwrap();
         assert!(replacements.clone().next().is_some());
-        fs::remove_file(root.path().join("segments").join(first)).unwrap();
+        fs::remove_file(root.join("segments").join(first)).unwrap();
         if missing_snapshot {
             for name in replacements {
-                fs::remove_file(root.path().join("segments").join(name)).unwrap();
+                fs::remove_file(root.join("segments").join(name)).unwrap();
             }
             let snapshot = staged
                 .1
                 .iter()
                 .find(|name| !retained.1.contains(name))
                 .unwrap();
-            fs::remove_file(root.path().join("catalog").join(snapshot)).unwrap();
+            fs::remove_file(root.join("catalog").join(snapshot)).unwrap();
         }
 
         for _ in 0..2 {
-            let mut reopened =
-                PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+            let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
             for value in values {
                 assert_value(&mut reopened, value);
             }
-            assert_eq!(publication_names(root.path()), retained);
-            assert_eq!(
-                fs::read(root.path().join("catalog.head")).unwrap(),
-                head_before
-            );
-            assert!(!root.path().join("repack.intent").exists());
+            assert_eq!(publication_names(&root), retained);
+            assert_eq!(fs::read(root.join("catalog.head")).unwrap(), head_before);
+            assert!(!root.join("repack.intent").exists());
         }
     }
 }
@@ -299,22 +290,21 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
         panic!("did not reach recovery cut {step}");
     }
 
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [
         record(b"resume first"),
         record(b"resume second"),
         record(b"resume third"),
     ];
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     store.put_records(&values).unwrap();
-    let retained = publication_names(root.path());
-    let old_head = fs::read(root.path().join("catalog.head")).unwrap();
+    let retained = publication_names(&root);
+    let old_head = fs::read(root.join("catalog.head")).unwrap();
     store.test_set_repack_failpoint(RepackFailpoint::AfterIntent);
     assert!(repack(&mut store).is_err());
     drop(store);
-    let staged = publication_names(root.path());
+    let staged = publication_names(&root);
     let replacements = staged
         .0
         .iter()
@@ -325,7 +315,7 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", CHILD_TEST, "--nocapture"])
             .env(CHILD, step)
-            .env(ROOT, root.path())
+            .env(ROOT, &root)
             .output()
             .unwrap();
         assert_eq!(
@@ -347,45 +337,38 @@ fn repack_rollback_survives_repeated_process_exit_at_each_boundary() {
         cut(step);
     }
     for _ in 0..2 {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         for value in values {
             assert_value(&mut store, value);
         }
-        assert_eq!(publication_names(root.path()), retained);
-        assert!(!root.path().join("repack.intent").exists());
-        assert_eq!(
-            fs::read(root.path().join("catalog.head")).unwrap(),
-            old_head
-        );
+        assert_eq!(publication_names(&root), retained);
+        assert!(!root.join("repack.intent").exists());
+        assert_eq!(fs::read(root.join("catalog.head")).unwrap(), old_head);
     }
 
     cut("catalog-head-replaced");
-    let new_head = fs::read(root.path().join("catalog.head")).unwrap();
+    let new_head = fs::read(root.join("catalog.head")).unwrap();
     assert_ne!(new_head, old_head);
     cut("intent-unlinked");
     for _ in 0..2 {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         for value in values {
             assert_value(&mut store, value);
         }
-        assert_eq!(publication_names(root.path()).1.len(), 1);
-        assert!(!root.path().join("repack.intent").exists());
-        assert_eq!(
-            fs::read(root.path().join("catalog.head")).unwrap(),
-            new_head
-        );
+        assert_eq!(publication_names(&root).1.len(), 1);
+        assert!(!root.join("repack.intent").exists());
+        assert_eq!(fs::read(root.join("catalog.head")).unwrap(), new_head);
     }
 }
 
 #[test]
 fn repack_inventory_limit_fails_before_publication() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [record(b"limit one"), record(b"limit two")];
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
     store.put_records(&values).unwrap();
-    let head_before = fs::read(root.path().join("catalog.head")).unwrap();
+    let head_before = fs::read(root.join("catalog.head")).unwrap();
     let authority = store.physical_authority().unwrap();
     assert!(matches!(
         store.repack_structural(
@@ -400,10 +383,7 @@ fn repack_inventory_limit_fails_before_publication() {
         ),
         Err(CatalogError::RepackInventoryLimit { limit: 1 })
     ));
-    assert_eq!(
-        fs::read(root.path().join("catalog.head")).unwrap(),
-        head_before
-    );
+    assert_eq!(fs::read(root.join("catalog.head")).unwrap(), head_before);
 }
 
 fn lower_hex(bytes: &[u8]) -> String {
@@ -453,18 +433,15 @@ fn publication_names(root: &std::path::Path) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn deferred_many_tiny_batches_read_through_and_finalize_one_tail_on_close() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [
         record(b"deferred one"),
         record(b"deferred two"),
         record(b"deferred three"),
     ];
-    let mut store = PackedCatalog::open_with_test_threshold(
-        root.path(),
-        crate::Durability::Deferred,
-        1024 * 1024,
-    )
-    .unwrap();
+    let mut store =
+        PackedCatalog::create_test(&root, crate::Durability::Deferred, 1024 * 1024).unwrap();
     for (index, value) in values.into_iter().enumerate() {
         store.put_records(&[value]).unwrap();
         assert_eq!(store.test_locator_rows(), (index + 1) as u64);
@@ -473,21 +450,12 @@ fn deferred_many_tiny_batches_read_through_and_finalize_one_tail_on_close() {
     store.put_records(&values).unwrap();
     assert_eq!(store.test_locator_rows(), 3);
     assert_eq!(store.test_counts().unwrap(), (3, 2, 0));
-    assert_eq!(
-        fs::read_dir(root.path().join("catalog")).unwrap().count(),
-        0
-    );
+    assert_eq!(fs::read_dir(root.join("catalog")).unwrap().count(), 0);
     store.close().unwrap();
-    assert_eq!(
-        fs::read_dir(root.path().join("segments")).unwrap().count(),
-        1
-    );
-    assert_eq!(
-        fs::read_dir(root.path().join("catalog")).unwrap().count(),
-        1
-    );
+    assert_eq!(fs::read_dir(root.join("segments")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("catalog")).unwrap().count(), 1);
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Deferred).unwrap();
     assert_eq!(reopened.test_locator_rows(), 3);
     assert_eq!(reopened.test_checkpoint_locator_rows().unwrap(), 3);
     for value in values {
@@ -500,22 +468,21 @@ fn deferred_rollover_publishes_full_packs_and_close_publishes_final_tail() {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [
         record(b"roll one"),
         record(b"roll two"),
         record(b"roll three"),
     ];
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Deferred, 1)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Deferred, 1).unwrap();
     for value in values {
         store.put_records(&[value]).unwrap();
         assert_value(&mut store, value);
     }
     // A published pack: close() renames the mutable `bulk-` tail.
-    let first_pack = root.path().join("segments").join(
-        publication_names(root.path())
+    let first_pack = root.join("segments").join(
+        publication_names(&root)
             .0
             .into_iter()
             .find(|name| !name.starts_with("bulk-"))
@@ -525,13 +492,10 @@ fn deferred_rollover_publishes_full_packs_and_close_publishes_final_tail() {
     let first_pack_inode = fs::metadata(&first_pack).unwrap().ino();
     let first_pack_bytes = fs::read(&first_pack).unwrap();
     // Each following append rolls the preceding pack; the last remains mutable.
-    assert_eq!(head_snapshot(root.path()).segments.len(), 2);
+    assert_eq!(head_snapshot(&root).segments.len(), 2);
     store.close().unwrap();
-    assert_eq!(
-        fs::read_dir(root.path().join("segments")).unwrap().count(),
-        3
-    );
-    assert_eq!(head_snapshot(root.path()).segments.len(), 3);
+    assert_eq!(fs::read_dir(root.join("segments")).unwrap().count(), 3);
+    assert_eq!(head_snapshot(&root).segments.len(), 3);
     #[cfg(unix)]
     assert_eq!(fs::metadata(&first_pack).unwrap().ino(), first_pack_inode);
     assert_eq!(fs::read(&first_pack).unwrap(), first_pack_bytes);
@@ -539,7 +503,8 @@ fn deferred_rollover_publishes_full_packs_and_close_publishes_final_tail() {
 
 #[test]
 fn a_finalized_bulk_pack_locates_its_block_records_without_a_rebuild() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     // Small enough to be stored in a compressed block.
     let history: Vec<_> = (1..=8).map(test_content_map_root).collect();
     let records = metadata_records(&history);
@@ -548,12 +513,8 @@ fn a_finalized_bulk_pack_locates_its_block_records_without_a_rebuild() {
             .iter()
             .all(|record| record.bytes.len() < crate::codec::RAW_THRESHOLD)
     );
-    let mut store = PackedCatalog::open_with_test_threshold(
-        root.path(),
-        crate::Durability::Deferred,
-        1024 * 1024,
-    )
-    .unwrap();
+    let mut store =
+        PackedCatalog::create_test(&root, crate::Durability::Deferred, 1024 * 1024).unwrap();
     store.put_records(&records).unwrap();
     store.finalize_bulk().unwrap();
     // A rebuild deletes every locator row, which this makes fail.
@@ -574,15 +535,16 @@ fn a_finalized_bulk_pack_locates_its_block_records_without_a_rebuild() {
 
 #[test]
 fn compressed_records_use_stored_bytes_for_rollover_and_logical_read_limits() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let first_bytes = vec![b'a'; 8 * 1024];
     let second_bytes = vec![b'b'; 8 * 1024];
     let values = [record(&first_bytes), record(&second_bytes)];
     let stored = crate::codec::prepare(&first_bytes).unwrap().bytes.len() as u64;
     assert!(stored < first_bytes.len() as u64);
 
-    let mut store = PackedCatalog::open_with_test_limits(
-        root.path(),
+    let mut store = PackedCatalog::create_with_test_limits(
+        &root,
         crate::Durability::Durable,
         u64::MAX,
         100,
@@ -602,13 +564,19 @@ fn compressed_records_use_stored_bytes_for_rollover_and_logical_read_limits() {
 
 #[test]
 fn deferred_duplicate_is_idempotent_and_conflict_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let original = record(b"same digest authority");
     let conflicting = CheckedRecord::unchecked(SegmentRecord {
         bytes: b"different bytes",
         ..original.record()
     });
-    let mut store = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+    let mut store = PackedCatalog::create_test(
+        &root,
+        crate::Durability::Deferred,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap();
     store.put_records(&[original, original]).unwrap();
     assert_eq!(store.test_counts().unwrap().0, 1);
     assert!(matches!(
@@ -621,12 +589,18 @@ fn deferred_duplicate_is_idempotent_and_conflict_is_rejected() {
 
 #[test]
 fn active_appends_reopen_without_immutable_catalog_generations_and_lock_excludes_writers() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let values = [record(b"first"), record(b"second"), record(b"third")];
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         assert!(matches!(
-            PackedCatalog::open(root.path(), crate::Durability::Durable),
+            PackedCatalog::open(&root, crate::Durability::Durable),
             Err(CatalogError::Busy)
         ));
         for value in values {
@@ -634,7 +608,7 @@ fn active_appends_reopen_without_immutable_catalog_generations_and_lock_excludes
         }
         assert_eq!(store.test_counts().unwrap(), (3, 1, 0));
     }
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     for value in values {
         assert_value(&mut reopened, value);
     }
@@ -643,10 +617,16 @@ fn active_appends_reopen_without_immutable_catalog_generations_and_lock_excludes
 
 #[test]
 fn active_locator_append_does_not_rewrite_existing_rows() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let first = record(b"stable locator row");
     let second = record(b"new locator row");
-    let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut store = PackedCatalog::create_test(
+        &root,
+        crate::Durability::Durable,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap();
     store.put_records(&[first]).unwrap();
     store.test_reject_locator_rewrite(first.digest).unwrap();
     store.put_records(&[second]).unwrap();
@@ -656,21 +636,23 @@ fn active_locator_append_does_not_rewrite_existing_rows() {
 
 #[test]
 fn immutable_only_store_is_preserved_and_gains_an_active_pack() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let old = record(b"immutable only");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[old]).unwrap();
         assert_eq!(store.test_counts().unwrap(), (1, 2, 1));
     }
-    fs::remove_file(root.path().join("active.segment")).unwrap();
-    fs::remove_file(root.path().join(LOCATOR_FILE)).unwrap();
+    fs::remove_file(root.join("active.segment")).unwrap();
+    // On Darwin an established store's locator may contain authoritative
+    // namespace intents; losing it is tested separately as a refusal.
+    #[cfg(not(target_os = "macos"))]
+    fs::remove_file(root.join(LOCATOR_FILE)).unwrap();
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, old);
-    assert!(root.path().join("active.segment").exists());
+    assert!(root.join("active.segment").exists());
 }
 
 /// Ancestor syncs and locator checks `run` made.
@@ -683,18 +665,25 @@ fn syncs_and_checks<T>(run: impl FnOnce() -> T) -> (T, (usize, usize)) {
 
 #[test]
 fn an_open_after_a_clean_end_syncs_only_before_its_first_write() {
-    let root = tempfile::tempdir().unwrap();
-    let marker = root.path().join(SESSION_FILE);
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
+    let marker = root.join(SESSION_FILE);
     // A new store's directories are synced at once.
-    let (store, counts) =
-        syncs_and_checks(|| PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap());
+    let (store, counts) = syncs_and_checks(|| {
+        PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap()
+    });
     assert_eq!(counts, (1, 0));
     assert!(marker.exists());
     store.close().unwrap();
     assert!(!marker.exists());
 
     let (mut store, counts) =
-        syncs_and_checks(|| PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap());
+        syncs_and_checks(|| PackedCatalog::open(&root, crate::Durability::Durable).unwrap());
     assert_eq!(counts, (0, 0), "a read-only open syncs and checks nothing");
     let value = record(b"first write");
     let (_, counts) = syncs_and_checks(|| store.get(CONTENT_NAMESPACE, value.digest).unwrap());
@@ -710,28 +699,35 @@ fn an_open_after_a_clean_end_syncs_only_before_its_first_write() {
 
 #[test]
 fn an_open_after_an_unclean_end_checks_the_locator_and_syncs_at_once() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"before the crash");
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.put_records(&[value]).unwrap();
     }
     // What a process killed while it had the catalog open leaves.
-    fs::write(root.path().join(SESSION_FILE), b"").unwrap();
+    fs::write(root.join(SESSION_FILE), b"").unwrap();
     let (mut store, counts) =
-        syncs_and_checks(|| PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap());
+        syncs_and_checks(|| PackedCatalog::open(&root, crate::Durability::Durable).unwrap());
     assert_eq!(counts, (1, 1));
     assert_value(&mut store, value);
     drop(store);
     let (_, counts) =
-        syncs_and_checks(|| PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap());
+        syncs_and_checks(|| PackedCatalog::open(&root, crate::Durability::Durable).unwrap());
     assert_eq!(counts, (0, 0), "the checked open ended cleanly");
 }
 
 #[test]
-fn missing_corrupt_stale_or_old_schema_locator_rebuilds_with_active_state() {
+fn locator_recovery_distinguishes_derived_rows_from_lost_pending_authority() {
     for mode in 0..4 {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let value = record(match mode {
             0 => b"missing",
             1 => b"corrupt",
@@ -739,10 +735,15 @@ fn missing_corrupt_stale_or_old_schema_locator_rebuilds_with_active_state() {
             _ => b"old schema",
         });
         {
-            let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+            let mut store = PackedCatalog::create_test(
+                &root,
+                crate::Durability::Durable,
+                DEFAULT_ACTIVE_TARGET_BYTES,
+            )
+            .unwrap();
             store.put_records(&[value]).unwrap();
         }
-        let locator = root.path().join(LOCATOR_FILE);
+        let locator = root.join(LOCATOR_FILE);
         match mode {
             0 => fs::remove_file(&locator).unwrap(),
             1 => fs::write(&locator, b"not sqlite").unwrap(),
@@ -758,9 +759,16 @@ fn missing_corrupt_stale_or_old_schema_locator_rebuilds_with_active_state() {
                 connection.pragma_update(None, "user_version", 1).unwrap();
             }
         }
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
-        assert_value(&mut reopened, value);
-        assert_eq!(reopened.test_counts().unwrap(), (1, 1, 0));
+        if cfg!(target_os = "macos") && mode != 2 {
+            let before = fs::read(&locator).ok();
+            assert!(PackedCatalog::open(&root, crate::Durability::Durable).is_err());
+            assert_eq!(fs::read(&locator).ok(), before);
+            assert!(!root.join(SESSION_FILE).exists());
+        } else {
+            let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
+            assert_value(&mut reopened, value);
+            assert_eq!(reopened.test_counts().unwrap(), (1, 1, 0));
+        }
     }
 }
 
@@ -782,15 +790,20 @@ fn unsafe_locator_entries_are_rejected_without_resetting_the_locator() {
     let missing = outside.path().join("missing");
     for suffix in ["", "-journal", "-wal", "-shm"] {
         for kind in ["symlink", "dangling", "hard link", "directory", "fifo"] {
-            let root = tempfile::tempdir().unwrap();
-            PackedCatalog::open(root.path(), crate::Durability::Deferred)
-                .unwrap()
-                .close()
-                .unwrap();
-            let locator = root.path().join(LOCATOR_FILE);
+            let root_parent = tempfile::tempdir().unwrap();
+            let root = root_parent.path().join("packed");
+            PackedCatalog::create_test(
+                &root,
+                crate::Durability::Deferred,
+                DEFAULT_ACTIVE_TARGET_BYTES,
+            )
+            .unwrap()
+            .close()
+            .unwrap();
+            let locator = root.join(LOCATOR_FILE);
             // If the bad entry is a sidecar, the corrupt main file would
             // ordinarily trigger recovery, even if SQLite ignored the sidecar.
-            let entry = root.path().join(format!("{LOCATOR_FILE}{suffix}"));
+            let entry = root.join(format!("{LOCATOR_FILE}{suffix}"));
             if suffix.is_empty() {
                 fs::remove_file(&locator).unwrap();
             } else {
@@ -810,7 +823,7 @@ fn unsafe_locator_entries_are_rejected_without_resetting_the_locator() {
                 _ => unreachable!(),
             }
             let before = fs::symlink_metadata(&entry).unwrap();
-            let result = PackedCatalog::open(root.path(), crate::Durability::Deferred);
+            let result = PackedCatalog::open(&root, crate::Durability::Deferred);
             assert!(
                 matches!(result, Err(CatalogError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData),
                 "expected rejection of {kind} at {entry:?}"
@@ -830,14 +843,20 @@ fn unsafe_locator_entries_are_rejected_without_resetting_the_locator() {
 fn locator_reopens_with_regular_sidecars_and_ignores_non_sidecar_names() {
     use rusqlite::ffi;
 
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"locator with a persistent WAL");
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.put_records(&[value]).unwrap();
         store.close().unwrap();
     }
-    let locator = root.path().join(LOCATOR_FILE);
+    let locator = root.join(LOCATOR_FILE);
     let connection = Connection::open(&locator).unwrap();
     let mut persist: std::ffi::c_int = 1;
     // SAFETY: PERSIST_WAL accepts a writable int and does not retain its address.
@@ -855,11 +874,11 @@ fn locator_reopens_with_regular_sidecars_and_ignores_non_sidecar_names() {
         .execute("CREATE TABLE wal_probe (n INT)", [])
         .unwrap();
     drop(connection);
-    assert!(root.path().join(format!("{LOCATOR_FILE}-wal")).is_file());
-    assert!(root.path().join(format!("{LOCATOR_FILE}-shm")).is_file());
-    let similar = root.path().join(format!("{LOCATOR_FILE}-wal-extra"));
+    assert!(root.join(format!("{LOCATOR_FILE}-wal")).is_file());
+    assert!(root.join(format!("{LOCATOR_FILE}-shm")).is_file());
+    let similar = root.join(format!("{LOCATOR_FILE}-wal-extra"));
     fs::create_dir(&similar).unwrap();
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, value);
     reopened.close().unwrap();
     // The probe survives reopening; transparent reset would have dropped it.
@@ -872,15 +891,14 @@ fn locator_reopens_with_regular_sidecars_and_ignores_non_sidecar_names() {
 
 #[test]
 fn same_checkpoint_missing_locator_row_is_rebuilt_on_reopen() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"deleted locator row");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[value]).unwrap();
     }
-    let connection = Connection::open(root.path().join(LOCATOR_FILE)).unwrap();
+    let connection = Connection::open(root.join(LOCATOR_FILE)).unwrap();
     connection
         .execute(
             "DELETE FROM locator WHERE digest=?1",
@@ -889,7 +907,7 @@ fn same_checkpoint_missing_locator_row_is_rebuilt_on_reopen() {
         .unwrap();
     drop(connection);
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_eq!(reopened.test_sealed_authentications(), 1);
     assert_value(&mut reopened, value);
     assert_value(&mut reopened, value);
@@ -911,9 +929,11 @@ fn a_rebuilt_index_keeps_loose_rows_only_when_they_were_synced() {
         (crate::Durability::Durable, true),
         (crate::Durability::Deferred, false),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         {
-            let mut store = PackedCatalog::open(root.path(), durability).unwrap();
+            let mut store =
+                PackedCatalog::create_test(&root, durability, DEFAULT_ACTIVE_TARGET_BYTES).unwrap();
             store.put_records(&[record(b"indexed")]).unwrap();
             store
                 .record_loose(&[(LooseKind::Object, [7; 32], 12)])
@@ -921,7 +941,7 @@ fn a_rebuilt_index_keeps_loose_rows_only_when_they_were_synced() {
             assert!(store.loose_recorded().unwrap());
             store.close().unwrap();
         }
-        let connection = Connection::open(root.path().join(LOCATOR_FILE)).unwrap();
+        let connection = Connection::open(root.join(LOCATOR_FILE)).unwrap();
         connection
             .execute(
                 "UPDATE checkpoint SET locator_count=locator_count+1 WHERE singleton=1",
@@ -930,20 +950,26 @@ fn a_rebuilt_index_keeps_loose_rows_only_when_they_were_synced() {
             .unwrap();
         drop(connection);
 
-        let reopened = PackedCatalog::open(root.path(), durability).unwrap();
+        let reopened = PackedCatalog::open(&root, durability).unwrap();
         assert_eq!(reopened.loose_recorded().unwrap(), kept, "{durability:?}");
     }
 }
 
 #[test]
 fn an_append_a_crash_cut_short_is_dropped_and_unindexed_on_reopen() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let old = record(b"published");
     let attempted = record(b"cut short");
-    let active = root.path().join("active.segment");
+    let active = root.join("active.segment");
     let durable_length;
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.put_records(&[old]).unwrap();
         durable_length = fs::metadata(&active).unwrap().len();
         store.put_records(&[attempted]).unwrap();
@@ -957,7 +983,7 @@ fn an_append_a_crash_cut_short_is_dropped_and_unindexed_on_reopen() {
         .set_len(length - 10)
         .unwrap();
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, old);
     assert!(
         reopened
@@ -973,12 +999,18 @@ fn an_append_a_crash_cut_short_is_dropped_and_unindexed_on_reopen() {
 
 #[test]
 fn a_damaged_active_frame_is_rejected_before_the_locator_is_trusted() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let damaged = record(b"first frame");
-    let active = root.path().join("active.segment");
+    let active = root.join("active.segment");
     let damaged_at;
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.put_records(&[damaged]).unwrap();
         damaged_at = fs::metadata(&active).unwrap().len() - 40;
         store.put_records(&[record(b"second frame")]).unwrap();
@@ -987,7 +1019,7 @@ fn a_damaged_active_frame_is_rejected_before_the_locator_is_trusted() {
     bytes[damaged_at as usize] ^= 0x55;
     fs::write(&active, bytes).unwrap();
     assert!(matches!(
-        PackedCatalog::open(root.path(), crate::Durability::Durable),
+        PackedCatalog::open(&root, crate::Durability::Durable),
         Err(CatalogError::Active(ActiveError::Corrupt(_)))
     ));
 }
@@ -995,11 +1027,17 @@ fn a_damaged_active_frame_is_rejected_before_the_locator_is_trusted() {
 #[test]
 fn durable_post_mutation_errors_poison_and_recover_without_retry_ambiguity() {
     for failpoint in [AppendFailpoint::Sync, AppendFailpoint::Synced] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let attempted = record(b"durable attempted append");
         let later = record(b"durable later append");
         {
-            let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+            let mut store = PackedCatalog::create_test(
+                &root,
+                crate::Durability::Durable,
+                DEFAULT_ACTIVE_TARGET_BYTES,
+            )
+            .unwrap();
             store.test_set_append_failpoint(failpoint);
             assert!(store.put_records(&[attempted]).is_err());
             assert!(matches!(
@@ -1007,7 +1045,7 @@ fn durable_post_mutation_errors_poison_and_recover_without_retry_ambiguity() {
                 Err(CatalogError::Poisoned)
             ));
         }
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         let present = reopened
             .get(CONTENT_NAMESPACE, attempted.digest)
             .unwrap()
@@ -1021,11 +1059,17 @@ fn durable_post_mutation_errors_poison_and_recover_without_retry_ambiguity() {
 
 #[test]
 fn deferred_index_failure_cannot_publish_unindexed_object() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let attempted = record(b"deferred unindexed append");
     let later = record(b"deferred later append");
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Deferred,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.test_set_deferred_failpoint(DeferredFailpoint::IndexCommit);
         assert!(store.put_records(&[attempted]).is_err());
         assert!(matches!(
@@ -1034,7 +1078,7 @@ fn deferred_index_failure_cannot_publish_unindexed_object() {
         ));
         assert!(matches!(store.finalize_bulk(), Err(CatalogError::Poisoned)));
     }
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Deferred).unwrap();
     assert!(
         reopened
             .get(CONTENT_NAMESPACE, attempted.digest)
@@ -1043,17 +1087,23 @@ fn deferred_index_failure_cannot_publish_unindexed_object() {
     );
     reopened.put_records(&[attempted]).unwrap();
     reopened.close().unwrap();
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, attempted);
 }
 
 #[test]
 fn deferred_post_authority_error_poisoned_handle_recovers_published_object() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let attempted = record(b"deferred published append");
     let later = record(b"deferred must reopen");
     {
-        let mut store = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Deferred,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store.put_records(&[attempted]).unwrap();
         store.test_set_deferred_failpoint(DeferredFailpoint::AfterCatalogHead);
         assert!(store.finalize_bulk().is_err());
@@ -1062,7 +1112,7 @@ fn deferred_post_authority_error_poisoned_handle_recovers_published_object() {
             Err(CatalogError::Poisoned)
         ));
     }
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, attempted);
     assert!(
         reopened
@@ -1078,13 +1128,13 @@ fn seal_errors_after_authority_publication_poison_writer_and_recover_on_reopen()
         SealFailpoint::SqliteAfterHead,
         SealFailpoint::DuringRetirement,
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let sealed = record(b"published before returned seal error");
         let later = record(b"must not mutate published inode");
         {
             let mut store =
-                PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                    .unwrap();
+                PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
             store.test_set_seal_failpoint(failpoint);
             assert!(store.put_records(&[sealed]).is_err());
             // Reads remain pinned to authenticated active/sealed readers even
@@ -1095,7 +1145,7 @@ fn seal_errors_after_authority_publication_poison_writer_and_recover_on_reopen()
                 Err(CatalogError::Poisoned)
             ));
         }
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         assert_value(&mut reopened, sealed);
         assert!(
             reopened
@@ -1120,30 +1170,25 @@ fn sealed_record_counts(store: &mut PackedCatalog) -> Vec<usize> {
 
 #[test]
 fn a_log_sealed_before_a_crash_in_retirement_is_retired_on_open_not_sealed_again() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let sealed = [record(b"sealed once"), record(b"and only once")];
     let later = record(b"appended after recovery");
     {
-        let mut store = PackedCatalog::open_with_test_threshold(
-            root.path(),
-            crate::Durability::Durable,
-            u64::MAX,
-        )
-        .unwrap();
+        let mut store =
+            PackedCatalog::create_test(&root, crate::Durability::Durable, u64::MAX).unwrap();
         store.put_records(&sealed).unwrap();
     }
     {
         // The next put seals the two-record log first, and fails retiring it.
         let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+            PackedCatalog::open_with_test_threshold(&root, crate::Durability::Durable, 1).unwrap();
         store.test_set_seal_failpoint(SealFailpoint::DuringRetirement);
         assert!(store.put_records(&[record(b"triggers the seal")]).is_err());
     }
 
     let mut reopened =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-            .unwrap();
+        PackedCatalog::open_with_test_threshold(&root, crate::Durability::Durable, 1).unwrap();
     assert_eq!(
         reopened.physical_authority().unwrap().active.object_count,
         0
@@ -1177,12 +1222,13 @@ fn active_log_recovers_across_repeated_process_exits() {
         panic!("did not reach recovery cut {step}");
     }
 
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let cut = |step| {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env(STEP, step)
-            .env(ROOT, root.path())
+            .env(ROOT, &root)
             .output()
             .unwrap();
         assert_eq!(
@@ -1193,7 +1239,13 @@ fn active_log_recovers_across_repeated_process_exits() {
         );
     };
     let durable = crate::Durability::Durable;
-    let log = root.path().join(ACTIVE_FILE);
+    let log = root.join(ACTIVE_FILE);
+    // Establish the locator through the normal writer. The intentional damage
+    // is to the active file only, not unrelated locator provenance.
+    PackedCatalog::create_test(&root, durable, DEFAULT_ACTIVE_TARGET_BYTES)
+        .unwrap()
+        .close()
+        .unwrap();
     fs::write(&log, [0; 4]).unwrap();
     cut("active-unwritten-unlinked");
     cut("active-created");
@@ -1205,7 +1257,7 @@ fn active_log_recovers_across_repeated_process_exits() {
     let tail = record(b"active recovery after retirement");
     {
         let mut catalog =
-            PackedCatalog::open_with_test_threshold(root.path(), durable, u64::MAX).unwrap();
+            PackedCatalog::open_with_test_threshold(&root, durable, u64::MAX).unwrap();
         catalog.put_records(&sealed).unwrap();
     }
     let len = fs::metadata(&log).unwrap().len();
@@ -1218,7 +1270,7 @@ fn active_log_recovers_across_repeated_process_exits() {
     cut("active-truncated");
     assert_eq!(fs::metadata(&log).unwrap().len(), len);
     {
-        let mut catalog = PackedCatalog::open_with_test_threshold(root.path(), durable, 1).unwrap();
+        let mut catalog = PackedCatalog::open_with_test_threshold(&root, durable, 1).unwrap();
         for record in sealed {
             assert_value(&mut catalog, record);
         }
@@ -1233,8 +1285,8 @@ fn active_log_recovers_across_repeated_process_exits() {
     ] {
         cut(step);
     }
-    assert!(!root.path().join(NEXT_ACTIVE_FILE).exists());
-    let mut catalog = PackedCatalog::open_with_test_threshold(root.path(), durable, 1).unwrap();
+    assert!(!root.join(NEXT_ACTIVE_FILE).exists());
+    let mut catalog = PackedCatalog::open_with_test_threshold(&root, durable, 1).unwrap();
     assert_eq!(sealed_record_counts(&mut catalog), [2]);
     assert_eq!(catalog.physical_authority().unwrap().active.object_count, 0);
     catalog.put_records(&[tail]).unwrap();
@@ -1246,27 +1298,23 @@ fn active_log_recovers_across_repeated_process_exits() {
 
 #[test]
 fn a_log_appended_since_its_last_seal_is_kept_on_open() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let sealed = record(b"sealed before");
     let pending = record(b"logged since, as many records as the seal");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[sealed]).unwrap();
     }
     {
-        let mut store = PackedCatalog::open_with_test_threshold(
-            root.path(),
-            crate::Durability::Durable,
-            u64::MAX,
-        )
-        .unwrap();
+        let mut store =
+            PackedCatalog::open_with_test_threshold(&root, crate::Durability::Durable, u64::MAX)
+                .unwrap();
         store.put_records(&[pending]).unwrap();
     }
 
     let mut reopened =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, u64::MAX)
+        PackedCatalog::open_with_test_threshold(&root, crate::Durability::Durable, u64::MAX)
             .unwrap();
     assert_eq!(
         reopened.physical_authority().unwrap().active.object_count,
@@ -1279,41 +1327,59 @@ fn a_log_appended_since_its_last_seal_is_kept_on_open() {
 
 #[test]
 fn an_interrupted_active_creation_recovers_but_a_damaged_log_header_is_rejected() {
-    let fresh = tempfile::tempdir().unwrap();
+    let fresh_parent = tempfile::tempdir().unwrap();
+    let fresh = fresh_parent.path().join("packed");
     {
-        let _store = PackedCatalog::open(fresh.path(), crate::Durability::Durable).unwrap();
+        let _store = PackedCatalog::create_test(
+            &fresh,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
     }
     // Creation's header never reached the disk.
-    fs::write(fresh.path().join("active.segment"), [0; 6]).unwrap();
-    let mut reopened = PackedCatalog::open(fresh.path(), crate::Durability::Durable).unwrap();
+    fs::write(fresh.join("active.segment"), [0; 6]).unwrap();
+    let mut reopened = PackedCatalog::open(&fresh, crate::Durability::Durable).unwrap();
     let value = record(b"after the recreated log");
     reopened.put_records(&[value]).unwrap();
     assert_value(&mut reopened, value);
 
-    let damaged = tempfile::tempdir().unwrap();
+    let damaged_parent = tempfile::tempdir().unwrap();
+    let damaged = damaged_parent.path().join("packed");
     {
-        let mut store = PackedCatalog::open(damaged.path(), crate::Durability::Durable).unwrap();
+        let mut store = PackedCatalog::create_test(
+            &damaged,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
         store
             .put_records(&[record(b"behind a damaged header")])
             .unwrap();
     }
-    let active = damaged.path().join("active.segment");
+    let active = damaged.join("active.segment");
     let mut bytes = fs::read(&active).unwrap();
     bytes[0] ^= 0x55;
     fs::write(&active, bytes).unwrap();
-    assert!(PackedCatalog::open(damaged.path(), crate::Durability::Durable).is_err());
+    assert!(PackedCatalog::open(&damaged, crate::Durability::Durable).is_err());
 }
 
 #[test]
 fn valid_sqlite_semantic_corruption_is_rebuilt_before_read_allocation() {
     for column in ["kind", "offset", "stored_length", "logical_length", "path"] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let value = record(b"authoritative payload");
         {
-            let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+            let mut store = PackedCatalog::create_test(
+                &root,
+                crate::Durability::Durable,
+                DEFAULT_ACTIVE_TARGET_BYTES,
+            )
+            .unwrap();
             store.put_records(&[value]).unwrap();
         }
-        let connection = Connection::open(root.path().join(LOCATOR_FILE)).unwrap();
+        let connection = Connection::open(root.join(LOCATOR_FILE)).unwrap();
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .unwrap();
@@ -1336,7 +1402,7 @@ fn valid_sqlite_semantic_corruption_is_rebuilt_before_read_allocation() {
             _ => unreachable!(),
         };
         drop(connection);
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         // The checkpoint still matches exactly; get must distrust the remaining
         // valid SQLite and rebuild from authenticated authority once.
         assert_value(&mut reopened, value);
@@ -1345,16 +1411,15 @@ fn valid_sqlite_semantic_corruption_is_rebuilt_before_read_allocation() {
 
 #[test]
 fn head_discovery_ignores_malformed_and_orphan_higher_generations() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"valid discovered head");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[value]).unwrap();
     }
-    fs::remove_file(root.path().join("catalog.head")).unwrap();
-    let catalogs = root.path().join("catalog");
+    fs::remove_file(root.join("catalog.head")).unwrap();
+    let catalogs = root.join("catalog");
     fs::write(catalogs.join("garbage.catalog"), b"garbage").unwrap();
     fs::write(catalogs.join("01-deadbeef.catalog"), b"garbage").unwrap();
     fs::write(
@@ -1377,26 +1442,25 @@ fn head_discovery_ignores_malformed_and_orphan_higher_generations() {
         },
     );
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, value);
 }
 
 #[test]
 fn reopen_removes_only_authenticated_canonical_publications_unreachable_from_head() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"authoritative sealed publication");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[value]).unwrap();
     }
-    let authoritative = publication_names(root.path());
+    let authoritative = publication_names(&root);
     assert_eq!(authoritative.0.len(), 1);
     assert_eq!(authoritative.1.len(), 1);
 
-    let segments = root.path().join("segments");
-    let catalogs = root.path().join("catalog");
+    let segments = root.join("segments");
+    let catalogs = root.join("catalog");
     let segment_bytes = fs::read(segments.join(&authoritative.0[0])).unwrap();
     let catalog_bytes = fs::read(catalogs.join(&authoritative.1[0])).unwrap();
     let authority = wheat_core::decode_physical_catalog_snapshot(&catalog_bytes).unwrap();
@@ -1429,10 +1493,10 @@ fn reopen_removes_only_authenticated_canonical_publications_unreachable_from_hea
     fs::write(catalogs.join(&malformed_catalog), b"preserve").unwrap();
 
     for _ in 0..2 {
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         assert_value(&mut reopened, value);
         drop(reopened);
-        let names = publication_names(root.path());
+        let names = publication_names(&root);
         assert_eq!(
             names.0,
             [
@@ -1450,70 +1514,85 @@ fn reopen_removes_only_authenticated_canonical_publications_unreachable_from_hea
                 "garbage.catalog".into(),
             ]
         );
-        assert!(root.path().join("catalog.head").exists());
-        assert!(root.path().join("active.segment").exists());
+        assert!(root.join("catalog.head").exists());
+        assert!(root.join("active.segment").exists());
     }
 }
 
 #[test]
 fn no_head_initial_state_removes_authenticated_orphan_segment_only() {
-    let donor = tempfile::tempdir().unwrap();
+    let donor_parent = tempfile::tempdir().unwrap();
+    let donor = donor_parent.path().join("packed");
     let value = record(b"orphan segment without catalog publication");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(donor.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&donor, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[value]).unwrap();
     }
-    let donor_segment = fs::read_dir(donor.path().join("segments"))
+    let donor_segment = fs::read_dir(donor.join("segments"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap();
 
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     {
-        let _store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let _store = PackedCatalog::create_test(
+            &root,
+            crate::Durability::Durable,
+            DEFAULT_ACTIVE_TARGET_BYTES,
+        )
+        .unwrap();
     }
-    let orphan_path = root.path().join("segments").join(donor_segment.file_name());
+    let orphan_path = root.join("segments").join(donor_segment.file_name());
     fs::copy(donor_segment.path(), &orphan_path).unwrap();
     assert!(orphan_path.exists());
 
-    let _reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let _reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert!(!orphan_path.exists());
-    assert!(root.path().join("active.segment").exists());
-    assert!(root.path().join("catalog.head").exists());
+    assert!(root.join("active.segment").exists());
+    assert!(root.join("catalog.head").exists());
 }
 
 #[test]
 fn authoritative_publication_survives_cleanup_after_head_commit() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let first = record(b"first authoritative generation");
     let second = record(b"second authoritative generation");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[first]).unwrap();
         store.put_records(&[second]).unwrap();
     }
-    let authoritative = publication_names(root.path());
+    let authoritative = publication_names(&root);
     assert_eq!(authoritative.0.len(), 2);
     // Only the head snapshot survives: each seal removes the one it supersedes.
     assert_eq!(authoritative.1.len(), 1);
     assert!(authoritative.1[0].starts_with("1-"));
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, first);
     assert_value(&mut reopened, second);
     drop(reopened);
-    assert_eq!(publication_names(root.path()), authoritative);
+    assert_eq!(publication_names(&root), authoritative);
 }
 
 #[test]
 fn head_discovery_rejects_duplicate_valid_latest_generation() {
-    let root = tempfile::tempdir().unwrap();
-    let catalogs = root.path().join("catalog");
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
+    // Preserve an admitted locator so the ambiguity reaches head discovery.
+    PackedCatalog::create_test(
+        &root,
+        crate::Durability::Durable,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap()
+    .close()
+    .unwrap();
+    fs::remove_file(root.join(CATALOG_HEAD_FILE)).unwrap();
+    let catalogs = root.join("catalog");
     fs::create_dir_all(&catalogs).unwrap();
     for manifest in [[1; 32], [2; 32]] {
         write_catalog_snapshot(
@@ -1529,7 +1608,7 @@ fn head_discovery_rejects_duplicate_valid_latest_generation() {
         );
     }
     assert!(matches!(
-        PackedCatalog::open(root.path(), crate::Durability::Durable),
+        PackedCatalog::open(&root, crate::Durability::Durable),
         Err(CatalogError::Corrupt(
             "multiple valid catalog heads at latest generation"
         ))
@@ -1538,11 +1617,10 @@ fn head_discovery_rejects_duplicate_valid_latest_generation() {
 
 #[test]
 fn duplicate_heavy_batch_does_not_false_preseal() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"one projected key");
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1_000)
-            .unwrap();
+    let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1_000).unwrap();
     let duplicates = vec![value; 100];
     store.put_records(&duplicates).unwrap();
     assert_eq!(store.test_counts().unwrap(), (1, 1, 0));
@@ -1553,10 +1631,11 @@ fn one_durable_batch_rolls_at_target_count_and_payload_seams() {
     for (target, max_entries, max_payload) in
         [(1, 100, 100), (u64::MAX, 2, 100), (u64::MAX, 100, 3)]
     {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let values = [record(b"a"), record(b"bb"), record(b"c"), record(b"dd")];
-        let mut store = PackedCatalog::open_with_test_limits(
-            root.path(),
+        let mut store = PackedCatalog::create_with_test_limits(
+            &root,
             crate::Durability::Durable,
             target,
             max_entries,
@@ -1567,36 +1646,29 @@ fn one_durable_batch_rolls_at_target_count_and_payload_seams() {
         for value in values {
             assert_value(&mut store, value);
         }
-        assert!(fs::read_dir(root.path().join("segments")).unwrap().count() >= 1);
+        assert!(fs::read_dir(root.join("segments")).unwrap().count() >= 1);
     }
 }
 
 #[test]
 fn impossible_record_leaves_prior_active_state_exact_and_usable() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let prior = record(b"old");
     let impossible = record(b"12345");
     let later = record(b"new");
-    let mut store = PackedCatalog::open_with_test_limits(
-        root.path(),
-        crate::Durability::Durable,
-        u64::MAX,
-        10,
-        4,
-    )
-    .unwrap();
+    let mut store =
+        PackedCatalog::create_with_test_limits(&root, crate::Durability::Durable, u64::MAX, 10, 4)
+            .unwrap();
     store.put_records(&[prior]).unwrap();
-    let old_active = fs::read(root.path().join("active.segment")).unwrap();
+    let old_active = fs::read(root.join("active.segment")).unwrap();
     let old_counts = store.test_counts().unwrap();
 
     assert!(matches!(
         store.put_records(&[later, impossible]),
         Err(CatalogError::Segment(SegmentError::TooLarge))
     ));
-    assert_eq!(
-        fs::read(root.path().join("active.segment")).unwrap(),
-        old_active
-    );
+    assert_eq!(fs::read(root.join("active.segment")).unwrap(), old_active);
     assert_eq!(store.test_counts().unwrap(), old_counts);
     assert_value(&mut store, prior);
     store.put_records(&[later]).unwrap();
@@ -1605,9 +1677,15 @@ fn impossible_record_leaves_prior_active_state_exact_and_usable() {
 
 #[test]
 fn deferred_close_failure_does_not_publish_unfinalized_bulk() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let value = record(b"unfinalized");
-    let mut store = PackedCatalog::open(root.path(), crate::Durability::Deferred).unwrap();
+    let mut store = PackedCatalog::create_test(
+        &root,
+        crate::Durability::Deferred,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap();
     store.put_records(&[value]).unwrap();
     store.test_set_close_failpoint(CloseFailpoint::BeforeFinalize);
     assert!(matches!(
@@ -1616,11 +1694,8 @@ fn deferred_close_failure_does_not_publish_unfinalized_bulk() {
             "test failure before deferred bulk finalization"
         ))
     ));
-    assert_eq!(
-        fs::read_dir(root.path().join("catalog")).unwrap().count(),
-        0
-    );
-    let segments: Vec<_> = fs::read_dir(root.path().join("segments"))
+    assert_eq!(fs::read_dir(root.join("catalog")).unwrap().count(), 0);
+    let segments: Vec<_> = fs::read_dir(root.join("segments"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -1630,20 +1705,19 @@ fn deferred_close_failure_does_not_publish_unfinalized_bulk() {
 
 #[test]
 fn threshold_seal_publishes_once_repoints_one_source_and_bounds_counts() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let first = record(b"seal me");
     let second = record(b"remain active");
     {
-        let mut store =
-            PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
-                .unwrap();
+        let mut store = PackedCatalog::create_test(&root, crate::Durability::Durable, 1).unwrap();
         store.put_records(&[first]).unwrap();
         assert_eq!(store.test_counts().unwrap(), (1, 2, 1));
         store.put_records(&[first]).unwrap();
         assert_eq!(store.test_counts().unwrap(), (1, 2, 1));
     }
     {
-        let connection = Connection::open(root.path().join(LOCATOR_FILE)).unwrap();
+        let connection = Connection::open(root.join(LOCATOR_FILE)).unwrap();
         let path: String = connection
             .query_row(
                 "SELECT s.path FROM locator l JOIN physical_source s ON s.id=l.source_id WHERE l.digest=?1",
@@ -1653,7 +1727,7 @@ fn threshold_seal_publishes_once_repoints_one_source_and_bounds_counts() {
             .unwrap();
         assert!(path.starts_with("segments/"));
     }
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     reopened.put_records(&[second]).unwrap();
     assert_eq!(reopened.test_sealed_authentications(), 1);
     assert_value(&mut reopened, first);
@@ -1662,14 +1736,8 @@ fn threshold_seal_publishes_once_repoints_one_source_and_bounds_counts() {
     assert_eq!(reopened.test_sealed_authentications(), 1);
     assert_value(&mut reopened, second);
     assert_eq!(reopened.test_counts().unwrap(), (2, 2, 1));
-    assert_eq!(
-        fs::read_dir(root.path().join("segments")).unwrap().count(),
-        1
-    );
-    assert_eq!(
-        fs::read_dir(root.path().join("catalog")).unwrap().count(),
-        1
-    );
+    assert_eq!(fs::read_dir(root.join("segments")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("catalog")).unwrap().count(), 1);
 }
 
 #[test]
@@ -1681,16 +1749,17 @@ fn reads_proceed_beside_an_append_and_see_only_published_records() {
     const STUCK: Duration = Duration::from_secs(60);
 
     for point in [AppendPausePoint::SegmentWritten, AppendPausePoint::Indexed] {
-        let root = tempfile::tempdir().unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
         let sealed = record(b"in a sealed segment");
         let active = record(b"in the active segment");
         let appending = record(b"being appended");
         let absent = record(b"never stored");
-        PackedCatalog::open_with_test_threshold(root.path(), crate::Durability::Durable, 1)
+        PackedCatalog::create_test(&root, crate::Durability::Durable, 1)
             .unwrap()
             .put_records(&[sealed])
             .unwrap();
-        let mut catalog = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut catalog = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         catalog.put_records(&[active]).unwrap();
         let pause = catalog.test_pause_next_append(point);
         let shared = Arc::new(SharedCatalog::new(catalog));
@@ -1786,8 +1855,7 @@ fn history_bases(
 }
 
 fn metadata_catalog(root: &std::path::Path, history: &[([u8; 32], Vec<u8>)]) -> PackedCatalog {
-    let mut store =
-        PackedCatalog::open_with_test_threshold(root, crate::Durability::Durable, 4).unwrap();
+    let mut store = PackedCatalog::create_test(root, crate::Durability::Durable, 4).unwrap();
     for record in metadata_records(history) {
         store.put_records(&[record]).unwrap();
     }
@@ -1833,8 +1901,9 @@ fn a_full_segment_cuts_the_chain_and_stores_the_next_record_whole() {
     let history = content_map_history(12);
     let bases = history_bases(&history);
 
-    let uncut_root = tempfile::tempdir().unwrap();
-    let mut uncut = metadata_catalog(uncut_root.path(), &history);
+    let uncut_root_parent = tempfile::tempdir().unwrap();
+    let uncut_root = uncut_root_parent.path().join("packed");
+    let mut uncut = metadata_catalog(&uncut_root, &history);
     let whole_chain = repack_history(&mut uncut, &bases, 1 << 20).unwrap();
     assert_eq!(whole_chain.segments_after, 1);
     assert_eq!(whole_chain.delta_records, 11);
@@ -1843,13 +1912,15 @@ fn a_full_segment_cuts_the_chain_and_stores_the_next_record_whole() {
     // Room for the stored tip plus one segment's framing bytes, a few dozen-byte
     // deltas: the chain must be cut, and each cut costs one delta. The roots
     // compress, so the target comes from storing the tip alone.
-    let tip_root = tempfile::tempdir().unwrap();
-    let mut tip_only = metadata_catalog(tip_root.path(), &history[..1]);
+    let tip_root_parent = tempfile::tempdir().unwrap();
+    let tip_root = tip_root_parent.path().join("packed");
+    let mut tip_only = metadata_catalog(&tip_root, &history[..1]);
     let target = repack_history(&mut tip_only, &history_bases(&history[..1]), 1 << 20)
         .unwrap()
         .physical_bytes_after;
-    let root = tempfile::tempdir().unwrap();
-    let mut store = metadata_catalog(root.path(), &history);
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
+    let mut store = metadata_catalog(&root, &history);
     let report = repack_history(&mut store, &bases, target).unwrap();
     assert!(report.segments_after > 1, "{report:?}");
     assert_eq!(
@@ -1860,7 +1931,7 @@ fn a_full_segment_cuts_the_chain_and_stores_the_next_record_whole() {
     assert_history(&mut store, &history);
     drop(store);
 
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_history(&mut reopened, &history);
     let second = repack_history(&mut reopened, &bases, target).unwrap();
     assert!(second.no_op, "{second:?}");
@@ -1872,18 +1943,19 @@ fn interrupted_delta_repack_recovers_old_or_new_authority() {
     let history = content_map_history(6);
     let bases = history_bases(&history);
     for failpoint in [RepackFailpoint::AfterIntent, RepackFailpoint::AfterHead] {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = metadata_catalog(root.path(), &history);
-        let head_before = fs::read(root.path().join("catalog.head")).unwrap();
+        let root_parent = tempfile::tempdir().unwrap();
+        let root = root_parent.path().join("packed");
+        let mut store = metadata_catalog(&root, &history);
+        let head_before = fs::read(root.join("catalog.head")).unwrap();
         store.test_set_repack_failpoint(failpoint);
         assert!(repack_history(&mut store, &bases, 1 << 20).is_err());
         drop(store);
 
-        let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+        let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
         assert_history(&mut reopened, &history);
-        assert!(!root.path().join("repack.intent").exists());
+        assert!(!root.join("repack.intent").exists());
         assert_eq!(
-            fs::read(root.path().join("catalog.head")).unwrap() == head_before,
+            fs::read(root.join("catalog.head")).unwrap() == head_before,
             failpoint == RepackFailpoint::AfterIntent
         );
         // Whichever authority survived, finishing the repack converges on
@@ -1912,8 +1984,14 @@ fn segment_files(root: &std::path::Path) -> usize {
 
 #[test]
 fn a_collection_keeps_what_it_is_told_and_retires_the_old_segments() {
-    let root = tempfile::tempdir().unwrap();
-    let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
+    let mut store = PackedCatalog::create_test(
+        &root,
+        crate::Durability::Durable,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap();
     let kept = record(b"kept");
     let dropped = record(b"dropped");
     store.put_records(&[kept, dropped]).unwrap();
@@ -1923,7 +2001,7 @@ fn a_collection_keeps_what_it_is_told_and_retires_the_old_segments() {
     store.put_records(&[kept]).unwrap();
 
     let sources = store.begin_collection().unwrap();
-    let before = segment_files(root.path());
+    let before = segment_files(&root);
     let mut copied = std::collections::HashSet::new();
     let mut keep = |listed: &ListedRecord| {
         Ok(if listed.digest == dropped.digest {
@@ -1956,12 +2034,12 @@ fn a_collection_keeps_what_it_is_told_and_retires_the_old_segments() {
         .unwrap()
         .unwrap();
     assert_eq!(payload.bytes(), b"dropped");
-    assert_eq!(segment_files(root.path()), before + 1);
+    assert_eq!(segment_files(&root), before + 1);
     drop(retired);
-    assert_eq!(segment_files(root.path()), 1);
+    assert_eq!(segment_files(&root), 1);
 
     store.close().unwrap();
-    let mut reopened = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let mut reopened = PackedCatalog::open(&root, crate::Durability::Durable).unwrap();
     assert_value(&mut reopened, kept);
     assert!(
         reopened
@@ -1973,8 +2051,14 @@ fn a_collection_keeps_what_it_is_told_and_retires_the_old_segments() {
 
 #[test]
 fn a_collection_is_refused_when_the_catalog_changed_after_it_began() {
-    let root = tempfile::tempdir().unwrap();
-    let mut store = PackedCatalog::open(root.path(), crate::Durability::Durable).unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
+    let mut store = PackedCatalog::create_test(
+        &root,
+        crate::Durability::Durable,
+        DEFAULT_ACTIVE_TARGET_BYTES,
+    )
+    .unwrap();
     let first = record(b"first");
     store.put_records(&[first]).unwrap();
     let sources = store.begin_collection().unwrap();
@@ -1990,8 +2074,8 @@ fn a_collection_is_refused_when_the_catalog_changed_after_it_began() {
     // Nothing was published: both records read, and the replacement was never named.
     assert_value(&mut store, first);
     assert_value(&mut store, late);
-    assert_eq!(segment_files(root.path()), 1);
-    let names = fs::read_dir(root.path().join("segments"))
+    assert_eq!(segment_files(&root), 1);
+    let names = fs::read_dir(root.join("segments"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
@@ -2003,20 +2087,21 @@ fn a_collection_is_refused_when_the_catalog_changed_after_it_began() {
 
 #[test]
 fn a_failed_recovery_open_leaves_the_session_marker_for_retry() {
-    let root = tempfile::tempdir().unwrap();
+    let root_parent = tempfile::tempdir().unwrap();
+    let root = root_parent.path().join("packed");
     let durable = crate::Durability::Durable;
-    PackedCatalog::open(root.path(), durable)
+    PackedCatalog::create_test(&root, durable, DEFAULT_ACTIVE_TARGET_BYTES)
         .unwrap()
         .close()
         .unwrap();
-    let intent = root.path().join("repack.intent");
+    let intent = root.join("repack.intent");
     fs::write(&intent, b"damaged intent").unwrap();
-    assert!(PackedCatalog::open(root.path(), durable).is_err());
-    assert!(root.path().join(SESSION_FILE).is_file());
+    assert!(PackedCatalog::open(&root, durable).is_err());
+    assert!(root.join(SESSION_FILE).is_file());
     fs::remove_file(intent).unwrap();
-    PackedCatalog::open(root.path(), durable)
+    PackedCatalog::open(&root, durable)
         .unwrap()
         .close()
         .unwrap();
-    assert!(!root.path().join(SESSION_FILE).exists());
+    assert!(!root.join(SESSION_FILE).exists());
 }

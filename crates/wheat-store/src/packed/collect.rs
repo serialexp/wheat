@@ -123,6 +123,7 @@ impl PackedCatalog {
             replacements,
             counts: _,
         } = built;
+        self.prepare_write()?;
         if self.physical_authority()? != sources.authority {
             return Err(CatalogError::RepackStaleAuthority);
         }
@@ -198,6 +199,7 @@ impl PackedCatalog {
         self.content_generation = content;
         let mut old_readers = std::mem::replace(&mut self.sealed_readers, new_readers);
         self.sealed_bytes = sealed_bytes;
+        self.advance_representation();
         let old_sources = std::mem::replace(&mut self.sealed_sources, new_sources);
         let mut retired = RetiredSegments {
             readers: Vec::with_capacity(old_sources.len()),

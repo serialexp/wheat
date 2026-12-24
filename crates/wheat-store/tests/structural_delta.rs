@@ -3,9 +3,10 @@
 //! For envelopes `old` and `new` the walk must yield every object of closure(new)
 //! that is not in closure(old), and nothing outside closure(new).
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
+use object_store::memory::InMemory;
 use wheat_core::*;
 use wheat_store::*;
 
@@ -34,14 +35,15 @@ fn exact(path: &str, expected: Option<&[u8]>, replacement: &[u8]) -> RevisionEdi
     }
 }
 
-/// Nothing here outlives the test, so skip the per-object fsync.
-fn scratch_store(dir: &tempfile::TempDir) -> LooseObjectStore {
-    LooseObjectStore::with_durability(dir.path().join("objects"), Durability::Deferred)
+/// In memory: nothing here outlives the test, and a loose store would sync every
+/// record on its own.
+fn scratch_store() -> ObjectStoreAdapter {
+    ObjectStoreAdapter::new(Arc::new(InMemory::new()), "objects")
 }
 
 struct History {
     _dir: tempfile::TempDir,
-    objects: LooseObjectStore,
+    objects: ObjectStoreAdapter,
     content: ContentStore,
     /// One envelope per step of one history, oldest first.
     envelopes: Vec<RepositoryEnvelopeId>,
@@ -52,7 +54,7 @@ struct History {
 }
 
 async fn record(
-    objects: &LooseObjectStore,
+    objects: &ObjectStoreAdapter,
     content: &ContentStore,
     repository: &Repository,
     labels: &[(&str, ViewId)],
@@ -80,7 +82,7 @@ async fn history() -> History {
 /// [`history`] with the IDs of its changes `a`, `b`, `d` and `c`, in that order.
 async fn history_with([a, b, d, c]: [ChangeId; 4]) -> History {
     let dir = tempfile::tempdir().unwrap();
-    let objects = scratch_store(&dir);
+    let objects = scratch_store();
     let content = ContentStore::new(dir.path().join("content"));
     for bytes in [
         b"a1".as_slice(),
@@ -303,7 +305,7 @@ async fn from_nothing_yields_exactly_the_closure() {
 
 /// The objects a snapshot export of `envelope` lists.
 async fn snapshot_objects(
-    objects: &LooseObjectStore,
+    objects: &ObjectStoreAdapter,
     content: &ContentStore,
     envelope: RepositoryEnvelopeId,
 ) -> HashSet<ObjectId> {
@@ -416,7 +418,7 @@ async fn assert_one_step_forward_yields_the_difference(history: &History, contex
 }
 
 /// The one-node roots of the empty collections.
-async fn empty_roots(objects: &LooseObjectStore) -> HashSet<ObjectId> {
+async fn empty_roots(objects: &ObjectStoreAdapter) -> HashSet<ObjectId> {
     let conflicts = ConflictSetStore::new(objects).empty_root().await.unwrap();
     let retained = RetainedSetStore::new(objects).empty_root().await.unwrap();
     let revisions = RevisionMapStore::new(objects).empty_root().await.unwrap();
@@ -448,7 +450,7 @@ async fn a_long_history_pairs_radix_trees_node_by_node() {
     const CHANGES: usize = 150;
     let recorded_at = [0, 60, 61, 62, 120, 149, 150];
     let dir = tempfile::tempdir().unwrap();
-    let objects = scratch_store(&dir);
+    let objects = scratch_store();
     let content = ContentStore::new(dir.path().join("content"));
     let mut repository = Repository::new(Tree::new());
     let base = repository.base_view().id;
@@ -507,7 +509,7 @@ async fn a_long_history_pairs_radix_trees_node_by_node() {
 
 /// Answers `Missing` for some IDs, as a store that lacks them would.
 struct Hiding<'a> {
-    inner: &'a LooseObjectStore,
+    inner: &'a ObjectStoreAdapter,
     hidden: HashSet<ObjectId>,
 }
 
@@ -568,8 +570,7 @@ async fn a_partial_store_is_completed_by_asking_for_what_is_missing() {
     let last = history.envelopes.len() - 1;
     for old in 0..last {
         for keep_every in [1, 2, 3, usize::MAX] {
-            let dir = tempfile::tempdir().unwrap();
-            let target = scratch_store(&dir);
+            let target = scratch_store();
             let mut copy = history.closures[old].iter().copied().collect::<Vec<_>>();
             copy.extend(
                 history.closures[last]
@@ -628,8 +629,7 @@ async fn a_partial_store_is_completed_by_asking_for_what_is_missing() {
 async fn missing_ids_come_in_bounded_batches() {
     let history = history().await;
     let last = history.envelopes.len() - 1;
-    let dir = tempfile::tempdir().unwrap();
-    let target = scratch_store(&dir);
+    let target = scratch_store();
     let limits = StructuralDeltaLimits {
         max_missing_batch: 2,
         ..StructuralDeltaLimits::default()

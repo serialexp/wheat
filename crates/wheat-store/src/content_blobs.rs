@@ -15,7 +15,10 @@ use wheat_core::{ContentId, VerifiedContent};
 
 use crate::{
     ContentStore, ContentStoreError, codec,
-    content_store::{ContentBackend, StoredContent, codec_error},
+    content_store::{
+        CheckedContentEpoch, ContentReadBackend, ContentWriteBackend, SettledContentBackend,
+        StoredContent, codec_error,
+    },
 };
 
 /// Writes and reads issued at once by one content operation.
@@ -46,7 +49,9 @@ pub struct BlobPage {
 /// Errors are the store's own, as [`io::Error`]s.
 #[async_trait]
 pub trait ContentBlobStore: Debug + Send + Sync {
-    /// Stores `record` as `id`'s record.
+    /// Atomically stores `record` as `id`'s record. A subsequent successful
+    /// lookup may be used as durable publication evidence; do not expose
+    /// partial or unacknowledged records to readers.
     async fn put(&self, id: ContentId, record: Vec<u8>) -> io::Result<()>;
 
     /// `id`'s whole record, or `None` if nothing is stored for it.
@@ -244,26 +249,7 @@ impl BlobBackend {
     }
 }
 
-impl ContentBackend for BlobBackend {
-    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
-        block_on(async {
-            // Encoding inside the stream bounds the envelopes held while the store
-            // is slower than compression.
-            stream::iter(contents.iter().map(|content| async move {
-                let id = content.id();
-                let record = codec::encode_envelope(content.bytes())
-                    .map_err(|error| codec_error(id, usize::MAX, error))?;
-                self.blobs
-                    .put(id, record)
-                    .await
-                    .map_err(ContentStoreError::Io)
-            }))
-            .buffer_unordered(MAX_CONCURRENT_REQUESTS)
-            .try_collect::<()>()
-            .await
-        })?
-    }
-
+impl ContentReadBackend for BlobBackend {
     fn get_stored(&self, id: ContentId) -> Result<StoredContent, ContentStoreError> {
         let mut record = block_on(self.blobs.get(id))??.ok_or(ContentStoreError::Missing(id))?;
         let header = checked_header(
@@ -304,7 +290,7 @@ impl ContentBackend for BlobBackend {
                         .filter(|id| listed.contains(id))
                         .collect());
                 }
-                // Present as `ContentStore::contains` has it: a record whose header reads.
+                // Like `ContentStore::observed_contains`, count records with readable headers.
                 stream::iter(candidates.iter().map(|&id| async move {
                     let read = self
                         .blobs
@@ -324,25 +310,6 @@ impl ContentBackend for BlobBackend {
             Ok(Err(error)) => Err(ContentStoreError::Io(error)),
             Err(error) => Err(error),
         })
-    }
-
-    fn put_raw_envelopes(
-        &self,
-        envelopes: &[(ContentId, Vec<u8>)],
-    ) -> Result<(), ContentStoreError> {
-        // Each envelope is copied as its write starts, so at most a window of
-        // copies is held at once.
-        block_on(
-            stream::iter(envelopes)
-                .map(|(id, envelope)| self.blobs.put(*id, envelope.clone()))
-                .buffer_unordered(MAX_CONCURRENT_REQUESTS)
-                .try_collect::<()>(),
-        )?
-        .map_err(ContentStoreError::Io)
-    }
-
-    fn supports_raw_envelopes(&self) -> bool {
-        true
     }
 
     fn references_many(
@@ -380,5 +347,99 @@ impl ContentBackend for BlobBackend {
             .try_collect::<Vec<_>>(),
         );
         Some(found.and_then(|found| found))
+    }
+}
+
+impl ContentWriteBackend for BlobBackend {
+    fn put_many(&self, contents: &[VerifiedContent<&[u8]>]) -> Result<(), ContentStoreError> {
+        block_on(async {
+            // Encoding inside the stream bounds the envelopes held while the store
+            // is slower than compression.
+            stream::iter(contents.iter().map(|content| async move {
+                let id = content.id();
+                let record = codec::encode_envelope(content.bytes())
+                    .map_err(|error| codec_error(id, usize::MAX, error))?;
+                self.blobs
+                    .put(id, record)
+                    .await
+                    .map_err(ContentStoreError::Io)
+            }))
+            .buffer_unordered(MAX_CONCURRENT_REQUESTS)
+            .try_collect::<()>()
+            .await
+        })?
+    }
+
+    /// A blob store acknowledges a put once the blob is durable.
+    fn settled(&self) -> Result<Box<dyn SettledContentBackend + '_>, ContentStoreError> {
+        Ok(Box::new(self))
+    }
+
+    fn get_checked_stored_for_write(
+        &self,
+        id: ContentId,
+        _epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        self.get_stored(id)
+    }
+
+    fn put_raw_envelopes(
+        &self,
+        envelopes: &[(ContentId, Vec<u8>)],
+    ) -> Result<(), ContentStoreError> {
+        // Each envelope is copied as its write starts, so at most a window of
+        // copies is held at once.
+        block_on(
+            stream::iter(envelopes)
+                .map(|(id, envelope)| self.blobs.put(*id, envelope.clone()))
+                .buffer_unordered(MAX_CONCURRENT_REQUESTS)
+                .try_collect::<()>(),
+        )?
+        .map_err(ContentStoreError::Io)
+    }
+
+    fn supports_raw_envelopes(&self) -> bool {
+        true
+    }
+}
+
+impl SettledContentBackend for &BlobBackend {
+    fn get_checked_stored(
+        &self,
+        id: ContentId,
+        _epoch: &CheckedContentEpoch,
+    ) -> Result<StoredContent, ContentStoreError> {
+        // One successful immutable object GET authenticates the actual envelope
+        // header and length. A preliminary ranged GET would qualify a different
+        // response, and the resolver separately authenticates its payload.
+        self.get_stored(id)
+    }
+
+    fn prove_present_block(
+        &self,
+        ids: &[ContentId],
+        proven: &mut HashSet<ContentId>,
+        _epoch: &CheckedContentEpoch,
+    ) -> Result<(), ContentStoreError> {
+        block_on(async {
+            let mut reads = stream::iter(ids.iter().copied().map(|id| async move {
+                let Some(read) = self
+                    .blobs
+                    .get_range(id, 0..codec::ENVELOPE_HEADER_LEN as u64)
+                    .await?
+                else {
+                    return Ok::<_, ContentStoreError>(None);
+                };
+                checked_header(id, &read.bytes, read.size)?;
+                Ok(Some(id))
+            }))
+            .buffer_unordered(MAX_CONCURRENT_REQUESTS);
+            while let Some(found) = reads.try_next().await? {
+                if let Some(id) = found {
+                    proven.insert(id);
+                }
+            }
+            Ok(())
+        })?
     }
 }
