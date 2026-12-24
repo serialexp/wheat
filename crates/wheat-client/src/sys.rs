@@ -202,8 +202,42 @@ mod posix {
     const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
     #[cfg(target_os = "linux")]
     const FS_ENCRYPT_FL: libc::c_int = 0x0000_0800;
+    /// Filesystem magics as the 32-bit numbers they are. libc's type for them, and for
+    /// `statfs.f_type`, depends on the architecture and the C library.
     #[cfg(target_os = "linux")]
-    const RAMFS_MAGIC: libc::c_long = 0x8584_58f6_u32 as i32 as libc::c_long;
+    mod magic {
+        pub const BTRFS: u32 = libc::BTRFS_SUPER_MAGIC as u32;
+        pub const EXT4: u32 = libc::EXT4_SUPER_MAGIC as u32;
+        pub const F2FS: u32 = libc::F2FS_SUPER_MAGIC as u32;
+        pub const OVERLAYFS: u32 = libc::OVERLAYFS_SUPER_MAGIC as u32;
+        pub const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
+        // libc has no ramfs magic, and no XFS one for musl.
+        pub const RAMFS: u32 = 0x8584_58f6;
+        pub const XFS: u32 = 0x5846_5342;
+    }
+
+    /// `struct statx` from the UAPI linux/stat.h, with the fields read here named. libc
+    /// has it for musl only behind an unstable cfg.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct Statx {
+        mask: u32,
+        block_size: u32,
+        before_mount_id: [u64; 17],
+        mount_id: u64,
+        rest: [u64; 13],
+    }
+
+    // The kernel writes 256 bytes whatever is asked for.
+    #[cfg(target_os = "linux")]
+    const _: () = {
+        assert!(size_of::<Statx>() == 256);
+        assert!(std::mem::offset_of!(Statx, mask) == 0);
+        assert!(std::mem::offset_of!(Statx, mount_id) == 144);
+    };
+
+    #[cfg(target_os = "linux")]
+    const STATX_MNT_ID: libc::c_uint = 0x1000;
 
     fn filesystem(dir: &File) -> io::Result<libc::statfs> {
         let mut fs = std::mem::MaybeUninit::uninit();
@@ -214,23 +248,34 @@ mod posix {
 
     #[cfg(target_os = "linux")]
     fn mount_id(dir: &File) -> io::Result<u64> {
-        let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+        let mut stat = std::mem::MaybeUninit::<Statx>::zeroed();
         // st_dev alone does not distinguish a bind mount from its source.
         // SAFETY: fd and C string are valid; the kernel writes one statx.
-        check(unsafe {
-            libc::statx(
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
                 dir.as_raw_fd(),
                 c"".as_ptr(),
                 libc::AT_EMPTY_PATH,
-                libc::STATX_MNT_ID,
+                STATX_MNT_ID,
                 stat.as_mut_ptr(),
             )
-        })?;
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            // Before Linux 4.11 there is no statx, so no mount ID either.
+            return Err(if error.raw_os_error() == Some(libc::ENOSYS) {
+                unverified_name_policy()
+            } else {
+                error
+            });
+        }
+        // SAFETY: zeroed bytes are a valid Statx, and the kernel only wrote integers.
         let stat = unsafe { stat.assume_init() };
-        if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        if stat.mask & STATX_MNT_ID == 0 {
             return Err(unverified_name_policy());
         }
-        Ok(stat.stx_mnt_id)
+        Ok(stat.mount_id)
     }
 
     #[cfg(target_os = "linux")]
@@ -269,11 +314,9 @@ mod posix {
     #[cfg(target_os = "linux")]
     pub(crate) fn directory_name_policy(dir: &File) -> io::Result<NamePolicy> {
         let fs = filesystem(dir)?;
-        let lookup = match fs.f_type {
-            libc::EXT4_SUPER_MAGIC
-            | libc::F2FS_SUPER_MAGIC
-            | libc::TMPFS_MAGIC
-            | libc::OVERLAYFS_SUPER_MAGIC => {
+        let filesystem = fs.f_type as u32;
+        let lookup = match filesystem {
+            magic::EXT4 | magic::F2FS | magic::TMPFS | magic::OVERLAYFS => {
                 // Overlayfs (including kernels that support casefolded layers)
                 // forwards GETFLAGS to the backing inode; casefolded layers must
                 // agree on casefold status and encoding at mount and walk time.
@@ -284,7 +327,7 @@ mod posix {
                 if flags & FS_CASEFOLD_FL != 0 {
                     // Do not model overlayfs: matching a backing-file flag and
                     // mount ID isn't enough to prove the real rename behavior.
-                    if fs.f_type == libc::OVERLAYFS_SUPER_MAGIC {
+                    if filesystem == magic::OVERLAYFS {
                         return Err(unverified_name_policy());
                     }
                     NameLookup::LinuxCasefold
@@ -292,9 +335,8 @@ mod posix {
                     NameLookup::ByteExact
                 }
             }
-            libc::BTRFS_SUPER_MAGIC => NameLookup::ByteExact,
-            magic if magic as u32 == RAMFS_MAGIC as u32 => NameLookup::ByteExact,
-            libc::XFS_SUPER_MAGIC if !xfs_has_ascii_ci(dir)? => NameLookup::ByteExact,
+            magic::BTRFS | magic::RAMFS => NameLookup::ByteExact,
+            magic::XFS if !xfs_has_ascii_ci(dir)? => NameLookup::ByteExact,
             _ => return Err(unverified_name_policy()),
         };
         Ok(NamePolicy {
@@ -969,6 +1011,27 @@ mod tests {
     use std::fs::{self, File};
 
     use super::*;
+
+    /// The kernel's own account of the open directory's mount, next to `statx`'s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_is_on_the_mount_the_kernel_lists_for_its_descriptor() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = open_directory(root.path()).unwrap();
+        let info =
+            fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd())).unwrap();
+        let listed = info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+
+        assert_eq!(directory_name_policy(&directory).unwrap().mount, listed);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn new_file(mode: u32) -> OpenFile {
