@@ -1,9 +1,9 @@
 name: CI
 
 # Lint, test and type-check every push to main, on gothab's Linux runners. The same
-# jobs as `.github/workflows/ci.yml`, which runs only on the GitHub mirror: gothab
-# runs `.gothab/workflows` and ignores `.github/workflows` while this directory has
-# workflows.
+# jobs as `.github/workflows/ci.yml`, and `check-musl`. That one runs only on the GitHub
+# mirror: gothab runs `.gothab/workflows` and ignores `.github/workflows` while this
+# directory has workflows.
 
 on:
   push:
@@ -62,5 +62,36 @@ jobs:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-gnu
       - run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+        env:
+          RUSTFLAGS: -D warnings
+
+  # The static Linux archives are built against musl, where the libc crate declares less
+  # than for glibc (`just check-musl`). zig is their C compiler, as in the release
+  # workflow (`.github/workflows/release.yml`): keep its version the same there.
+  check-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install zig
+        run: |
+          curl -fsSL --retry 3 -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zig"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components 1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+        env:
+          ZIG_VERSION: 0.17.0
+          ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.23.4
+      - run: >-
+          cargo-zigbuild check --locked -p wheat-cli -p wheat-server
+          --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
         env:
           RUSTFLAGS: -D warnings

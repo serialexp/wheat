@@ -19,10 +19,12 @@ the working tree or the kept copies of the machine the work was done on.
   `docs/macos-publication-inventory.tsv` that still say "not dispositioned", some of which
   D7 covers. The checklist's D7 section also still says "proposed, not implemented";
   `be7b3d2` implements it.
-- **The changed release workflow has never run** (`66a916e`). It creates a repository,
-  publishes to it and clones it from the packed archives on x86_64 Linux and Apple
-  silicon. Run it by hand first, which builds artifacts only. macOS minutes are billed at
-  ten times the Linux rate, so read the logs of a failed run before starting another.
+- **The changed release workflow has not passed as a whole** (`66a916e`). Run by hand on
+  2026-12-24, it passed for glibc Linux and macOS, with the server smoke test on x86_64
+  Linux and Apple silicon. Both musl builds failed: `wheat-client` used `libc` items that
+  musl builds don't have. That is fixed, and CI now has `check-musl`, which type-checks
+  but doesn't link or run. macOS minutes are billed at ten times the Linux rate, so read
+  the logs of a failed run before starting another.
 
 ## 2. Checkout batching on APFS (uncommitted, local only)
 

@@ -13,6 +13,12 @@ check:
 check-windows:
     RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 
+# Type-check the released binaries for the static Linux builds, whose C library (musl)
+# declares less in the libc crate than glibc does. Needs `rustup target add` for both
+# targets, zig and cargo-zigbuild; zig compiles the C dependencies.
+check-musl:
+    RUSTFLAGS="-D warnings" cargo-zigbuild check -p wheat-cli -p wheat-server --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+
 # Lint every crate and target; warnings fail. Then wheat-server as an embedder
 # builds it, without default features, which the workspace build always turns on.
 clippy:

@@ -29,6 +29,8 @@ revision pinned in the scripts).
   has created, received a push to and served a clone of a repository on a real Windows
   machine. New operating-system calls in wheat-client go through
   `crates/wheat-client/src/sys.rs`, not `libc` or `cfg` at the call site.
+- `just check-musl`: `wheat` and `wheat-server` must build for the static Linux archives
+  too. The `libc` crate has fewer items for musl, and other types for some.
 - Use `cargo nextest`, not plain `cargo test`: several suites rely on each test having
   its own process.
 - Each crate builds its integration tests as one binary, `integration`
